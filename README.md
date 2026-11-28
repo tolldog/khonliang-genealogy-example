@@ -216,7 +216,7 @@ from khonliang.research.models import ResearchTask, ResearchResult
 ```
 
 - `ResearchPool` queues and executes research tasks with priority ordering
-- `ResearchTrigger` maps `!` command prefixes to task types and detects implicit research needs from LLM responses
+- Genealogy chat registers its own `ResearchTrigger` rules: `!` command mappings and uncertainty phrases that queue a background web search for the original question.
 - Custom `BaseResearcher` implementations for web search and tree lookup
 - Custom `BaseEngine` implementations for WikiTree and Geni.com APIs
 
