@@ -450,6 +450,22 @@ class GenealogyChat(ChatServer):
                     logger.debug("Failed to queue date-mismatch research", exc_info=True)
 
 
+def _create_research_trigger(pool: ResearchPool) -> ResearchTrigger:
+    """Register the genealogy chat commands and uncertainty rules."""
+    trigger = ResearchTrigger(pool)
+    trigger.add_prefix("!lookup", "person_lookup")
+    trigger.add_prefix("!search", "web_search")
+    trigger.add_prefix("!find", "web_search")
+    trigger.add_prefix("!history", "historical_context")
+    trigger.add_prefix("!ancestors", "tree_ancestors")
+    trigger.add_prefix("!migration", "tree_migration")
+    trigger.add_prefix("!tree", "tree_lookup")
+    trigger.add_implicit(r"I don't have (enough )?information", "web_search")
+    trigger.add_implicit(r"no (data|records|results) (found|available)", "web_search")
+    trigger.add_implicit(r"could not (find|verify|confirm)", "web_search")
+    return trigger
+
+
 def build_server(config: Dict[str, Any]):
     """Build the full genealogy chat server with research pool."""
 
@@ -501,15 +517,7 @@ def build_server(config: Dict[str, Any]):
     research_pool.register(TreeResearcher(tree=tree))
     research_pool.set_librarian(librarian)
 
-    # Triggers
-    trigger = ResearchTrigger(research_pool)
-    trigger.add_prefix("!lookup", "person_lookup")
-    trigger.add_prefix("!search", "web_search")
-    trigger.add_prefix("!find", "web_search")
-    trigger.add_prefix("!history", "historical_context")
-    trigger.add_prefix("!ancestors", "tree_ancestors")
-    trigger.add_prefix("!migration", "tree_migration")
-    trigger.add_prefix("!tree", "tree_lookup")
+    trigger = _create_research_trigger(research_pool)
 
     # Models — keep researcher hot, unload narrator/fact_checker after use
     pool = ModelPool(
