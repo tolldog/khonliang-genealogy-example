@@ -373,6 +373,11 @@ class ResearchWorkflow:
 
         return enqueue_library(self, volume_ids, all_candidates_above=all_candidates_above)
 
+    def library_rematch(self, volume_ids=None):
+        from .library_plan import rematch_library
+
+        return rematch_library(self, volume_ids)
+
     def library_status(self):
         return self.library_store().stats()
 

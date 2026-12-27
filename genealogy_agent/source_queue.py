@@ -40,6 +40,7 @@ def _queue_connectors():
                                       fetch=fetch_internet_archive)
     sources['library_discover'] = Connector('library_discover', (), (), (1, 1928), 5000, 1,
                                             fetch=discover_job)
+    sources['library_match'] = Connector('library_match', (), (), (1, 1928), 0, 0)
     return sources
 
 
@@ -250,8 +251,9 @@ class SourceWorker:
 
     async def run(self):
         # Keep network calls out of the bus handler pool. Each source has one active job.
-        network_count = sum(connector.fetch is not None for connector in self.sources.values())
-        pool = ThreadPoolExecutor(max_workers=max(1, network_count),
+        worker_count = sum(connector.fetch is not None or connector.name == 'library_match'
+                           for connector in self.sources.values())
+        pool = ThreadPoolExecutor(max_workers=max(1, worker_count),
                                   thread_name_prefix='source-queue')
         tasks = [asyncio.create_task(self._run_source(connector, pool))
                  for connector in self.sources.values()]
@@ -285,12 +287,12 @@ class SourceWorker:
     async def process_one(self, connector, *, pool=None):
         return await asyncio.get_running_loop().run_in_executor(pool, self._process, connector)
 
-    def _retry(self, connector, search, error, *, retry_after=None):
+    def _retry(self, connector, search, error, *, retry_after=None, durable=False):
         now = self.clock()
         delay = min(86400, 60 * 2 ** min(11, search['attempts'] - 1))
         until = now + max(delay, connector.min_interval_s, retry_after or 0)
         throttle = retry_after is not None
-        if search['attempts'] >= MAX_ATTEMPTS:
+        if not durable and search['attempts'] >= MAX_ATTEMPTS:
             self.store.finish_source_search(
                 search, 'failed', now, error=f'{error} Attempts exhausted.',
                 cooldown_until=until if throttle else None)
@@ -307,6 +309,9 @@ class SourceWorker:
             return True
         if connector.name == 'library_discover':
             self._process_library_discover(connector, search)
+            return True
+        if connector.name == 'library_match':
+            self._process_library_matches(connector, search)
             return True
         query = search['query']
         if not network:
@@ -401,7 +406,7 @@ class SourceWorker:
                 raise FetchError('Unknown library volume.')
             if volume['source'] != 'internet_archive':
                 raise RightsRejected('Only Internet Archive items can be downloaded.')
-            if volume['status'] != 'indexed':
+            if volume['status'] not in ('fetched', 'indexed'):
                 identifier = volume['external_id']
                 with requests.Session() as session:
                     http = ArchiveHTTP(session, self._library_request_reservation(connector))
@@ -409,7 +414,7 @@ class SourceWorker:
                     pages = connector.fetch(identifier, http, formats=formats)
                 library.add_pages(volume_id, pages)
                 fetched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
-                library.set_status(volume_id, 'indexed', fetched_at=fetched_at, error=None)
+                library.set_status(volume_id, 'fetched', fetched_at=fetched_at, error=None)
         except RightsRejected as exc:
             reason = str(exc)
             library.set_status(volume_id, 'rejected', reason=reason, error=None)
@@ -429,29 +434,40 @@ class SourceWorker:
             if library is not None:
                 library.set_status(volume_id, 'failed', error=error)
         else:
-            if self.store.finish_source_search(search, 'done', self.clock()):
-                self._extract_library_mentions(search, library, volume_id)
+            self._process_library_matches(
+                connector, search, library=library, extract=volume['status'] != 'indexed')
 
-    def _extract_library_mentions(self, search, library, volume_id):
+    def _process_library_matches(self, connector, search, *, library=None, extract=False):
+        query = search['query']
+        volume_id = query['volume_id']
+        tree = search['tree']
         try:
-            from .library_mentions import extract_and_match
-        except ModuleNotFoundError as exc:
-            if exc.name != f'{__package__}.library_mentions':
-                log.exception('Unable to load library mention extraction')
-            else:
-                log.warning('Library mention extraction unavailable: library_mentions is missing')
-            return
-        except ImportError:
-            log.exception('Unable to load library mention extraction')
-            return
-        if self.workflow_for is None:
-            log.warning('Library mention extraction unavailable: no workflow resolver')
-            return
-        try:
-            workflow = self.workflow_for(search['tree'])
-            extract_and_match(volume_id, workflow=workflow, store=library)
-        except Exception:
-            log.exception('Library mention extraction failed for volume %s', volume_id)
+            from .library_mentions import extract_and_match, match_volume
+
+            if library is None:
+                path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+                library = LibraryStore(path)
+                volume = library.volume(volume_id)
+                if volume is None or volume['status'] != 'indexed':
+                    self.store.finish_source_search(
+                        search, 'skipped', self.clock(), error='Library volume is not indexed.')
+                    return
+            if extract or query.get('rematch') or volume_id not in library.matched_volume_ids(tree):
+                if self.workflow_for is None:
+                    raise LookupError('Library mention matching requires a workflow resolver.')
+                workflow = self.workflow_for(tree)
+                if extract:
+                    extract_and_match(volume_id, workflow=workflow, store=library)
+                else:
+                    match_volume(workflow, library, volume_id, tree)
+                matched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
+                library.mark_volume_matched(volume_id, tree, matched_at, index=extract)
+        except Exception as exc:
+            log.exception('Library mention indexing failed for volume %s', volume_id)
+            self._retry(connector, search,
+                        f'Library mention indexing failed ({type(exc).__name__}).', durable=True)
+        else:
+            self.store.finish_source_search(search, 'done', self.clock())
 
     def on_hits(self, search, hits):
         """Post-commit fit hook; task notes and pending markers already persist atomically."""

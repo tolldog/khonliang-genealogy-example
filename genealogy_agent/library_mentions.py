@@ -219,6 +219,7 @@ def match_volume(workflow, store, volume_id, tree):
     """Write at most three candidates for each name occurrence in this volume."""
     volume = store.volume(volume_id)
     if not volume or not volume["state"] or volume["year"] is None:
+        store.replace_matches(volume_id, tree, ())
         return 0
     people = workflow.tree.persons
     presence = workflow.people_by_place(
@@ -242,6 +243,7 @@ def match_volume(workflow, store, volume_id, tree):
                 for code in _phonetics(surname):
                     blocks[code].add(xref)
     if not blocks:
+        store.replace_matches(volume_id, tree, ())
         return 0
 
     pages = defaultdict(dict)
@@ -366,7 +368,7 @@ def match_volume(workflow, store, volume_id, tree):
                     3, (row for row, _ in ranked), key=lambda row: (-row["score"], row["xref"])
                 )
             )
-    store.add_matches(matches)
+    store.replace_matches(volume_id, tree, matches)
     return len(matches)
 
 

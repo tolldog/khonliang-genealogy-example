@@ -4,6 +4,7 @@ import math
 import re
 import sqlite3
 from collections import defaultdict
+from uuid import uuid4
 
 from .place_queries import _all, _union
 from .places import _ADMINS, admin1_name, admin2_name, country_code, place_name
@@ -390,65 +391,110 @@ def plan_library(
     keys = {_place_key(place) for place in priorities}
     keys.update((country, state, None) for country, state, _ in list(keys))
     candidates = sorted((v for v in store.volumes() if _place_key(v) in keys), key=_rank)
-    return {"places": priorities, "queued_discoveries": queued, "existing_candidates": candidates}
+    matched = store.matched_volume_ids(workflow.tree_name)
+    match_jobs = [
+        _volume_job(workflow, path, volume, "library_match")
+        for volume in candidates
+        if volume["status"] == "indexed" and volume["id"] not in matched
+    ]
+    return {
+        "places": priorities,
+        "queued_discoveries": queued,
+        "existing_candidates": candidates,
+        "queued_matches": workflow.store.enqueue_source_searches(match_jobs) if match_jobs else [],
+    }
+
+
+def _volume_job(workflow, path, volume, source, **query):
+    return dict(
+        tree=workflow.tree_name,
+        person_xref="",
+        source=source,
+        query={"volume_id": volume["id"], "library_db": path, **query},
+        retry_terminal=True,
+        priority=volume["relevance"] or 0,
+    )
+
+
+def _selected_volumes(store, volume_ids):
+    if not isinstance(volume_ids, (list, tuple)) or not volume_ids:
+        raise ValueError("volume_ids must be a nonempty list of positive integers.")
+    for identifier in volume_ids:
+        positive_int(identifier, "volume_ids entries")
+    volumes = []
+    for identifier in dict.fromkeys(volume_ids):
+        volume = store.volume(identifier)
+        if volume is None:
+            raise LookupError(f"Unknown library volume: {identifier}")
+        volumes.append(volume)
+    return volumes
 
 
 def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
     if volume_ids is not None and all_candidates_above is not None:
         raise ValueError("Provide volume_ids or all_candidates_above, not both.")
-    if volume_ids is not None:
-        if not isinstance(volume_ids, (list, tuple)) or not volume_ids:
-            raise ValueError("volume_ids must be a nonempty list of positive integers.")
-        for identifier in volume_ids:
-            positive_int(identifier, "volume_ids entries")
-    else:
+    if volume_ids is None:
         if all_candidates_above is None:
             all_candidates_above = 0.6
         if type(all_candidates_above) not in (float, int) or not 0 <= all_candidates_above <= 1:
             raise ValueError("all_candidates_above must be a number from 0 to 1.")
     store = workflow.library_store()
-    if volume_ids is not None:
-        volumes = []
-        for identifier in dict.fromkeys(volume_ids):
-            volume = store.volume(identifier)
-            if volume is None:
-                raise LookupError(f"Unknown library volume: {identifier}")
-            if volume["status"] in ("candidate", "failed"):
-                volumes.append(volume)
-    else:
+    if volume_ids is None:
         volumes = [
-            v
-            for v in store.volumes(status="candidate")
-            if (v["relevance"] or 0) >= all_candidates_above
+            volume
+            for volume in store.volumes()
+            if volume["status"] in ("candidate", "indexed")
+            and (volume["relevance"] or 0) >= all_candidates_above
         ]
-    for volume in volumes:
+    else:
+        volumes = _selected_volumes(store, volume_ids)
+    downloads = [volume for volume in volumes if volume["status"] in ("candidate", "failed")]
+    matched = store.matched_volume_ids(workflow.tree_name)
+    matches = [
+        volume
+        for volume in volumes
+        if volume["status"] == "indexed" and volume["id"] not in matched
+    ]
+    for volume in downloads:
         if volume["source"] != "internet_archive" or not 1 <= (volume["year"] or 0) <= 1928:
             raise ValueError(f"Volume {volume['id']} is not eligible for automatic download.")
     path = str(workflow.library_path())
     claimed = [
         volume
-        for volume in volumes
+        for volume in downloads
         if store.set_status(
             volume["id"],
             "queued",
             expected_status=volume["status"],
         )
     ]
-    jobs = [
-        dict(
-            tree=workflow.tree_name,
-            person_xref="",
-            source="library_ia",
-            query={"volume_id": volume["id"], "library_db": path},
-            retry_terminal=True,
-            priority=volume["relevance"] or 0,
-        )
-        for volume in claimed
-    ]
+    jobs = [_volume_job(workflow, path, volume, "library_ia") for volume in claimed]
+    jobs.extend(_volume_job(workflow, path, volume, "library_match") for volume in matches)
     try:
         job_ids = workflow.store.enqueue_source_searches(jobs) if jobs else []
     except sqlite3.Error:
         for volume in claimed:
             store.set_status(volume["id"], volume["status"], expected_status="queued")
         raise
-    return {"volume_ids": [volume["id"] for volume in claimed], "job_ids": job_ids}
+    return {"volume_ids": [volume["id"] for volume in claimed + matches], "job_ids": job_ids}
+
+
+def rematch_library(workflow, volume_ids=None):
+    store = workflow.library_store()
+    if volume_ids is None:
+        volumes = store.volumes(status="indexed")
+    else:
+        volumes = _selected_volumes(store, volume_ids)
+        for volume in volumes:
+            if volume["status"] != "indexed":
+                raise ValueError(f"Volume {volume['id']} is not indexed.")
+    path = str(workflow.library_path())
+    # An explicit rerun must not deduplicate against a previously completed match job.
+    attempt = uuid4().hex
+    jobs = [
+        _volume_job(workflow, path, volume, "library_match", rematch=attempt) for volume in volumes
+    ]
+    return {
+        "volume_ids": [volume["id"] for volume in volumes],
+        "job_ids": workflow.store.enqueue_source_searches(jobs) if jobs else [],
+    }

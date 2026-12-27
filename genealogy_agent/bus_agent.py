@@ -498,6 +498,9 @@ class GenealogyAgent(BaseAgent):
                 all_candidates_above={"type": "number", "minimum": 0, "maximum": 1,
                                       "description": "Defaults to 0.6 if no IDs are supplied."},
             )),
+            ("library_rematch", "Refresh matches for a reloaded tree without downloading.", dict(
+                **_TREE, volume_ids=_list("Positive volume IDs; omit to rematch all.", "integer"),
+            )),
             ("library_status", "Report local library counts.", _TREE),
             ("library_search", "Search indexed library pages.", dict(
                 **_TREE, query=_text("FTS search expression.", required=True),
@@ -519,7 +522,7 @@ class GenealogyAgent(BaseAgent):
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register", "source_enqueue", "source_hit_promote",
             "cluster_records", "cluster_tasks",
-            "library_plan", "library_enqueue", "library_promote",
+            "library_plan", "library_enqueue", "library_rematch", "library_promote",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -1156,6 +1159,11 @@ class GenealogyAgent(BaseAgent):
         if "all_candidates_above" in args and type(threshold) not in (int, float):
             raise ValueError("all_candidates_above must be a number from 0 to 1.")
         return workflow.library_enqueue(_get_list(args, "volume_ids", int), threshold)
+
+    @handler("library_rematch")
+    @_threaded(workflow=True)
+    def library_rematch(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_rematch(_get_list(args, "volume_ids", int))
 
     @handler("library_status")
     @_threaded(workflow=True)

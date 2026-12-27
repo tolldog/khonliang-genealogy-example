@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,9 +11,11 @@ import pytest
 import requests
 
 from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.library_fetch import fetch_internet_archive
 from genealogy_agent.library_store import LibraryStore
 from genealogy_agent.source_queue import SourceWorker
+from genealogy_agent.workflow import ResearchWorkflow
 
 
 IDENTIFIER = "synthetic-county-history"
@@ -74,6 +77,7 @@ def _volume(store, identifier=IDENTIFIER, **fields):
                 year=1891,
                 url=URL,
                 kind="county_history",
+                country="US",
                 state="ohio",
                 county="knox",
             )
@@ -220,6 +224,20 @@ def test_fetch_prefers_xml_with_form_feed_fallback(derivative, expected):
     assert calls == ["_djvu.xml", *fallback, "_page_numbers.json"]
 
 
+def _workflow(evidence, name, xref=None):
+    tree = GedcomTree()
+    if xref:
+        tree.persons[xref] = Person(
+            xref,
+            "John",
+            "Uhrick",
+            birth_date="1800",
+            death_date="1860",
+            birth_place="Mockville, Knox County, Ohio, USA",
+        )
+    return ResearchWorkflow(tree, evidence, name, current_year=2026)
+
+
 @pytest.fixture
 def queued_volume(tmp_path, monkeypatch):
     evidence = EvidenceStore(str(tmp_path / "evidence.db"))
@@ -230,7 +248,8 @@ def queued_volume(tmp_path, monkeypatch):
         "genealogy_agent.source_queue.time.sleep",
         lambda seconds: now.__setitem__(0, now[0] + seconds),
     )
-    worker = SourceWorker(evidence, clock=lambda: now[0])
+    workflow = _workflow(evidence, "synthetic")
+    worker = SourceWorker(evidence, clock=lambda: now[0], workflow_for=lambda name: workflow)
     evidence.enqueue_source_searches(
         [
             dict(
@@ -269,7 +288,9 @@ def test_queue_fetches_and_indexes_with_persisted_request_pacing(queued_volume, 
         extracted.append((id, workflow, store.volume(id)["status"]))
 
     monkeypatch.setitem(
-        sys.modules, "genealogy_agent.library_mentions", SimpleNamespace(extract_and_match=extract)
+        sys.modules,
+        "genealogy_agent.library_mentions",
+        SimpleNamespace(extract_and_match=extract, match_volume=None),
     )
     monkeypatch.setattr(requests.Session, "get", get)
     connector = worker.sources["library_ia"]
@@ -277,13 +298,118 @@ def test_queue_fetches_and_indexes_with_persisted_request_pacing(queued_volume, 
     assert [at for at, _ in calls] == [1000, 1001, 1002, 1003]
     assert library.volume(volume_id)["status"] == "indexed"
     assert library.pages(volume_id)[0]["label"] == "iv"
-    assert extracted == [(volume_id, workflow, "indexed")]
+    assert extracted == [(volume_id, workflow, "fetched")]
+    assert library.matched_volume_ids("synthetic") == {volume_id}
     with worker.store._transaction() as db:
         assert (
             db.execute("SELECT used FROM source_pacing WHERE source='library_ia'").fetchone()[0]
             == 4
         )
         assert db.execute("SELECT status FROM source_searches").fetchone()[0] == "done"
+
+
+def test_queue_retries_extraction_from_persisted_pages(queued_volume, monkeypatch):
+    worker, library, volume_id, now = queued_volume
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        if "/metadata/" in url:
+            return _metadata()
+        return _response(200, DJVU) if url.endswith("_djvu.xml") else _response(404)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    from genealogy_agent import library_mentions
+
+    extract = library_mentions.extract_and_match
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(library_mentions, "extract_and_match", locked)
+    connector = worker.sources["library_ia"]
+    assert asyncio.run(worker.process_one(connector))
+    assert library.volume(volume_id)["status"] == "fetched"
+    assert library.pages(volume_id)[0]["text"] == "Ada Example\nfounded the quarry."
+    assert library.matched_volume_ids("synthetic") == set()
+    with worker.store._transaction() as db:
+        assert tuple(db.execute("SELECT status, not_before FROM source_searches").fetchone()) == (
+            "queued",
+            now[0] + 60,
+        )
+    assert not asyncio.run(worker.process_one(connector))
+    monkeypatch.setattr(library_mentions, "extract_and_match", extract)
+    now[0] += 60
+
+    restarted = SourceWorker(worker.store, clock=lambda: now[0], workflow_for=worker.workflow_for)
+    assert asyncio.run(restarted.process_one(restarted.sources["library_ia"]))
+    assert len(calls) == 3
+    assert library.volume(volume_id)["status"] == "indexed"
+    assert library.matched_volume_ids("synthetic") == {volume_id}
+    with worker.store._transaction() as db:
+        assert db.execute("SELECT status FROM source_searches").fetchone()[0] == "done"
+
+
+@pytest.mark.parametrize("via_plan", [False, True])
+def test_indexed_volume_matches_second_tree_and_rematches_after_reload(
+    queued_volume, monkeypatch, via_plan
+):
+    worker, library, volume_id, now = queued_volume
+    workflows = {
+        "synthetic": _workflow(worker.store, "synthetic", "@A@"),
+        "other": _workflow(worker.store, "other", "@B@"),
+    }
+    worker.workflow_for = workflows.__getitem__
+
+    def get(session, url, **kwargs):
+        if "/metadata/" in url:
+            return _metadata()
+        if url.endswith("_djvu.xml"):
+            text = DJVU.replace(b">Ada<", b">John<").replace(b">Example<", b">Uhrick<")
+            return _response(200, text)
+        return _response(404)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert asyncio.run(worker.process_one(worker.sources["library_ia"]))
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("Matching an indexed volume must not download or extract its pages")
+
+    from genealogy_agent import library_mentions
+
+    monkeypatch.setattr(requests.Session, "get", unexpected_download)
+    monkeypatch.setattr(library_mentions, "extract_and_match", unexpected_download)
+    other = workflows["other"]
+    if via_plan:
+        plan = other.library_plan(places=[{"country": "US", "state": "Ohio", "county": "Knox"}])
+        (job_id,) = plan["queued_matches"]
+    else:
+        queued = other.library_enqueue([volume_id])
+        assert queued["volume_ids"] == [volume_id]
+        (job_id,) = queued["job_ids"]
+    with worker.store._transaction() as db:
+        source = db.execute("SELECT source FROM source_searches WHERE id=?", (job_id,)).fetchone()
+        assert source[0] == "library_match"
+
+    now[0] = time.time()
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+    assert {row["xref"] for row in library.matches("synthetic")} == {"@A@"}
+    assert {row["xref"] for row in library.matches("other")} == {"@B@"}
+    assert (
+        library.matched_volume_ids("synthetic")
+        == library.matched_volume_ids("other")
+        == {volume_id}
+    )
+    assert other.library_enqueue([volume_id]) == {"volume_ids": [], "job_ids": []}
+
+    workflows["other"] = _workflow(worker.store, "other", "@C@")
+    rematched = workflows["other"].library_rematch()
+    assert rematched["volume_ids"] == [volume_id]
+    assert rematched["job_ids"] != [job_id]
+    now[0] = time.time()
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+    assert {row["xref"] for row in library.matches("other")} == {"@C@"}
+    assert {row["xref"] for row in library.matches("synthetic")} == {"@A@"}
 
 
 def test_queue_preserves_retryable_failures_until_retry(queued_volume, monkeypatch):

@@ -528,6 +528,11 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return json_result(self.workflow.library_enqueue(volume_ids, all_candidates_above))
 
         @workflow_tool
+        def library_rematch(volume_ids: list[int] | None = None) -> str:
+            """Refresh matches after a tree reload without downloading or re-extracting pages."""
+            return json_result(self.workflow.library_rematch(volume_ids))
+
+        @workflow_tool
         def library_status() -> str:
             """Report local library volume, page, and mention counts."""
             return json_result(self.workflow.library_status())

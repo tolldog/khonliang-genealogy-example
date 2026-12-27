@@ -38,6 +38,11 @@ CREATE TABLE IF NOT EXISTS mention_matches (
     score REAL, reasons TEXT, status TEXT DEFAULT 'candidate', PRIMARY KEY(mention_id, tree, xref)
 );
 CREATE INDEX IF NOT EXISTS mention_matches_tree ON mention_matches(tree, xref);
+CREATE TABLE IF NOT EXISTS volume_matches (
+    volume_id INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+    tree TEXT NOT NULL, matched_at TEXT NOT NULL, PRIMARY KEY(volume_id, tree)
+);
+CREATE INDEX IF NOT EXISTS volume_matches_tree ON volume_matches(tree);
 """
 
 _FTS = """CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
@@ -249,6 +254,7 @@ class LibraryStore:
 
     def add_mentions(self, volume_id, rows):
         with self._transaction() as db:
+            db.execute("DELETE FROM volume_matches WHERE volume_id=?", (volume_id,))
             db.execute("DELETE FROM mentions WHERE volume_id=?", (volume_id,))
             db.executemany(
                 f"""INSERT INTO mentions(volume_id, {", ".join(_MENTION_COLUMNS)})
@@ -274,22 +280,54 @@ class LibraryStore:
 
     def add_matches(self, rows):
         with self._transaction() as db:
-            db.executemany(
-                """INSERT INTO mention_matches(mention_id, tree, xref, score, reasons, status)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mention_id, tree, xref) DO UPDATE SET
-                score=excluded.score, reasons=excluded.reasons""",
+            self._save_matches(db, rows)
+
+    @staticmethod
+    def _save_matches(db, rows):
+        db.executemany(
+            """INSERT INTO mention_matches(mention_id, tree, xref, score, reasons, status)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mention_id, tree, xref) DO UPDATE SET
+            score=excluded.score, reasons=excluded.reasons""",
+            (
                 (
-                    (
-                        row["mention_id"],
-                        row["tree"],
-                        row["xref"],
-                        row["score"],
-                        json.dumps(row.get("reasons", [])),
-                        row.get("status", "candidate"),
-                    )
-                    for row in rows
-                ),
+                    row["mention_id"],
+                    row["tree"],
+                    row["xref"],
+                    row["score"],
+                    json.dumps(row.get("reasons", [])),
+                    row.get("status", "candidate"),
+                )
+                for row in rows
+            ),
+        )
+
+    def replace_matches(self, volume_id, tree, rows):
+        with self._transaction() as db:
+            db.execute(
+                """DELETE FROM mention_matches WHERE tree=? AND status='candidate'
+                   AND mention_id IN (SELECT id FROM mentions WHERE volume_id=?)""",
+                (tree, volume_id),
             )
+            self._save_matches(db, rows)
+
+    def matched_volume_ids(self, tree):
+        with self._transaction() as db:
+            return {
+                row[0]
+                for row in db.execute("SELECT volume_id FROM volume_matches WHERE tree=?", (tree,))
+            }
+
+    def mark_volume_matched(self, volume_id, tree, matched_at, *, index=False):
+        with self._transaction() as db:
+            db.execute(
+                """INSERT INTO volume_matches(volume_id, tree, matched_at) VALUES (?, ?, ?)
+                   ON CONFLICT(volume_id, tree) DO UPDATE SET matched_at=excluded.matched_at""",
+                (volume_id, tree, matched_at),
+            )
+            if index:
+                db.execute(
+                    "UPDATE volumes SET status='indexed', error=NULL WHERE id=?", (volume_id,)
+                )
 
     def matches(self, tree, xref=None, status=None):
         where, params = _filters(xref=xref, status=status)
