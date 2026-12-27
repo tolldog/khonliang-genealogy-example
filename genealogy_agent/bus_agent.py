@@ -11,6 +11,7 @@ from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
 from genealogy_agent.config import load_config
 from genealogy_agent.evidence_store import _PREDICATES
+from genealogy_agent.fit_judge import FitJudge
 from genealogy_agent.forest import TreeForest, load_forest_from_config
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.queries import migration_timeline, person_card, resolve_person
@@ -203,9 +204,18 @@ class GenealogyAgent(BaseAgent):
             await super().start()
             return
         workflow = await self._workflow({})
+        local_judge = FitJudge.from_config(
+            {"ollama": self._config.get("ollama", {})}, workflow.store,
+        )
+
+        def workflow_for_source(tree_name):
+            selected = workflow.for_tree(self._select_tree(tree_name), tree_name)
+            selected.fit_judge = local_judge
+            return selected
+
         worker = SourceWorker(
             workflow.store, stale_s=config.get("stale_minutes", 5) * 60,
-            workflow_for=lambda name: workflow.for_tree(self._select_tree(name), name),
+            workflow_for=workflow_for_source,
         )
         task = asyncio.create_task(worker.run(), name="genealogy-source-queue")
         task.add_done_callback(_source_worker_done)

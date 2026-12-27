@@ -3,13 +3,14 @@ import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, current_thread
 
 import pytest
 import requests
 
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.connectors import connectors
+from genealogy_agent.fit_judge import LIST_FIELDS, FitJudge
 from genealogy_agent.gedcom_parser import Event, GedcomTree, Person
 from genealogy_agent.source_queue import MAX_ATTEMPTS, SourceQueue, SourceWorker, _fallback_region
 from genealogy_agent.workflow import ResearchWorkflow
@@ -260,6 +261,38 @@ def test_promote_loc_reuses_existing_evidence_and_preserves_place_caveat(queue, 
     assert existing == evidence_id
 
 
+@pytest.mark.parametrize('versions', [(1, 2), (1, 2, 5), (1, 2, 4, 5)])
+def test_queue_migrates_missing_tables_regardless_of_recorded_versions(tmp_path, versions):
+    path = tmp_path / 'existing.db'
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            db.execute('CREATE TABLE schema_version(version INTEGER PRIMARY KEY)')
+            db.executemany('INSERT INTO schema_version VALUES (?)', ((v,) for v in versions))
+    finally:
+        db.close()
+    store = EvidenceStore(str(path))
+    [search_id] = store.enqueue_source_searches([_job('google_books')], now=1000)
+    assert store.source_results('tree', search_id=search_id)[0]['status'] == 'queued'
+
+
+def test_completed_search_persists_advisory_fit_review(queue, monkeypatch, payloads):
+    source = 'open_archives'
+    monkeypatch.setattr(requests.Session, 'get',
+                        lambda *args, **kwargs: Response(payloads[source]))
+    verdict = dict(fit='possibly', confidence=0.6, record_role='bride')
+    verdict.update({field: [] for field in LIST_FIELDS})
+    queue.workflow.fit_judge = FitJudge(client=lambda *_: json.dumps(verdict))
+    worker = SourceWorker(queue.store, clock=queue.clock, workflow_for=lambda _: queue.workflow)
+    [search_id] = queue.store.enqueue_source_searches([_job(source, person='@NL@')], now=1000)
+    assert asyncio.run(worker.process_one(worker.sources[source]))
+    [result] = queue.hits(search_id=search_id)
+    [review] = result['fit_review']
+    assert review['record']['id'] == result['hits'][0]['id']
+    assert review['fit'] == 'possibly'
+    assert not queue.store.search_evidence(person='@NL@')
+
+
 def test_restart_recovers_only_stale_claim(queue):
     [old, recent] = queue.store.enqueue_source_searches(
         [_job('open_archives'), _job('google_books')], now=1000)
@@ -315,22 +348,22 @@ def test_worker_survives_claim_failure_and_uses_its_own_pool(queue, monkeypatch,
     thread_names = []
 
     def get(self, url, **kwargs):
-        from threading import current_thread
-
         thread_names.append(current_thread().name)
         return Response(payloads[loc if 'loc.gov' in url else books])
 
     monkeypatch.setattr(queue.store, 'claim_source_search', flaky_claim)
     monkeypatch.setattr(requests.Session, 'get', get)
 
+    async def wait_for_results():
+        while any(queue.hits(search_id=id_)[0]['status'] != 'done'
+                  for id_ in (loc_id, books_id)):
+            await asyncio.sleep(0.01)
+
     async def drain():
         worker = SourceWorker(queue.store, sources=sources, clock=queue.clock, poll_s=0.01)
         task = asyncio.create_task(worker.run())
         try:
-            async with asyncio.timeout(2):
-                while any(queue.hits(search_id=id_)[0]['status'] != 'done'
-                          for id_ in (loc_id, books_id)):
-                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait_for_results(), timeout=2)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

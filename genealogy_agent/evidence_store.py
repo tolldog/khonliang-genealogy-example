@@ -203,7 +203,15 @@ class EvidenceStore(SourceStorage):
             db.executescript(_SCHEMA)
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (1,))
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (2,))
-            if not db.execute("SELECT 1 FROM schema_version WHERE version=4").fetchone():
+            queue_objects = db.execute("""
+                SELECT COUNT(*) FROM sqlite_master WHERE name IN (
+                    'source_searches', 'source_hits', 'source_search_tasks', 'source_pacing',
+                    'source_search_ready', 'source_hits_location', 'source_hits_year'
+                )
+            """).fetchone()[0]
+            if queue_objects != 7 or not db.execute(
+                "SELECT 1 FROM schema_version WHERE version=4"
+            ).fetchone():
                 db.executescript(f"BEGIN IMMEDIATE;\n{MIGRATION}\nCOMMIT;")
             try:
                 db.execute("""

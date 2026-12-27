@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from functools import cached_property
 from importlib import import_module
 
@@ -18,6 +19,7 @@ from .external.http import RateLimited, RetryableRequestError
 from .external.nara import ATTRIBUTION
 from .gedcom_parser import parse_year
 from .names import given_equivalents
+from .privacy import classify
 
 
 log = logging.getLogger(__name__)
@@ -108,8 +110,9 @@ class SourceQueue:
         birth, death = person.birth_year, person.death_year
         if not (person.given_name or person.surname):
             return []
-        if not death and (not birth or self.workflow.planner.current_year - birth < 120):
-            return []  # Do not send potentially living subjects to public APIs.
+        today = date(self.workflow.planner.current_year, 12, 31)
+        if not (birth or death) or classify(person, self.workflow.tree, today=today) != 'public':
+            return []  # Never send private subjects, or search with no usable date window.
         variants = _name_variants(person, lambda: self._recorded_surnames.get(person.xref, ()))
         events = self._events(person)
         ranked = getattr(self.workflow, 'rank_sources', None)
@@ -242,12 +245,15 @@ class SourceWorker:
         network_count = sum(connector.fetch is not None for connector in self.sources.values())
         pool = ThreadPoolExecutor(max_workers=max(1, network_count),
                                   thread_name_prefix='source-queue')
+        tasks = [asyncio.create_task(self._run_source(connector, pool))
+                 for connector in self.sources.values()]
+        tasks.append(asyncio.create_task(self._recover()))
         try:
-            async with asyncio.TaskGroup() as group:
-                for connector in self.sources.values():
-                    group.create_task(self._run_source(connector, pool))
-                group.create_task(self._recover())
+            await asyncio.gather(*tasks)
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             pool.shutdown(wait=False, cancel_futures=True)
 
     async def _recover(self):
@@ -323,9 +329,6 @@ class SourceWorker:
             workflow = self.workflow_for(search['tree'])
         except LookupError:
             return
-        judge = getattr(workflow, 'judge_person_fit', None)
-        if judge is None:
-            return
         candidates = []
         for hit in hits:
             names = [person for person in hit['persons']
@@ -336,8 +339,9 @@ class SourceWorker:
                 candidate['relatives'] = names[1:]
             candidates.append(candidate)
         try:
-            review = judge(xref=search['person_xref'], sources=(), external_hits=candidates,
-                           max_candidates=25, votes=1, record=False)
+            review = workflow.judge_person_fit(
+                xref=search['person_xref'], sources=(), external_hits=candidates,
+                max_candidates=25, votes=1, record=False)
         except Exception as exc:
             log.warning('Source fit review deferred (%s)', type(exc).__name__)
         else:
