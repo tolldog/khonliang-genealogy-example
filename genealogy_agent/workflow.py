@@ -414,6 +414,8 @@ class ResearchWorkflow:
                         yield Candidate.from_person(tree, person, name)
         if "evidence" in sources:
             names = [target.full_name, *profile["name_variants"]]
+            names.extend(" ".join(filter(None, (given, surname or target.surname)))
+                         for given, surname in target.aliases)
             pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)",
                                  re.IGNORECASE)
             for row in self.store.search_evidence(limit=-1):

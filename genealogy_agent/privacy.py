@@ -11,7 +11,8 @@ def classify(person, tree, *, today=None):
         return "public"
     birth = person.birth_date.strip().upper()
     years = [int(year) for year in re.findall(r"(?<!\d)[1-9]\d{3}(?!\d)", birth)]
-    if not years or re.search(r"\b(?:AFT|AFTER)\b", birth):
+    if (not years or re.search(r"\b(?:AFT|AFTER)\b", birth)
+            or (birth.startswith("FROM ") and " TO " not in birth)):
         return "private"
     latest = max(years)
     if re.match(r"^(?:ABT|ABOUT|CAL|EST|CIRCA|CA\.?)\b|^~", birth):

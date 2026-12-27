@@ -123,13 +123,14 @@ def person_profile(tree, person, tree_name=""):
     places = {}
     events = [(person.birth_date, person.birth_place), (person.death_date, person.death_place)]
     events.extend((event.date, event.place) for event in person.residences)
+    events.extend((event.date, event.place) for event in person.events)
     for when, place in events:
         if place:
             year = _year(when)
             bucket = str(year // 10 * 10) if year else "undated"
             if place not in places.setdefault(bucket, []):
                 places[bucket].append(place)
-    return profile | {"places_by_decade": places,
+    return profile | {"places_by_decade": places, "aliases": person.aliases,
                       "given_name_variants": sorted(given_equivalents(person.given_name))}
 
 
@@ -143,7 +144,8 @@ class Candidate:
     @classmethod
     def from_person(cls, tree, person, tree_name):
         return cls("", "tree", {"given_name": person.given_name, "surname": person.surname,
-                                "sex": person.sex}, (tree, person, tree_name))
+                                "sex": person.sex, "aliases": person.aliases},
+                   (tree, person, tree_name))
 
     def materialize(self):
         if self.tree_person is not None:
@@ -491,8 +493,16 @@ class FitJudge:
         if self._name_lookup is not None:
             yield from self._name_lookup(target, candidates)
             return
-        pool = [(c.data["given_name"], c.data["surname"], c.data["sex"], c) for c in candidates]
+        pool = []
+        for candidate in candidates:
+            data = candidate.data
+            pool.append((data["given_name"], data["surname"], data["sex"], candidate))
+            if candidate.source == "tree":
+                pool.extend((given, surname or data["surname"], data["sex"], candidate)
+                            for given, surname in data.get("aliases", ()))
         variants = [(target["given_name"], target["surname"], None)]
+        variants.extend((given, surname or target["surname"], None)
+                        for given, surname in target.get("aliases", ()))
         for name in target.get("name_variants", ()):
             given, _, surname = name.rpartition(" ")
             variants.append((given or name, surname or target["surname"], None))

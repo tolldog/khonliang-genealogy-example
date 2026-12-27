@@ -8,7 +8,7 @@ import pytest
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external import ExternalHit
 from genealogy_agent.fit_judge import Candidate, FitJudge, person_profile, prepare_geography
-from genealogy_agent.gedcom_parser import Family, GedcomTree, Person
+from genealogy_agent.gedcom_parser import Event, Family, GedcomTree, Person
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -157,6 +157,18 @@ def test_retrieval_ranks_typo_and_nickname_below_exact(family):
     assert rows[0]["record"]["label"] == "exact"
     assert {row["record"]["label"] for row in rows[1:]} == {"nickname", "typo"}
     assert rows[0]["pre_rank"] > max(row["pre_rank"] for row in rows[1:])
+
+
+def test_parsed_aliases_and_placed_events_inform_ranking(family):
+    tree, target = family
+    target.aliases = [("Wyatt", "Example")]
+    target.events = [Event("LAND", date="1880", place="Rensselaer County, New York")]
+    row, = FitJudge(client=lambda *_: judgment()).rank(person_profile(tree, target), [
+        candidate("deed", name="Wyatt Example", date="1880",
+                  place="Rensselaer County, New York"),
+    ])
+    assert row["score"] > 0.75
+    assert any("rensselaer" in reason for reason in row["reasons"])
 
 
 def test_workflow_retrieves_all_sources_and_saves_only_proposed_leads(tmp_path, family):
