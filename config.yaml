@@ -10,6 +10,13 @@ app:
   gedcom: "data/Toll Family Tree.ged"
   gedcoms: {}                              # name: path pairs for multi-tree
   knowledge_db: "data/knowledge.db"
+  evidence_db: "data/evidence.db"
+
+external:
+  wikitree_app_id: "khonliang-genealogy"
+  cache_dir: "data/cache"
+  loc_min_interval_s: 3.5
+  nara_enabled: true
 
 ollama:
   url: "http://localhost:11434"

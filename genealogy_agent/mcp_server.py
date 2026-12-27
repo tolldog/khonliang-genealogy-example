@@ -12,7 +12,7 @@ Usage:
 import argparse
 import json
 import logging
-import re
+from functools import wraps
 
 from khonliang.gateway.blackboard import Blackboard
 from khonliang.knowledge.store import KnowledgeStore
@@ -21,6 +21,7 @@ from khonliang.mcp import KhonliangMCPServer
 
 from genealogy_agent.config import load_config
 from genealogy_agent.gedcom_parser import GedcomTree
+from genealogy_agent.workflow import ResearchWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         self, tree: GedcomTree, feedback_store=None,
         heuristic_pool=None, personality_registry=None,
         forest=None, cross_matcher=None, match_agent=None,
-        importer=None, **kwargs
+        importer=None, *, workflow: ResearchWorkflow | None = None, **kwargs
     ):
         super().__init__(**kwargs)
         self.add_guide("genealogy_guide", "genealogy research workflow, evidence standards, and tree tools")
@@ -49,12 +50,14 @@ class GenealogyMCPServer(KhonliangMCPServer):
         self.cross_matcher = cross_matcher
         self.match_agent = match_agent
         self.importer = importer
+        self.workflow = workflow
 
     def create_app(self):
         app = super().create_app()
         self._register_tree_tools(app)
         self._register_training_tools(app)
         self._register_forest_tools(app)
+        self._register_workflow_tools(app)
         self._register_genealogy_guide(app)
         return app
 
@@ -68,7 +71,8 @@ class GenealogyMCPServer(KhonliangMCPServer):
         def genealogy_guide(topic: str = "workflow") -> str:
             """Genealogy research workflow, evidence standards, and tool catalog.
 
-            topic: workflow | evidence | tools | matching (default: workflow).
+            topic: workflow | evidence | tools | matching | integrations (default: workflow).
+            Matching and integrations depend on server configuration.
             """
             sections = self._genealogy_guide_sections()
             if topic in sections:
@@ -89,6 +93,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         has_forest = bool(self.forest)
         has_match = bool(self.cross_matcher and self.forest)
         has_import = bool(self.importer and self.forest)
+        has_workflow = self.workflow is not None
         training = []
         if self.feedback_store:
             training.append("feedback_stats")
@@ -107,10 +112,24 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "3. Trace lines: `tree_ancestors` / `tree_descendants` (set generations); "
             "`tree_migration` follows a line's places over time.",
             "4. Inspect: `tree_gaps` surfaces missing/uncertain relationships; "
+            "`research_avenues` prioritizes concrete record sets and searches for a line. "
             "`tree_context <name>` returns the raw LLM context for one person (what "
             "the agent sees) — it takes a person NAME, not a free-text query.",
         ]
-        n = 5
+        if has_workflow:
+            wf.extend([
+                "5. Start a session: `research_brief` or `person_support`; run `verify_tree` "
+                "to prioritize weak or conflicting relationships. Use `snapshot_register` "
+                "to record the source GEDCOM.",
+                "6. Plan work: `tasks_sync` turns research leads into tasks, `task_list` "
+                "shows open work, and `task_update` records progress.",
+                "7. Gather and review: `external_lookup` finds leads (see topic=integrations); "
+                "`evidence_add` and `evidence_search` manage evidence. Use `assertion_add` "
+                "and `assertion_update` to record and review claims.",
+                "8. Correct the master tree in Ancestry: build a worklist with `correction_add` "
+                "and `corrections_list`, then use `correction_update` after manual review.",
+            ])
+        n = len(wf)
         if has_match:
             wf.append(f"{n}. Resolve identities across trees: `match_scan <tree_a> "
                       "<tree_b>` proposes candidates; `match_confirm <xref_a> "
@@ -127,7 +146,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "# Tool catalog (this server)\n",
             "TREE: tree_summary, tree_search, tree_person, tree_ancestors, "
             "tree_descendants, tree_migration, tree_context (raw context for one "
-            "person by name), tree_gaps.",
+            "person by name), tree_gaps, research_avenues (prioritized record leads).",
         ]
         if has_forest:
             forest_line = "FOREST: forest_list, forest_search"
@@ -136,6 +155,13 @@ class GenealogyMCPServer(KhonliangMCPServer):
             if has_import:
                 forest_line += ", import_gedcom, export_gedcom"
             tools.append(forest_line + ".")
+        if has_workflow:
+            tools.append(
+                "RESEARCH WORKFLOW: verify_tree, person_support, tasks_sync, task_list, "
+                "task_update, evidence_add, evidence_search, external_lookup, assertion_add, "
+                "assertion_update, correction_add, corrections_list, correction_update, "
+                "research_brief, snapshot_register."
+            )
         if training:
             tools.append("TRAINING / introspection: " + ", ".join(training) + ".")
         # Base khonliang tools: catalog/coding_guide/response_modes are always
@@ -179,6 +205,16 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "Reviewer Adjudicator) pipeline adjudicates uncertain matches.\n"
                 "4. `match_confirm <xref_a> <xref_b>` records a reviewed match; leave "
                 "uncertain ones unmerged rather than assert a false identity."
+            )
+        if has_workflow:
+            sections["integrations"] = (
+                "# External research integrations\n\n"
+                "`external_lookup` supports `links` (manual links, no network), "
+                "`wikitree` (WikiTree profiles), `loc` (Library of Congress newspapers), "
+                "and `nara` (National Archives catalog, when configured).\n\n"
+                "Never automate access to Ancestry, Find a Grave, or FamilySearch records: "
+                "return links for manual review only. NARA results are transient and are "
+                "never automatically saved, even with `attach=true`."
             )
         return sections
 
@@ -254,28 +290,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
             if not person:
                 return f"Person '{name}' not found."
 
-            ancestors = tree.get_ancestors(person.xref, generations=generations)
-            all_people = [person] + ancestors
+            from genealogy_agent.queries import migration_timeline
 
-            moves = []
-            for p in all_people:
-                year = None
-                for date_str in [p.birth_date, p.death_date]:
-                    if date_str:
-                        m = re.search(r"\d{4}", date_str)
-                        if m:
-                            year = int(m.group())
-                            break
-                place = p.birth_place or p.death_place or ""
-                if place:
-                    moves.append({
-                        "name": p.full_name,
-                        "year": year,
-                        "birth_place": p.birth_place,
-                        "death_place": p.death_place,
-                    })
-
-            moves.sort(key=lambda x: x["year"] or 9999)
+            moves = migration_timeline(tree, person, generations=generations)
 
             lines = [f"Migration timeline for {person.full_name}'s line:\n"]
             for m in moves:
@@ -305,6 +322,24 @@ class GenealogyMCPServer(KhonliangMCPServer):
             if name:
                 return analyzer.summary(root_name=name)
             return analyzer.summary()
+
+        @app.tool()
+        def research_avenues(
+            name: str = "", generations: int = 12, kinds: str = "",
+            limit: int = 25, format: str = "markdown",
+        ) -> str:
+            """Prioritize record searches for direct ancestors, or the whole tree.
+
+            kinds: comma-separated conflict, immigrant, dead_end, census_gap,
+            unsourced_vital, missing_vital (empty selects all).
+            format: markdown or json.
+            """
+            from genealogy_agent.research_avenues import render_avenues
+
+            try:
+                return render_avenues(tree, name, generations, kinds, limit, format)
+            except ValueError as exc:
+                return str(exc)
 
         @app.resource("tree://summary")
         def tree_summary_resource() -> str:
@@ -354,6 +389,160 @@ class GenealogyMCPServer(KhonliangMCPServer):
                     )
                 return "\n".join(lines)
 
+
+    def _register_workflow_tools(self, app) -> None:
+        # Tools read self.workflow per call so import_gedcom can swap in a refreshed tree.
+        if self.workflow is None:
+            return
+
+        def workflow_tool(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except (LookupError, ValueError) as exc:
+                    return str(exc)
+
+            return app.tool()(wrapped)
+
+        def json_result(result) -> str:
+            return json.dumps(result, indent=2, ensure_ascii=False)
+
+        def csv(value: str) -> list[str]:
+            return [part.strip() for part in value.split(",") if part.strip()]
+
+        def ids(value: str) -> list[int]:
+            try:
+                return [int(part) for part in csv(value)]
+            except ValueError as exc:
+                raise ValueError("evidence_ids must contain comma-separated integers.") from exc
+
+        def validate_format(format: str) -> None:
+            if format not in ("markdown", "json"):
+                raise ValueError("Format must be 'markdown' or 'json'.")
+
+        @workflow_tool
+        def verify_tree(
+            name: str = "", generations: int = 12, grades: str = "",
+            limit: int = 30, format: str = "markdown", record: bool = True,
+        ) -> str:
+            """Score relationships for research triage; record=False previews without saving.
+
+            grades: comma-separated conflicted, doubtful, weak, moderate, strong (empty for all).
+            format: markdown or json.
+            """
+            validate_format(format)
+            scores = self.workflow.verify_tree(
+                name=name, generations=generations, grades=csv(grades) or None, limit=limit,
+                record=record,
+            )
+            return scores["markdown"] if format == "markdown" else json_result(scores)
+
+        @workflow_tool
+        def person_support(name: str = "", xref: str = "", format: str = "json") -> str:
+            """Review a person's support, relationships, and overlay as JSON or a Markdown brief."""
+            validate_format(format)
+            if format == "markdown":
+                return self.workflow.research_brief(name=name, xref=xref)
+            return json_result(self.workflow.person_support(name=name, xref=xref))
+
+        @workflow_tool
+        def tasks_sync(name: str = "", generations: int = 12, limit: int = 200) -> str:
+            """Create or refresh research tasks from research avenues and low-scoring edges."""
+            return json_result(
+                self.workflow.sync_tasks(name=name, generations=generations, limit=limit)
+            )
+
+        @workflow_tool
+        def task_list(
+            status: str = "open", person: str = "", kind: str = "", origin: str = "",
+            limit: int = 30,
+        ) -> str:
+            """List research tasks by status, person, kind, or origin."""
+            return json_result(self.workflow.task_list(
+                status=status, person=person, kind=kind, origin=origin, limit=limit,
+            ))
+
+        @workflow_tool
+        def task_update(task_id: int, status: str, note: str = "", evidence_ids: str = "") -> str:
+            """Update a research task with a status, note, or comma-separated evidence IDs."""
+            return json_result(self.workflow.task_update(task_id, status, note, ids(evidence_ids)))
+
+        @workflow_tool
+        def evidence_add(
+            kind: str, title: str, persons: str = "", url: str = "", system: str = "manual",
+            external_id: str = "", date: str = "", place: str = "", text: str = "",
+            snippet: str = "",
+        ) -> str:
+            """Save evidence in the overlay; persons is a comma-separated list of GEDCOM xrefs."""
+            return json_result(self.workflow.evidence_add(
+                kind, title, persons=csv(persons), url=url, system=system,
+                external_id=external_id, date=date, place=place, text=text, snippet=snippet,
+            ))
+
+        @workflow_tool
+        def evidence_search(
+            query: str = "", person: str = "", system: str = "", kind: str = "", limit: int = 30,
+        ) -> str:
+            """Search saved evidence by text, person, system, or kind."""
+            return json_result(self.workflow.evidence_search(
+                query=query, person=person, system=system, kind=kind, limit=limit,
+            ))
+
+        @workflow_tool
+        def external_lookup(
+            system: str, name: str = "", xref: str = "", query: str = "", limit: int = 10,
+            attach: bool = False,
+        ) -> str:
+            """Find leads in links, wikitree, loc, or nara; NARA results are never auto-saved."""
+            return json_result(self.workflow.external_lookup(
+                system, name=name, xref=xref, query=query, limit=limit, attach=attach,
+            ))
+
+        @workflow_tool
+        def assertion_add(
+            subject: str, predicate: str, obj: str, confidence: float,
+            evidence_ids: str = "", note: str = "",
+        ) -> str:
+            """Record a claim and any supporting evidence (comma-separated IDs)."""
+            return json_result(self.workflow.assertion_add(
+                subject, predicate, obj, confidence, ids(evidence_ids), note,
+            ))
+
+        @workflow_tool
+        def assertion_update(assertion_id: int, status: str, note: str = "") -> str:
+            """Set the review status of an existing claim."""
+            return json_result(self.workflow.assertion_update(assertion_id, status, note))
+
+        @workflow_tool
+        def correction_add(
+            person_xref: str, field: str, current: str, proposed: str, rationale: str,
+            evidence_ids: str = "",
+        ) -> str:
+            """Propose a manual Ancestry correction with optional comma-separated evidence IDs."""
+            return json_result(self.workflow.correction_add(
+                person_xref, field, current, proposed, rationale, ids(evidence_ids),
+            ))
+
+        @workflow_tool
+        def corrections_list(status: str = "open") -> str:
+            """List proposed corrections by status."""
+            return json_result(self.workflow.corrections_list(status=status))
+
+        @workflow_tool
+        def correction_update(correction_id: int, status: str, note: str = "") -> str:
+            """Mark a proposed correction reviewed or manually applied in Ancestry."""
+            return json_result(self.workflow.correction_update(correction_id, status, note))
+
+        @workflow_tool
+        def research_brief(name: str = "", xref: str = "") -> str:
+            """Start a research session with a person's summary, leads, and suggested next steps."""
+            return self.workflow.research_brief(name=name, xref=xref)
+
+        @workflow_tool
+        def snapshot_register() -> str:
+            """Register the current GEDCOM snapshot; repeat calls reuse the same snapshot."""
+            return json_result(self.workflow.register_snapshot())
 
     def _register_forest_tools(self, app) -> None:
         forest = self.forest
@@ -412,6 +601,13 @@ class GenealogyMCPServer(KhonliangMCPServer):
             def import_gedcom(path: str, name: str = "") -> str:
                 """Import a GEDCOM file with sanity checking. Returns import status and any issues found."""
                 result = importer.import_file(path, name=name or None)
+                if self.workflow is not None and result.status != "rejected":
+                    imported = self.workflow.for_tree(
+                        forest.get_tree(result.tree_name), result.tree_name,
+                    )
+                    imported.register_snapshot()
+                    if result.tree_name == self.workflow.tree_name:
+                        self.workflow = imported
                 return result.display
 
             @app.tool()
@@ -452,6 +648,11 @@ def main():
 
     forest = load_forest_from_config(config)
     tree = forest.default_tree
+    tree_name = forest.default_name
+    if tree is None or tree_name is None:
+        parser.error("No tree configured; set app.gedcom or app.gedcoms.")
+    workflow = ResearchWorkflow.from_config(config, tree, tree_name=tree_name)
+    workflow.register_snapshot()
 
     knowledge_db = config["app"].get("knowledge_db", "data/knowledge.db")
     store = KnowledgeStore(knowledge_db)
@@ -484,6 +685,7 @@ def main():
         forest=forest,
         cross_matcher=cross_matcher,
         importer=importer,
+        workflow=workflow,
     )
 
     app = server.create_app()

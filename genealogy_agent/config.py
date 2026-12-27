@@ -70,8 +70,15 @@ def _defaults() -> Dict[str, Any]:
             "gedcom": "data/Toll Family Tree.ged",
             "gedcoms": {},
             "knowledge_db": "data/knowledge.db",
+            "evidence_db": "data/evidence.db",
             "max_context_persons": 100,
             "max_context_persons_fact_checker": 150,
+        },
+        "external": {
+            "wikitree_app_id": "khonliang-genealogy",
+            "cache_dir": "data/cache",
+            "loc_min_interval_s": 3.5,
+            "nara_enabled": True,
         },
         "ollama": {
             "url": "http://localhost:11434",

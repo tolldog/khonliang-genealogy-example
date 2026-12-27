@@ -291,6 +291,11 @@ python -m genealogy_agent.tool websearch "Roger Tolle"
 python -m genealogy_agent.tool query "Who were Timothy's grandparents?"
 ```
 
+| Command | Description |
+|---------|-------------|
+| `genealogy avenues <gedcom> [name]` | Prioritize [research avenues](docs/research-avenues.md) for the tree or a person's ancestors |
+| `python -m genealogy_agent.tool avenues [name]` | Run the same plan against `GEDCOM_FILE` |
+
 ## MCP Server (for Claude Code / external LLMs)
 
 The genealogy MCP server exposes tree queries, knowledge tools, and training features so external LLMs can interact with the family tree directly.
@@ -328,6 +333,7 @@ Add to `.mcp.json` for Claude Code:
 | `tree_migration(name)` | Migration timeline through ancestor line |
 | `tree_context(name)` | Raw LLM context for a person |
 | `tree_gaps(name)` | Gap analysis and research opportunities |
+| `research_avenues(name, generations, kinds, limit, format)` | Prioritized record collections and search queries |
 
 ### Training Tools
 
@@ -338,6 +344,12 @@ Add to `.mcp.json` for Claude Code:
 | `personality_list` | Available @mention personalities |
 
 Plus all khonliang tools: `knowledge_search`, `knowledge_ingest`, `triple_add`, `blackboard_post`, `invoke_role`, etc.
+
+## Khonliang Bus Agent
+
+Register `genealogy-primary` on the khonliang bus to query GEDCOM trees and get prioritized
+research avenues through the shared `khonliang` MCP server. See the
+[bus agent guide](docs/bus-agent.md) for setup, skills, and deployment.
 
 ## Configuration
 

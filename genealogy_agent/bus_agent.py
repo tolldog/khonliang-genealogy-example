@@ -1,0 +1,668 @@
+"""Expose local GEDCOM queries and research planning on the khonliang bus."""
+
+import asyncio
+import os
+from pathlib import Path
+
+from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
+
+from genealogy_agent.config import load_config
+from genealogy_agent.forest import TreeForest, load_forest_from_config
+from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.queries import migration_timeline, person_card, resolve_person
+from genealogy_agent.tree_analysis import TreeAnalyzer
+from genealogy_agent.workflow import ResearchWorkflow
+
+
+def _text(description: str, **schema) -> dict:
+    return {"type": "string", "description": description, **schema}
+
+
+def _integer(default: int, description: str) -> dict:
+    return {"type": "integer", "description": description, "default": default, "minimum": 0}
+
+
+def _list(description: str, item_type: str = "string") -> dict:
+    return {
+        "description": f"{description} Accepts an array or a comma-separated string.",
+        "anyOf": [{"type": "array", "items": {"type": item_type}}, {"type": "string"}],
+    }
+
+
+def _required_id(description: str) -> dict:
+    return {"type": "integer", "description": description, "minimum": 1, "required": True}
+
+
+def _boolean(default: bool, description: str) -> dict:
+    return {"type": "boolean", "description": description, "default": default}
+
+
+def _get_text(args: dict, key: str, default: str = "") -> str:
+    value = args.get(key, default)
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string.")
+    return value.strip()
+
+
+def _get_integer(args: dict, key: str, default: int) -> int:
+    value = args.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} must be a nonnegative integer.")
+    return value
+
+
+def _get_boolean(args: dict, key: str, default: bool) -> bool:
+    value = args.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean.")
+    return value
+
+
+def _get_list(args: dict, key: str, item_type: type = str) -> list | None:
+    if key not in args:
+        return None
+    value = args[key]
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",") if part.strip()]
+        if item_type is str:
+            return items
+        try:
+            value = [int(item) for item in items]
+        except ValueError:
+            value = None
+    if isinstance(value, list):
+        if item_type is str and all(isinstance(item, str) for item in value):
+            return value
+        if item_type is int and all(type(item) is int and item > 0 for item in value):
+            return value
+    label = "strings" if item_type is str else "positive integers"
+    raise ValueError(f"{key} must be a list of {label} or a comma-separated string.")
+
+
+def _get_id(args: dict, key: str) -> int:
+    value = _get_integer(args, key, 0)
+    if not value:
+        raise ValueError(f"{key} must be a positive integer.")
+    return value
+
+
+def _counts(tree: GedcomTree) -> dict:
+    return {
+        "persons": len(tree.persons), "families": len(tree.families), "sources": len(tree.sources),
+    }
+
+
+_TREE = dict(tree=_text("Name of a configured tree; omit to use the default tree."))
+_PERSON = dict(
+    **_TREE,
+    name=_text("Person's name; use xref when names are ambiguous."),
+    xref=_text("Exact GEDCOM person ID, such as @I1@; takes precedence over name."),
+)
+_GENERATIONS = _integer(12, "Maximum generations back when a root is specified.")
+_LIMIT = _integer(50, "Maximum results to return.")
+_EVIDENCE_IDS = _list("IDs of supporting evidence.", "integer")
+_NOTE = _text("Research note.")
+_TASK_STATUSES = ["open", "in_progress", "blocked", "done", "wontfix"]
+_ASSERTION_STATUSES = ["proposed", "supported", "refuted", "confirmed", "needs_review"]
+_CORRECTION_STATUSES = ["open", "applied_in_ancestry", "rejected"]
+_EVIDENCE_TEXT = {
+    "url": _text("URL for the source."),
+    "system": _text("System or site providing the source."),
+    "external_id": _text("Record ID in the source system."),
+    "date": _text("Date recorded by the source."),
+    "place": _text("Place recorded by the source."),
+    "text": _text("Source text or transcription."),
+    "snippet": _text("Short excerpt or summary."),
+}
+
+
+class GenealogyAgent(BaseAgent):
+    """Research GEDCOM trees and maintain an overlay without changing the exports."""
+
+    agent_type = "genealogy"
+    module_name = "genealogy_agent.bus_agent"
+    WELCOME = Welcome(
+        role="Genealogy research over local GEDCOM family trees",
+        mission="Trace family history and prioritize concrete next steps from recorded evidence.",
+        entry_points=(
+            WelcomeEntryPoint("research_brief", "Start a research session for a person."),
+            WelcomeEntryPoint("verify_tree", "Assess which relationships need stronger evidence."),
+            WelcomeEntryPoint("task_list", "Find open research tasks to pick up."),
+            WelcomeEntryPoint("research_avenues", "Find evidence gaps and records to search next."),
+        ),
+    )
+
+    def __init__(self, agent_id: str, bus_url: str, config_path: str = ""):
+        super().__init__(agent_id, bus_url, config_path)
+        self._config = load_config(config_path or None)
+        self._config_dir = Path(
+            config_path or os.environ.get("CONFIG_FILE", "config.yaml")
+        ).absolute().parent
+        self._forest: TreeForest | None = None
+        self._workflows: dict[str, ResearchWorkflow] = {}
+        self._workflow_lock = asyncio.Lock()
+
+    def register_skills(self) -> list[Skill]:
+        specs = [
+            ("tree_summary", "Summarize people, families, and sources in a tree.", _TREE),
+            ("tree_search", "Find people by name, place, date, or occupation.", dict(
+                **_TREE,
+                query=_text("Text to match against records.", required=True, minLength=1),
+                limit=_integer(25, "Maximum people to return."),
+            )),
+            ("tree_person", "Show a person's record and immediate family.", _PERSON),
+            ("tree_ancestors", "List ancestors with their distance from the root.", dict(
+                **_PERSON, generations=_integer(4, "Maximum generations back."),
+            )),
+            ("tree_descendants", "List descendants of a person.", dict(
+                **_PERSON, generations=_integer(3, "Maximum generations forward."),
+            )),
+            ("tree_migration", "Trace birth and death locations across an ancestral line.", dict(
+                **_PERSON, generations=_integer(10, "Maximum generations back."),
+            )),
+            ("tree_gaps", "Count and summarize missing data and anomalies.", dict(
+                **_TREE, name=_text("Optional name to scope the dead-end lines."),
+            )),
+            ("research_avenues", "Rank research leads with record sets and search queries.", dict(
+                **_PERSON,
+                generations=_integer(12, "Maximum generations back when a root is specified."),
+                kinds=_list(
+                    "Filter by kind: conflict, immigrant, dead_end, census_gap, "
+                    "unsourced_vital, or missing_vital. Omit to include all kinds."
+                ),
+                limit=_integer(25, "Maximum avenues to return."),
+                format=_text("Also include a Markdown report if requested.",
+                             default="json", enum=["json", "markdown"]),
+            )),
+            ("forest_list", "List configured trees and their record counts.", _TREE),
+            ("reload", "Re-read GEDCOM files and register their snapshots.", _TREE),
+            ("verify_tree", "Score relationships; use record=false to skip saving scores.", dict(
+                **_PERSON,
+                generations=_GENERATIONS,
+                grades=_list("Filter by grade: strong, moderate, weak, doubtful, or conflicted."),
+                limit=_LIMIT,
+                record=_boolean(True, "Save the verification run to the overlay."),
+            )),
+            ("person_support", "Show evidence, relationship scores, and tasks for a person.",
+             _PERSON),
+            ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
+                **_PERSON,
+                generations=_GENERATIONS,
+                limit=_integer(200, "Maximum research leads to process."),
+                include_verifier=_boolean(True, "Include weak or conflicting relationships."),
+            )),
+            ("task_list", "List research tasks by status, person, kind, or origin.", dict(
+                **_TREE,
+                status=_text("Task status; use an empty string for all.",
+                             default="open", enum=["", *_TASK_STATUSES]),
+                person=_text("Person's name or GEDCOM xref."),
+                kind=_text("Task kind."),
+                origin=_text("Task origin."),
+                limit=_LIMIT,
+            )),
+            ("task_update", "Change a task's status and optionally add a note or evidence.", dict(
+                **_TREE,
+                task_id=_required_id("Research task ID."),
+                status=_text("New task status.", required=True, enum=_TASK_STATUSES),
+                note=_NOTE,
+                evidence_ids=_EVIDENCE_IDS,
+            )),
+            ("evidence_add", "Save a source and optionally link it to people.", dict(
+                **_TREE,
+                kind=_text(
+                    "Evidence category.", required=True,
+                    enum=["record", "newspaper", "grave", "tree_profile", "catalog",
+                          "document", "note"],
+                ),
+                title=_text("Title of the source or note.", required=True),
+                persons=_list("Names or GEDCOM xrefs of people linked to the source."),
+                **_EVIDENCE_TEXT,
+                metadata={"type": "object", "description": "Additional source metadata."},
+            )),
+            ("evidence_search", "Search stored evidence.", dict(
+                **_TREE,
+                query=_text("Text to match against evidence."),
+                person=_text("Person's name or GEDCOM xref."),
+                system=_text("System or site providing the source."),
+                kind=_text("Evidence category."),
+                limit=_LIMIT,
+            )),
+            ("external_lookup", "Find deep links or search external genealogy sources.", dict(
+                **_PERSON,
+                system=_text("Source to query.", required=True,
+                             enum=["links", "wikitree", "loc", "nara"]),
+                query=_text("Explicit search query; otherwise derive it from the person."),
+                limit=_integer(10, "Maximum hits to return."),
+                attach=_boolean(False, "Save results for the person where supported."),
+            )),
+            ("assertion_add", "Add a proposed claim about a person to the overlay.", dict(
+                **_TREE,
+                subject=_text("Subject's name or GEDCOM xref.", required=True),
+                predicate=_text("Assertion predicate.", required=True),
+                obj=_text("Value of the claim.", required=True),
+                confidence={"type": "number", "description": "Confidence in the claim.",
+                            "required": True},
+                evidence_ids=_EVIDENCE_IDS,
+                note=_NOTE,
+            )),
+            ("assertion_update", "Set the review status of an assertion.", dict(
+                **_TREE,
+                assertion_id=_required_id("Assertion ID."),
+                status=_text("New assertion status.", required=True, enum=_ASSERTION_STATUSES),
+                note=_NOTE,
+            )),
+            ("correction_add", "Queue a proposed manual correction to the Ancestry tree.", dict(
+                **_TREE,
+                person_xref=_text("Exact GEDCOM xref of the person.", required=True),
+                field=_text("Name of the field to correct.", required=True),
+                current=_text("Current value in Ancestry.", required=True),
+                proposed=_text("Proposed replacement value.", required=True),
+                rationale=_text("Why the correction is needed.", required=True),
+                evidence_ids=_EVIDENCE_IDS,
+            )),
+            ("corrections_list", "List proposed Ancestry corrections.", dict(
+                **_TREE,
+                status=_text("Correction status; use an empty string for all.",
+                             default="open", enum=["", *_CORRECTION_STATUSES]),
+            )),
+            ("correction_update", "Mark a correction applied in Ancestry or rejected.", dict(
+                **_TREE,
+                correction_id=_required_id("Correction ID."),
+                status=_text("New correction status.", required=True, enum=_CORRECTION_STATUSES),
+                note=_NOTE,
+            )),
+            ("research_brief", "Prepare a Markdown research brief for a person.", _PERSON),
+            ("snapshot_register", "Register the current GEDCOM export in the overlay.", _TREE),
+        ]
+        mutating = {
+            "reload", "verify_tree", "tasks_sync", "task_update", "evidence_add", "external_lookup",
+            "assertion_add", "assertion_update", "correction_add", "correction_update",
+            "snapshot_register",
+        }
+        long_running = {"verify_tree", "tasks_sync", "external_lookup"}
+        skills = []
+        for name, description, parameters in specs:
+            metadata: dict = {"read_only": name not in mutating}
+            if name == "verify_tree":
+                # The bus metadata is static; with default arguments this skill writes.
+                metadata["read_only_when"] = {"record": False}
+            skills.append(Skill(
+                name, description, parameters, metadata=metadata, strict_args=True,
+                default_timeout_s=120 if name in long_running else None,
+            ))
+        return skills
+
+    def _load_forest(self) -> TreeForest:
+        app = self._config["app"]
+        if app.get("gedcoms"):
+            paths = {
+                name: str(self._config_dir / path) for name, path in app["gedcoms"].items()
+            }
+            app = {**app, "gedcoms": paths}
+        elif app.get("gedcom"):
+            app = {**app, "gedcom": str(self._config_dir / app["gedcom"])}
+        return load_forest_from_config({**self._config, "app": app})
+
+    @property
+    def _trees(self) -> TreeForest:
+        if self._forest is None:
+            self._forest = self._load_forest()
+        return self._forest
+
+    def _select_tree(self, name: str) -> GedcomTree:
+        forest = self._trees
+        if name:
+            tree = forest.get_tree(name)
+            if tree is None:
+                available = ", ".join(forest.tree_names) or "none"
+                raise LookupError(f"Tree {name!r} not found. Available trees: {available}.")
+            return tree
+        tree = forest.default_tree
+        if tree is None:
+            raise LookupError("No tree configured; set app.gedcom or app.gedcoms.")
+        return tree
+
+    async def _workflow_for(self, name: str) -> ResearchWorkflow:
+        """Get or create a workflow while holding the workflow lock."""
+        if self._forest is None:
+            forest = await asyncio.to_thread(self._load_forest)
+            if self._forest is None:
+                self._forest = forest
+        tree = self._select_tree(name)
+        tree_name = name or self._trees.default_name
+        workflow = self._workflows.get(tree_name)
+        if workflow is None:
+            workflow = await asyncio.to_thread(
+                ResearchWorkflow.from_config, self._config, tree, tree_name,
+            )
+            self._workflows[tree_name] = workflow
+        return workflow
+
+    async def _workflow(self, args: dict) -> ResearchWorkflow:
+        async with self._workflow_lock:
+            return await self._workflow_for(_get_text(args, "tree"))
+
+    def _select_person(self, args: dict) -> tuple[GedcomTree, Person]:
+        tree = self._select_tree(_get_text(args, "tree"))
+        return tree, resolve_person(tree, _get_text(args, "name"), _get_text(args, "xref"))
+
+    def _list_trees(self, name: str) -> list[dict]:
+        forest = self._trees
+        names = [name] if name else forest.tree_names
+        return [
+            {
+                "name": key,
+                "is_default": key == forest.default_name,
+                **_counts(self._select_tree(key)),
+            }
+            for key in names
+        ]
+
+    @handler("tree_summary")
+    async def tree_summary(self, args: dict) -> dict:
+        tree = self._select_tree(_get_text(args, "tree"))
+        return {"summary": tree.get_summary(), **_counts(tree)}
+
+    @handler("tree_search")
+    async def tree_search(self, args: dict) -> dict:
+        query = _get_text(args, "query")
+        if not query:
+            raise ValueError("Provide a non-empty search query.")
+        limit = _get_integer(args, "limit", 25)
+        tree = self._select_tree(_get_text(args, "tree"))
+        people = [p.to_dict() for p in tree.search_persons(query)[:limit]]
+        return {"count": len(people), "people": people}
+
+    @handler("tree_person")
+    async def tree_person(self, args: dict) -> dict:
+        tree, person = self._select_person(args)
+        return person_card(tree, person)
+
+    @handler("tree_ancestors")
+    async def tree_ancestors(self, args: dict) -> dict:
+        generations = _get_integer(args, "generations", 4)
+        tree, person = self._select_person(args)
+        if hasattr(tree, "get_ancestor_generations"):
+            ancestors = [
+                {**ancestor.to_dict(), "generation": generation}
+                for generation, ancestor in tree.get_ancestor_generations(person.xref, generations)
+            ]
+        else:
+            ancestors = [p.to_dict() for p in tree.get_ancestors(person.xref, generations)]
+        return {"root": person.full_name, "ancestors": ancestors}
+
+    @handler("tree_descendants")
+    async def tree_descendants(self, args: dict) -> dict:
+        generations = _get_integer(args, "generations", 3)
+        tree, person = self._select_person(args)
+        descendants = tree.get_descendants(person.xref, generations)
+        return {"root": person.full_name, "descendants": [p.to_dict() for p in descendants]}
+
+    @handler("tree_migration")
+    async def tree_migration(self, args: dict) -> dict:
+        generations = _get_integer(args, "generations", 10)
+        tree, person = self._select_person(args)
+        timeline = migration_timeline(tree, person, generations)
+        return {"root": person.full_name, "timeline": timeline}
+
+    @handler("tree_gaps")
+    async def tree_gaps(self, args: dict) -> dict:
+        name = _get_text(args, "name")
+        tree = self._select_tree(_get_text(args, "tree"))
+        analyzer = TreeAnalyzer(tree)
+        if name:
+            resolve_person(tree, name=name)
+            dead_ends = analyzer.find_dead_ends_for(name)
+        else:
+            dead_ends = analyzer.find_dead_ends()
+        anomalies = analyzer.find_date_anomalies()
+        counts = {
+            "dead_ends": len(dead_ends),
+            "date_anomalies": len(anomalies),
+            "missing_data": len(analyzer.find_missing_data()),
+            "incomplete_families": len(analyzer.find_incomplete_families()),
+        }
+        lines = [
+            "=== Tree Analysis ===",
+            f"Total persons: {len(tree.persons)}",
+            f"Total families: {len(tree.families)}",
+            f"\nDead-end lines: {counts['dead_ends']}",
+        ]
+        lines.extend(f"  - {gap.description}" for gap in dead_ends[:10])
+        if anomalies:
+            lines.append(f"\nDate anomalies: {counts['date_anomalies']}")
+            lines.extend(f"  [{gap.severity}] {gap.description}" for gap in anomalies[:10])
+        lines.extend([
+            f"\nMissing data: {counts['missing_data']} persons",
+            f"Incomplete families: {counts['incomplete_families']}",
+        ])
+        return {"summary": "\n".join(lines), **counts}
+
+    @handler("research_avenues")
+    async def research_avenues(self, args: dict) -> dict:
+        from genealogy_agent.research_avenues import ResearchPlanner
+
+        name = _get_text(args, "name")
+        xref = _get_text(args, "xref")
+        generations = _get_integer(args, "generations", 12)
+        limit = _get_integer(args, "limit", 25)
+        output_format = _get_text(args, "format", "json")
+        if output_format not in ("json", "markdown"):
+            raise ValueError("format must be 'json' or 'markdown'.")
+        kinds = _get_list(args, "kinds")
+        tree = self._select_tree(_get_text(args, "tree"))
+        root = resolve_person(tree, name, xref) if (name or xref) else None
+        planner = ResearchPlanner(tree)
+        avenues = planner.avenues(
+            root_xref=root.xref if root else "", generations=generations, kinds=kinds, limit=limit,
+        )
+        result = {
+            "root": root.full_name if root else None,
+            "count": len(avenues),
+            "avenues": [avenue.to_dict() for avenue in avenues],
+        }
+        if output_format == "markdown":
+            result["markdown"] = planner.report(avenues)
+        return result
+
+    @handler("forest_list")
+    async def forest_list(self, args: dict) -> dict:
+        trees = self._list_trees(_get_text(args, "tree"))
+        return {"count": len(trees), "trees": trees}
+
+    @handler("reload")
+    async def reload(self, args: dict) -> dict:
+        name = _get_text(args, "tree")
+        async with self._workflow_lock:
+            if not name or self._forest is None:
+                self._forest = await asyncio.to_thread(self._load_forest)
+                self._workflows.clear()
+            else:
+                tree = self._select_tree(name)
+                await asyncio.to_thread(self._forest.load, name, tree.source_file)
+                self._workflows.pop(name, None)
+            trees = self._list_trees(name)
+            for tree_info in trees:
+                workflow = await self._workflow_for(tree_info["name"])
+                await asyncio.to_thread(workflow.register_snapshot)
+        totals = {
+            key: sum(tree[key] for tree in trees) for key in ("persons", "families", "sources")
+        }
+        return {"count": len(trees), "trees": trees, **totals}
+
+    @handler("verify_tree")
+    async def verify_tree(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.verify_tree,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 12),
+            grades=_get_list(args, "grades"),
+            limit=_get_integer(args, "limit", 50),
+            record=_get_boolean(args, "record", True),
+        )
+
+    @handler("person_support")
+    async def person_support(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.person_support, name=_get_text(args, "name"), xref=_get_text(args, "xref"),
+        )
+
+    @handler("tasks_sync")
+    async def tasks_sync(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.sync_tasks,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 12),
+            limit=_get_integer(args, "limit", 200),
+            include_verifier=_get_boolean(args, "include_verifier", True),
+        )
+
+    @handler("task_list")
+    async def task_list(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        tasks = await asyncio.to_thread(
+            workflow.task_list,
+            status=_get_text(args, "status", "open"),
+            person=_get_text(args, "person"),
+            kind=_get_text(args, "kind"),
+            origin=_get_text(args, "origin"),
+            limit=_get_integer(args, "limit", 50),
+        )
+        return {"tasks": tasks}
+
+    @handler("task_update")
+    async def task_update(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.task_update,
+            task_id=_get_id(args, "task_id"),
+            status=_get_text(args, "status"),
+            note=_get_text(args, "note"),
+            evidence_ids=_get_list(args, "evidence_ids", int) or (),
+        )
+
+    @handler("evidence_add")
+    async def evidence_add(self, args: dict) -> dict:
+        fields: dict = {key: _get_text(args, key) for key in _EVIDENCE_TEXT if key in args}
+        if "metadata" in args:
+            metadata = args["metadata"]
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be an object.")
+            fields["metadata"] = metadata
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.evidence_add,
+            kind=_get_text(args, "kind"),
+            title=_get_text(args, "title"),
+            persons=_get_list(args, "persons") or (),
+            **fields,
+        )
+
+    @handler("evidence_search")
+    async def evidence_search(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        evidence = await asyncio.to_thread(
+            workflow.evidence_search,
+            query=_get_text(args, "query"),
+            person=_get_text(args, "person"),
+            system=_get_text(args, "system"),
+            kind=_get_text(args, "kind"),
+            limit=_get_integer(args, "limit", 50),
+        )
+        return {"evidence": evidence}
+
+    @handler("external_lookup")
+    async def external_lookup(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.external_lookup,
+            system=_get_text(args, "system"),
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            query=_get_text(args, "query"),
+            limit=_get_integer(args, "limit", 10),
+            attach=_get_boolean(args, "attach", False),
+        )
+
+    @handler("assertion_add")
+    async def assertion_add(self, args: dict) -> dict:
+        confidence = args.get("confidence")
+        if type(confidence) not in (int, float):
+            raise ValueError("confidence must be a number.")
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.assertion_add,
+            subject=_get_text(args, "subject"),
+            predicate=_get_text(args, "predicate"),
+            obj=_get_text(args, "obj"),
+            confidence=confidence,
+            evidence_ids=_get_list(args, "evidence_ids", int) or (),
+            note=_get_text(args, "note"),
+        )
+
+    @handler("assertion_update")
+    async def assertion_update(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.assertion_update,
+            assertion_id=_get_id(args, "assertion_id"),
+            status=_get_text(args, "status"),
+            note=_get_text(args, "note"),
+        )
+
+    @handler("correction_add")
+    async def correction_add(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.correction_add,
+            person_xref=_get_text(args, "person_xref"),
+            field=_get_text(args, "field"),
+            current=_get_text(args, "current"),
+            proposed=_get_text(args, "proposed"),
+            rationale=_get_text(args, "rationale"),
+            evidence_ids=_get_list(args, "evidence_ids", int) or (),
+        )
+
+    @handler("corrections_list")
+    async def corrections_list(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        corrections = await asyncio.to_thread(
+            workflow.corrections_list, status=_get_text(args, "status", "open"),
+        )
+        return {"corrections": corrections}
+
+    @handler("correction_update")
+    async def correction_update(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.correction_update,
+            correction_id=_get_id(args, "correction_id"),
+            status=_get_text(args, "status"),
+            note=_get_text(args, "note"),
+        )
+
+    @handler("research_brief")
+    async def research_brief(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        markdown = await asyncio.to_thread(
+            workflow.research_brief, name=_get_text(args, "name"), xref=_get_text(args, "xref"),
+        )
+        return {"markdown": markdown}
+
+    @handler("snapshot_register")
+    async def snapshot_register(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(workflow.register_snapshot)
+
+
+def main() -> None:
+    asyncio.run(GenealogyAgent.from_cli().start())
+
+
+if __name__ == "__main__":
+    main()

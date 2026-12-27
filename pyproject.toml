@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "LLM-backed genealogy research tool powered by khonliang"
 requires-python = ">=3.10"
 dependencies = [
-    "ollama-khonliang[reporting] @ git+https://github.com/tolldog/ollama-khonliang.git",
+    "ollama-khonliang[reporting,mcp] @ git+https://github.com/tolldog/ollama-khonliang.git",
+    "khonliang-bus-lib @ git+https://github.com/tolldog/khonliang-bus-lib.git",
     "websockets>=12.0",
     "ddgs>=9.0",
     "beautifulsoup4>=4.12",
@@ -18,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 genealogy = "genealogy_agent.cli:main"
+genealogy-bus-agent = "genealogy_agent.bus_agent:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
