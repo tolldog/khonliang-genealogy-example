@@ -126,9 +126,10 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "anchors, frontier links, and trends. Use `snapshot_register` to save the export.",
                 "6. Plan work: `graph_clusters` finds groups and `graph_anomalies` flags "
                 "suspect patterns. `tasks_sync` queues leads, `task_list` shows open work, "
-                "and `task_update` records progress.",
+                "`task_update` records progress, and `fit_review` adds ranked identity leads.",
                 "7. Gather and review: `external_lookup` finds leads (see topic=integrations); "
-                "`evidence_add` and `evidence_search` manage evidence. Use `assertion_add` "
+                "`evidence_add` and `evidence_search` manage evidence. `judge_person_fit` ranks "
+                "candidate records as leads, not confirmations. Use `assertion_add` "
                 "and `assertion_update` to record and review claims.",
                 "8. Correct the master tree in Ancestry: build a worklist with `correction_add` "
                 "and `corrections_list`, then use `correction_update` after manual review.",
@@ -166,7 +167,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "graph_anomalies, person_support, tasks_sync, task_list, task_update, "
                 "evidence_add, evidence_search, external_lookup, assertion_add, assertion_update, "
                 "correction_add, corrections_list, correction_update, "
-                "research_brief, snapshot_register."
+                "research_brief, snapshot_register, judge_person_fit, fit_review."
             )
         if training:
             tools.append("TRAINING / introspection: " + ", ".join(training) + ".")
@@ -486,6 +487,32 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return scores["markdown"] if format == "markdown" else json_result(scores)
 
         @workflow_tool
+        def judge_person_fit(
+            name: str = "", xref: str = "", tree: str = "", sources: str = "tree,evidence",
+            records: list[dict] | None = None, external_hits: list[dict] | None = None,
+            max_candidates: int = 25, votes: int = 1, record: bool = False,
+        ) -> str:
+            """Rank identity leads for a person and optionally save proposed assertions."""
+            return json_result(self.workflow.judge_person_fit(
+                name=name, xref=xref, tree=tree, sources=csv(sources), records=records or (),
+                external_hits=external_hits or (), max_candidates=max_candidates,
+                votes=votes, record=record,
+            ))
+
+        @workflow_tool
+        def fit_review(task_id: int, tree: str = "", max_candidates: int = 25,
+                       votes: int = 1) -> str:
+            """Append ranked identity leads for a task to its notes."""
+            workflow = self.workflow
+            if tree and tree != workflow.tree_name:
+                selected = self.forest.get_tree(tree) if self.forest is not None else None
+                if selected is None:
+                    raise ValueError(f"Unknown tree: {tree!r}")
+                workflow = workflow.for_tree(selected, tree)
+            return json_result(workflow.fit_review(task_id, max_candidates=max_candidates,
+                                                   votes=votes))
+
+        @workflow_tool
         def confidence_report(
             name: str = "", xref: str = "", generations: int = 30, format: str = "markdown",
         ) -> str:
@@ -737,7 +764,7 @@ def main():
     tree_name = forest.default_name
     if tree is None or tree_name is None:
         parser.error("No tree configured; set app.gedcom or app.gedcoms.")
-    workflow = ResearchWorkflow.from_config(config, tree, tree_name=tree_name)
+    workflow = ResearchWorkflow.from_config(config, tree, tree_name=tree_name, forest=forest)
     workflow.register_snapshot()
 
     knowledge_db = config["app"].get("knowledge_db", "data/knowledge.db")

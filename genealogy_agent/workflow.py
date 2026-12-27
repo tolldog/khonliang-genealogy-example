@@ -1,6 +1,7 @@
 """Coordinate repeatable research without modifying the master tree."""
 
 import json
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 from itertools import chain, islice
@@ -11,9 +12,10 @@ from requests.exceptions import RequestException
 from .confidence import (
     GRADE_ORDER, ConfidenceMap, confidence_order, location_order, verification_priority,
 )
-from .evidence_store import EvidenceStore
-from .external import links, loc_newspapers, nara, wikitree
+from .evidence_store import EvidenceStore, _EVIDENCE_KINDS
+from .external import ExternalHit, links, loc_newspapers, nara, wikitree
 from .external.http import PoliteClient, RateLimited
+from .fit_judge import Candidate, FitJudge, person_profile, prepare_geography
 from .gedcom_parser import GedcomTree, Person
 from .graph_clusters import TreeGraph
 from .queries import person_card, resolve_person
@@ -79,7 +81,7 @@ class ResearchWorkflow:
     def __init__(
         self, tree: GedcomTree, store: EvidenceStore, tree_name: str = "default", *,
         external: dict | None = None, current_year: int | None = None,
-        clients: dict | None = None,
+        clients: dict | None = None, forest=None, fit_judge=None,
     ):
         self.tree = tree
         self.store = store
@@ -87,20 +89,26 @@ class ResearchWorkflow:
         self.planner = ResearchPlanner(tree, current_year)
         self._external = dict(external or {})
         self._clients = dict(clients or {})
+        self.forest = forest
+        self.fit_judge = fit_judge or FitJudge(store=store)
 
     @classmethod
     def from_config(
-        cls, config: dict, tree: GedcomTree, tree_name: str = "default",
+        cls, config: dict, tree: GedcomTree, tree_name: str = "default", *, forest=None,
+        fit_judge=None,
     ) -> "ResearchWorkflow":
         path = Path(config["app"].get("evidence_db", "data/evidence.db")).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        return cls(tree, EvidenceStore(str(path)), tree_name, external=config.get("external"))
+        store = EvidenceStore(str(path))
+        return cls(tree, store, tree_name, external=config.get("external"), forest=forest,
+                   fit_judge=fit_judge or FitJudge.from_config(config, store))
 
     def for_tree(self, tree: GedcomTree, tree_name: str) -> "ResearchWorkflow":
         """Same store and external settings, bound to another parsed tree."""
         return ResearchWorkflow(
             tree, self.store, tree_name, external=self._external,
             current_year=self.planner.current_year, clients=self._clients,
+            forest=self.forest, fit_judge=self.fit_judge,
         )
 
     def _optional_person(self, name, xref):
@@ -342,6 +350,144 @@ class ResearchWorkflow:
                 "graph",
             )
         return candidates
+
+    def judge_person_fit(self, person="", *, name="", xref="", tree=None,
+                         sources=("tree", "evidence"), records=(), external_hits=(),
+                         max_candidates=25, votes=1, record=False) -> list[dict]:
+        if tree and tree != self.tree_name:
+            selected = self.forest.get_tree(tree) if self.forest is not None else None
+            if selected is None:
+                raise ValueError(f"Unknown tree: {tree!r}")
+            return self.for_tree(selected, tree).judge_person_fit(
+                person, name=name, xref=xref, sources=sources, records=records,
+                external_hits=external_hits, max_candidates=max_candidates, votes=votes,
+                record=record,
+            )
+        if unknown := set(sources) - {"tree", "evidence", "records", "external"}:
+            raise ValueError(f"Unknown fit sources: {', '.join(sorted(unknown))}")
+        target = self._person_ref(person) if person else resolve_person(self.tree, name, xref)
+        profile = person_profile(self.tree, target, self.tree_name)
+        variants = self.store.assertions_for(target.xref, "name_variant", tree_name=self.tree_name)
+        profile["name_variants"] = sorted({row["obj"] for row in variants
+                                           if row["status"] != "refuted"})
+        if profile["name_variants"]:
+            # These overlay claims are unchecked strings, not parsed public person fields.
+            profile["privacy"] = "private"
+        verifier = self._verifier()
+        edges = set()
+        for family_xref in chain(target.family_child, target.family_spouse):
+            family = self.tree.families.get(family_xref)
+            if family is None:
+                continue
+            parents = [p for p in (family.husband, family.wife) if p in self.tree.persons]
+            if target.xref in parents:
+                if len(parents) == 2:
+                    edges.add(("spouse", *parents, family_xref))
+                for child in family.children:
+                    if child in self.tree.persons:
+                        edges.add(("parent_child", target.xref, child, family_xref))
+            if family_xref in target.family_child:
+                for parent in parents:
+                    edges.add(("parent_child", parent, target.xref, family_xref))
+        profile["link_grades"] = [
+            {"kind": kind, "from": a, "to": b, "grade": verifier.score_edge(
+                kind, a, b, family,
+            ).grade}
+            for kind, a, b, family in sorted(edges)
+        ]
+        ranges, place_fit = prepare_geography(self, target.xref)
+        profile["home_ranges"] = ranges
+        candidates = self._fit_candidates(target, profile, sources, records, external_hits)
+        ranked = self.fit_judge.rank(profile, candidates, max_candidates=max_candidates,
+                                     votes=votes, place_fit=place_fit)
+        if record:
+            self._record_fit_leads(target.xref, ranked)
+        return ranked
+
+    def _fit_candidates(self, target, profile, sources, records, external_hits):
+        if "tree" in sources:
+            trees = ((name, self.forest.get_tree(name)) for name in self.forest.tree_names
+                     ) if self.forest is not None else ((self.tree_name, self.tree),)
+            for name, tree in trees:
+                for person in tree.persons.values():
+                    if (name, person.xref) != (self.tree_name, target.xref):
+                        yield Candidate.from_person(tree, person, name)
+        names = [target.full_name, *profile["name_variants"]]
+        names.extend(" ".join(filter(None, (given, surname or target.surname)))
+                     for given, surname in target.aliases)
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)",
+                             re.IGNORECASE)
+
+        def candidate(source, row):
+            if not (row.get("name") or (row.get("metadata") or {}).get("name")):
+                for field in ("title", "snippet", "text"):
+                    if match := pattern.search(row.get(field) or ""):
+                        row = row | {"name": match.group()}
+                        break
+            return Candidate.from_record(source, row)
+
+        if "evidence" in sources:
+            for row in self.store.search_evidence(limit=-1):
+                yield candidate("evidence", row)
+        for hit in external_hits:
+            yield candidate("external", asdict(hit) if isinstance(hit, ExternalHit) else hit)
+        for row in records:
+            yield candidate("records", row)
+
+    def _record_fit_leads(self, xref, ranked):
+        leads = [row for row in ranked if row["fit"] == "same_person" and row["score"] >= 0.75]
+        if not leads:
+            return
+        existing = {row["obj"]: row["id"] for row in self.store.assertions_for(
+            xref, "same_as", tree_name=self.tree_name,
+        )}
+        for row in leads:
+            data, source = row["record"], row["source"]
+            evidence_ids = ()
+            if source == "tree":
+                obj = data["xref"] if data["tree"] == self.tree_name else (
+                    f'{data["tree"]}:{data["xref"]}'
+                )
+            elif source == "evidence":
+                evidence_ids = (data["id"],)
+                obj = f'evidence:{data["id"]}'
+            else:
+                system = data.get("system") or "fit_judge"
+                external_id = data.get("external_id") or row["key"]
+                obj = f"{system}:{external_id}"
+                if obj not in existing and system != "nara":
+                    kind = data.get("kind")
+                    evidence_ids = (self.store.add_evidence(
+                        kind if isinstance(kind, str) and kind in _EVIDENCE_KINDS else "record",
+                        data.get("title") or data["name"],
+                        url=data.get("url", ""), system=system, external_id=external_id,
+                        date=str(data.get("date") or data.get("birth_date") or ""),
+                        place=data.get("place") or data.get("birth_place") or "",
+                        text=data.get("text", ""), snippet=data.get("snippet", ""),
+                        metadata=data.get("metadata"),
+                    ),)
+            if obj not in existing:
+                existing[obj] = self.store.add_assertion(
+                    xref, "same_as", obj, confidence=min(0.6, row["score"]), status="proposed",
+                    evidence_ids=evidence_ids, source=f'fit_judge:{row["model"]}',
+                    note=f'LLM-only lead; ranking score {row["score"]:.3f}.',
+                    tree_name=self.tree_name,
+                )
+            row["assertion_id"] = existing[obj]
+
+    def fit_review(self, task_id, **options) -> dict:
+        task = self.store.get_task(task_id, self.tree_name)
+        ranked = self.judge_person_fit(xref=task["person_xref"], **options)
+        summary = "\n".join(
+            f'{row["score"]:.2f} {row["fit"]}: {row["record"]["name"]} '
+            f'({row["source"]}, {row["model"]}, {row["route"]})'
+            for row in ranked
+        )
+        task = self.store.update_task(
+            task_id, None, "Fit review (leads only):\n" + (summary or "No candidates."),
+            tree_name=self.tree_name,
+        )
+        return {"task": task, "candidates": ranked}
 
     def person_support(self, name="", xref="") -> dict:
         person = resolve_person(self.tree, name, xref)

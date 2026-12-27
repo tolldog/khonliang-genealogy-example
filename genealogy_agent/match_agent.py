@@ -5,17 +5,16 @@ Extends BaseRole with a match-specific system prompt and structured
 output parsing. Integrates with consensus via MatchVotingAgent wrapper.
 """
 
-import logging
-import re
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from khonliang.consensus import AgentVote
 from khonliang.roles.base import BaseRole
 
+from genealogy_agent.fit_judge import Candidate, FitJudge, person_profile
 from genealogy_agent.forest import QualifiedPerson, TreeForest
-
-logger = logging.getLogger(__name__)
+from genealogy_agent.gedcom_parser import GedcomTree
 
 
 @dataclass
@@ -28,6 +27,8 @@ class MatchAssessment:
     conflicts: List[str] = field(default_factory=list)
     recommendation: str = "review"  # "link" | "review" | "skip"
     reasoning: str = ""
+    model: str = ""
+    route: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -37,6 +38,8 @@ class MatchAssessment:
             "conflicts": self.conflicts,
             "recommendation": self.recommendation,
             "reasoning": self.reasoning,
+            "model": self.model,
+            "route": self.route,
         }
 
 
@@ -48,11 +51,12 @@ class MatchAgentRole(BaseRole):
     """
 
     def __init__(self, model_pool, forest: TreeForest, triple_store=None,
-                 heuristic_pool=None, **kwargs):
+                 heuristic_pool=None, fit_judge=None, **kwargs):
         super().__init__(role="match_agent", model_pool=model_pool, **kwargs)
         self.forest = forest
         self.triple_store = triple_store
         self.heuristic_pool = heuristic_pool
+        self.fit_judge = fit_judge or FitJudge()
         self._system_prompt = (
             "You are a genealogy record matching specialist. Your job is to "
             "evaluate whether two person records from different family trees "
@@ -110,146 +114,26 @@ class MatchAgentRole(BaseRole):
         person_b: QualifiedPerson,
         context: Optional[str] = None,
     ) -> MatchAssessment:
-        """Evaluate a specific match candidate with full context."""
-        prompt = self._build_comparison_prompt(person_a, person_b, context)
-        response, _ = await self._timed_generate(
-            prompt=prompt, system=self._effective_system_prompt()
-        )
-        return self._parse_assessment(response)
-
-    def _build_comparison_prompt(
-        self,
-        person_a: QualifiedPerson,
-        person_b: QualifiedPerson,
-        context: Optional[str] = None,
-    ) -> str:
-        """Build side-by-side comparison prompt with family context."""
-        pa = person_a.person
-        pb = person_b.person
-
-        lines = [
-            "Compare these two person records and determine if they refer "
-            "to the same individual.\n",
-            f"=== PERSON A (from tree '{person_a.tree_name}') ===",
-            f"Name: {pa.full_name}",
-            f"Sex: {pa.sex or 'unknown'}",
-            f"Birth: {pa.birth_date or 'unknown'}, {pa.birth_place or 'unknown'}",
-            f"Death: {pa.death_date or 'unknown'}, {pa.death_place or 'unknown'}",
-            f"Occupation: {pa.occupation or 'unknown'}",
-        ]
-
-        # Family context for person A
-        tree_a = self.forest.get_tree(person_a.tree_name)
-        if tree_a:
-            parents = tree_a.get_parents(pa.xref)
-            if parents:
-                lines.append(
-                    f"Parents: {', '.join(p.full_name for p in parents)}"
-                )
-            spouses = tree_a.get_spouses(pa.xref)
-            if spouses:
-                lines.append(
-                    f"Spouse(s): {', '.join(s.full_name for s in spouses)}"
-                )
-            children = tree_a.get_children(pa.xref)
-            if children:
-                lines.append(
-                    f"Children ({len(children)}): "
-                    f"{', '.join(c.full_name for c in children[:5])}"
-                )
-
-        lines.append("")
-        lines.append(f"=== PERSON B (from tree '{person_b.tree_name}') ===")
-        lines.append(f"Name: {pb.full_name}")
-        lines.append(f"Sex: {pb.sex or 'unknown'}")
-        lines.append(f"Birth: {pb.birth_date or 'unknown'}, {pb.birth_place or 'unknown'}")
-        lines.append(f"Death: {pb.death_date or 'unknown'}, {pb.death_place or 'unknown'}")
-        lines.append(f"Occupation: {pb.occupation or 'unknown'}")
-
-        tree_b = self.forest.get_tree(person_b.tree_name)
-        if tree_b:
-            parents = tree_b.get_parents(pb.xref)
-            if parents:
-                lines.append(
-                    f"Parents: {', '.join(p.full_name for p in parents)}"
-                )
-            spouses = tree_b.get_spouses(pb.xref)
-            if spouses:
-                lines.append(
-                    f"Spouse(s): {', '.join(s.full_name for s in spouses)}"
-                )
-            children = tree_b.get_children(pb.xref)
-            if children:
-                lines.append(
-                    f"Children ({len(children)}): "
-                    f"{', '.join(c.full_name for c in children[:5])}"
-                )
-
+        """Evaluate a specific pair using the record fit judge and its score caps."""
+        tree_a = self.forest.get_tree(person_a.tree_name) or GedcomTree()
+        tree_b = self.forest.get_tree(person_b.tree_name) or GedcomTree()
+        target = person_profile(tree_a, person_a.person, person_a.tree_name)
         if context:
-            lines.append(f"\n[ADDITIONAL CONTEXT]\n{context}")
-
-        lines.append("\nProvide your assessment:")
-        return "\n".join(lines)
-
-    def _parse_assessment(self, response: str) -> MatchAssessment:
-        """Parse structured LLM output into MatchAssessment."""
-        verdict = "possible_match"
-        confidence = 0.5
-        evidence = []
-        conflicts = []
-        recommendation = "review"
-        reasoning = response
-
-        # Extract VERDICT
-        m = re.search(r"VERDICT:\s*(match|possible_match|no_match)", response, re.I)
-        if m:
-            verdict = m.group(1).lower()
-
-        # Extract CONFIDENCE
-        m = re.search(r"CONFIDENCE:\s*([\d.]+)", response)
-        if m:
-            try:
-                confidence = max(0.0, min(1.0, float(m.group(1))))
-            except ValueError:
-                pass
-
-        # Extract EVIDENCE bullet points
-        m = re.search(r"EVIDENCE:(.*?)(?=CONFLICTS:|RECOMMENDATION:|REASONING:|$)",
-                       response, re.S | re.I)
-        if m:
-            evidence = [
-                line.strip().lstrip("- ").lstrip("* ")
-                for line in m.group(1).strip().split("\n")
-                if line.strip() and line.strip() not in ("none", "None")
-            ]
-
-        # Extract CONFLICTS bullet points
-        m = re.search(r"CONFLICTS:(.*?)(?=RECOMMENDATION:|REASONING:|$)",
-                       response, re.S | re.I)
-        if m:
-            conflicts = [
-                line.strip().lstrip("- ").lstrip("* ")
-                for line in m.group(1).strip().split("\n")
-                if line.strip() and line.strip().lower() not in ("none", "n/a")
-            ]
-
-        # Extract RECOMMENDATION
-        m = re.search(r"RECOMMENDATION:\s*(link|review|skip)", response, re.I)
-        if m:
-            recommendation = m.group(1).lower()
-
-        # Extract REASONING
-        m = re.search(r"REASONING:(.*?)$", response, re.S | re.I)
-        if m:
-            reasoning = m.group(1).strip()
-
+            target.update(context=context, privacy="private")
+        candidate = Candidate.from_record(
+            "tree", person_profile(tree_b, person_b.person, person_b.tree_name),
+        )
+        result = await asyncio.to_thread(self.fit_judge.compare, target, candidate)
+        fit = result["fit"]
+        score = result["score"]
+        verdict = ("match" if fit == "same_person" and score > 0.5
+                   else "no_match" if fit == "different" else "possible_match")
         return MatchAssessment(
-            confidence=confidence,
-            verdict=verdict,
-            evidence=evidence,
-            conflicts=conflicts,
-            recommendation=recommendation,
-            reasoning=reasoning[:500],
+            confidence=score, verdict=verdict, evidence=result["agreements"],
+            conflicts=result["conflicts"],
+            recommendation="skip" if verdict == "no_match" else "review",
+            reasoning="; ".join(result["decisive_facts"] or result["reasons"]),
+            model=result["model"], route=result["route"],
         )
 
 
@@ -277,7 +161,8 @@ class MatchVotingAgent:
         response_lower = response.lower()
 
         # Check reject first — "no match" contains "match" so order matters
-        if any(w in response_lower for w in ["no match", "not a match", "different", "reject", "skip"]):
+        rejection = ("no match", "not a match", "different", "reject", "skip")
+        if any(w in response_lower for w in rejection):
             action = "reject"
             confidence = 0.8
         elif any(w in response_lower for w in ["match", "same person", "approve", "link"]):

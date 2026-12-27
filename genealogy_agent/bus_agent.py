@@ -32,6 +32,10 @@ def _list(description: str, item_type: str = "string") -> dict:
     }
 
 
+def _records(description: str) -> dict:
+    return {"type": "array", "items": {"type": "object"}, "description": description}
+
+
 def _required_id(description: str) -> dict:
     return {"type": "integer", "description": description, "minimum": 1, "required": True}
 
@@ -99,6 +103,13 @@ def _get_list(args: dict, key: str, item_type: type = str) -> list | None:
             return value
     label = "strings" if item_type is str else "positive integers"
     raise ValueError(f"{key} must be a list of {label} or a comma-separated string.")
+
+
+def _get_record_list(args: dict, key: str) -> list[dict]:
+    value = args.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError(f"{key} must be an array of record objects.")
+    return value
 
 
 def _get_id(args: dict, key: str) -> int:
@@ -176,6 +187,17 @@ class GenealogyAgent(BaseAgent):
                 limit=_integer(25, "Maximum people to return."),
             )),
             ("tree_person", "Show a person's record and immediate family.", _PERSON),
+            ("judge_person_fit", "Rank candidate records as identity leads, not confirmations.",
+             dict(**_PERSON, sources=_list("Candidate sources; defaults to tree and evidence."),
+                  records=_records("Ad-hoc candidate records."),
+                  external_hits=_records("Previously retrieved external hits."),
+                  max_candidates=_integer(25, "Maximum candidates to judge."),
+                  votes=_integer(1, "Judgments per candidate."),
+                  record=_boolean(False, "Save high-scoring leads as proposed assertions."))),
+            ("fit_review", "Append ranked identity leads for a task to its notes.",
+             dict(**_TREE, task_id=_required_id("Task to review."),
+                  max_candidates=_integer(25, "Maximum candidates to judge."),
+                  votes=_integer(1, "Judgments per candidate."))),
             ("tree_ancestors", "List ancestors with their distance from the root.", dict(
                 **_PERSON, generations=_integer(4, "Maximum generations back."),
             )),
@@ -395,9 +417,13 @@ class GenealogyAgent(BaseAgent):
         tree_name = name or self._trees.default_name
         workflow = self._workflows.get(tree_name)
         if workflow is None:
-            workflow = await asyncio.to_thread(
-                ResearchWorkflow.from_config, self._config, tree, tree_name,
-            )
+            existing = next(iter(self._workflows.values()), None)
+            if existing is not None:
+                workflow = existing.for_tree(tree, tree_name)
+            else:
+                workflow = await asyncio.to_thread(
+                    ResearchWorkflow.from_config, self._config, tree, tree_name, forest=self._trees,
+                )
             self._workflows[tree_name] = workflow
         return workflow
 
@@ -558,6 +584,28 @@ class GenealogyAgent(BaseAgent):
             key: sum(tree[key] for tree in trees) for key in ("persons", "families", "sources")
         }
         return {"count": len(trees), "trees": trees, **totals}
+
+    @handler("judge_person_fit")
+    async def judge_person_fit(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        candidates = await asyncio.to_thread(
+            workflow.judge_person_fit, name=_get_text(args, "name"), xref=_get_text(args, "xref"),
+            sources=_get_list(args, "sources") if "sources" in args else ("tree", "evidence"),
+            records=_get_record_list(args, "records"),
+            external_hits=_get_record_list(args, "external_hits"),
+            max_candidates=_get_integer(args, "max_candidates", 25),
+            votes=_get_integer(args, "votes", 1), record=_get_boolean(args, "record", False),
+        )
+        return {"candidates": candidates}
+
+    @handler("fit_review")
+    async def fit_review(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.fit_review, _get_id(args, "task_id"),
+            max_candidates=_get_integer(args, "max_candidates", 25),
+            votes=_get_integer(args, "votes", 1),
+        )
 
     @handler("verify_tree")
     async def verify_tree(self, args: dict) -> dict:

@@ -30,6 +30,7 @@ from genealogy_agent.chat_handler import ResearchChatHandler
 from genealogy_agent.config import load_config
 from genealogy_agent.consensus import create_consensus_team, create_debate_orchestrator
 from genealogy_agent.cross_matcher import CrossMatcher
+from genealogy_agent.fit_judge import FitJudge
 from genealogy_agent.forest import load_forest_from_config
 from genealogy_agent.importer import GedcomImporter
 from genealogy_agent.match_agent import MatchAgentRole
@@ -105,7 +106,7 @@ class GenealogyChat(ChatServer):
                     logger.debug(f"Cleaned up session context: {sid}")
 
     async def _handle_chat(self, msg, session):
-        """Override: /rate + @mention + ! commands + session context + intent + self-evaluation + consensus."""
+        """Handle chat commands, session context, intent, self-evaluation, and consensus."""
         content = msg.get("content", "").strip()
 
         # /rate command — rate the last interaction
@@ -585,6 +586,7 @@ def build_server(config: Dict[str, Any]):
     match_role = MatchAgentRole(
         pool, forest=forest, triple_store=triple_store,
         heuristic_pool=heuristic_pool, model_router=model_router,
+        fit_judge=FitJudge.from_config(config),
     )
     cross_matcher = CrossMatcher(forest)
     merge_engine = MergeEngine(forest, triple_store=triple_store)

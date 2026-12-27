@@ -189,7 +189,8 @@ class ResearchChatHandler:
         if not results:
             return {
                 "type": "response",
-                "content": "Research queued but timed out. Results will appear in knowledge when complete.",
+                "content": ("Research queued but timed out. "
+                            "Results will appear in knowledge when complete."),
                 "role": "research",
                 "reason": "timeout",
             }
@@ -1057,7 +1058,9 @@ class ResearchChatHandler:
         if not candidates:
             return {
                 "type": "response",
-                "content": f"No matches found between '{tree_a}' and '{tree_b}' above {min_score:.0%}.",
+                "content": (
+                    f"No matches found between '{tree_a}' and '{tree_b}' above {min_score:.0%}."
+                ),
                 "role": "analyst",
             }
 
@@ -1095,7 +1098,8 @@ class ResearchChatHandler:
                     f"{c.person_b.person.full_name}  "
                     f"heuristic={c.score:.0%}  "
                     f"agent={assessment.confidence:.0%} ({assessment.verdict})  "
-                    f"rec: {assessment.recommendation}"
+                    f"rec: {assessment.recommendation}  "
+                    f"route: {assessment.route} ({assessment.model})"
                 )
             lines.append("")
 
@@ -1128,8 +1132,11 @@ class ResearchChatHandler:
         confirmed = self.triple_store.get(predicate="same_as", limit=30)
 
         if query:
-            matches = [m for m in matches if query.lower() in m.subject.lower() or query.lower() in m.object.lower()]
-            confirmed = [m for m in confirmed if query.lower() in m.subject.lower() or query.lower() in m.object.lower()]
+            query = query.lower()
+            matches = [m for m in matches
+                       if query in m.subject.lower() or query in m.object.lower()]
+            confirmed = [m for m in confirmed
+                         if query in m.subject.lower() or query in m.object.lower()]
 
         lines = []
         if confirmed:
