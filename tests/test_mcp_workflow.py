@@ -16,7 +16,7 @@ WORKFLOW_TOOLS = {
     "verify_tree", "confidence_report", "person_support", "tasks_sync", "task_list", "task_update",
     "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
     "correction_add", "corrections_list", "correction_update", "research_brief",
-    "snapshot_register",
+    "snapshot_register", "graph_clusters", "graph_anomalies",
 }
 
 
@@ -74,6 +74,17 @@ def test_confidence_report_renders_branch_as_json_and_markdown(create_tools, wor
     assert result["histogram_by_generation"]["1"] == verify["histogram"]
     assert result["trend"]["latest"]["run_id"] == verify["run_id"]
     assert "Relationship confidence" in report(xref="@I3@")
+
+
+def test_graph_tools_filter_clusters_and_anomalies(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    row, = json.loads(tools["graph_clusters"](
+        kinds="place_decade", place="Springfield", decade=1850, min_size=2,
+    ))
+    assert row["key"] == "springfield, illinois|1850s"
+    assert row["kin_components"] == 1
+    anomaly, = json.loads(tools["graph_anomalies"](kinds="kin_place_gap", limit=1))
+    assert anomaly["kind"] == "kin_place_gap"
 
 
 def test_sync_tasks_and_link_evidence(create_tools, workflow):

@@ -57,8 +57,10 @@ updates use their returned overlay IDs; those IDs are unique across the shared d
 | `snapshot_register` | `register_snapshot` | Return the snapshot ID, path, logical tree name, person and family counts, and SHA-256. |
 | `verify_tree` | `verify_tree` | Optional name or xref, generation depth, grades, display limit, and recording flag. Return the total and grade histogram, weakest selected edges first, and the run ID if recorded. |
 | `confidence_report` | `confidence_report` | Show grades by generation, anchored people, the first 50 parent links just beyond anchors, and changes in anchor and strong-or-moderate counts. Defaults to 30 generations for a branch; whole-tree results use generation 0. |
+| `graph_clusters` | `graph_clusters` | Find [research clusters](graph-clusters.md) and FAN search keys; optionally filter by kind, minimum size, place, or decade. |
+| `graph_anomalies` | `graph_anomalies` | Find possible duplicate profiles, kin location gaps, or records shared by otherwise disconnected profiles. |
 | `person_support` | `person_support` | Return the person's card, citation support, touching relationship scores, citation links, linked evidence, assertions, external IDs, and open tasks. |
-| `tasks_sync` | `sync_tasks` | Generate work for a branch or the whole tree. Filter verification tasks with `grades`; set `include_verifier=false` for research avenues only. Return counts for tasks created, updated, and open. |
+| `tasks_sync` | `sync_tasks` | Queue graph anomaly checks and research work for a branch or the whole tree. Filter relationship checks with `grades`; set `include_verifier=false` for research avenues only. |
 | `task_list` | `task_list` | Filter by status, person, kind, and origin. Tasks are ordered by priority. The default status is `open`; use an empty status for all. |
 | `task_update` | `task_update` | Update a task by ID with a status and optionally a note and evidence IDs. |
 | `evidence_add` | `evidence_add` | Save a kind and title with optional source details and linked people. Return the stored record, including its ID. |

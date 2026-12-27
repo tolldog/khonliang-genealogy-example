@@ -371,12 +371,13 @@ class EvidenceStore:
         with self._transaction() as db:
             rows = db.execute("""
                 SELECT a.id, a.subject, a.predicate, a.obj, a.confidence, a.status, a.note,
-                       e.id AS evidence_id, e.title AS evidence_title, e.kind AS evidence_kind
+                       a.source, e.id AS evidence_id, e.title AS evidence_title,
+                       e.kind AS evidence_kind
                 FROM assertions AS a
                 LEFT JOIN assertion_evidence AS ae ON ae.assertion_id = a.id
                 LEFT JOIN evidence AS e ON e.id = ae.evidence_id
                 WHERE a.tree_name = ? AND a.predicate IN (
-                    'child_of', 'spouse_of', 'birth_date', 'birth_place',
+                    'child_of', 'spouse_of', 'same_as', 'birth_date', 'birth_place',
                     'death_date', 'death_place'
                 )
                 ORDER BY a.id DESC, e.id
@@ -507,8 +508,10 @@ class EvidenceStore:
                   AND (:kind = '' OR kind = :kind)
                   AND (:origin = '' OR origin = :origin)
                 ORDER BY priority DESC,
-                    COALESCE(json_extract(details, '$.score'),
+                    COALESCE(json_extract(details, '$.confidence_score'),
+                             json_extract(details, '$.score'),
                              json_extract(details, '$.metadata.confidence_score'), 0),
+                    CASE WHEN origin = 'graph' THEN json_extract(details, '$.score') END DESC,
                     json_extract(details, '$.frontier') IS TRUE DESC,
                     COALESCE(json_extract(details, '$.anchor_distance'), 1e99), id
                 LIMIT :limit

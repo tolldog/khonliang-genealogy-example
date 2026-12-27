@@ -14,9 +14,9 @@ def confidence_order(edge: EdgeScore) -> tuple[int, float]:
     return _GRADE_RANK[edge.grade], edge.score
 
 
-def verification_priority(edge: EdgeScore) -> float:
+def verification_priority(grade: str, score: float) -> float:
     """Keep grade bands separate; a lower score takes priority within its band."""
-    return (len(GRADE_ORDER) - _GRADE_RANK[edge.grade] - edge.score) / len(GRADE_ORDER)
+    return (len(GRADE_ORDER) - _GRADE_RANK[grade] - score) / len(GRADE_ORDER)
 
 
 def location_order(frontier: bool, distance: int | None) -> tuple[bool, float]:

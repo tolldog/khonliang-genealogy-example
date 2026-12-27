@@ -63,8 +63,10 @@ unless otherwise stated.
 | `reload` | None | Re-read GEDCOM files, register their snapshots, and return updated counts |
 | `verify_tree` | `name` or `xref`, `generations=12`, `grades`, `limit=50`, `record=true` | Grade histogram, weakest matching relationships, and Markdown report; optionally saves the full run |
 | `confidence_report` | `name` or `xref`, `generations=30` | Grades by generation, anchors, frontier links, and changes between two saved runs; includes Markdown |
+| `graph_clusters` | `kinds`, `min_size=3`, `place`, `decade`, `limit=50` | Research clusters with FAN search keys |
+| `graph_anomalies` | `kinds`, `limit=100` | Possible duplicate profiles, kin location gaps, and record splits |
 | `person_support` | `name` or `xref` (required) | Person, relationship scores, citations, evidence, assertions, and open tasks |
-| `tasks_sync` | `name` or `xref`, `generations=12`, `limit=200`, `include_verifier=true`, `grades` | Queue relationship checks least confident first; omit `grades` to queue checks across all grades |
+| `tasks_sync` | `name` or `xref`, `generations=12`, `limit=200`, `include_verifier=true`, `grades` | Queue graph anomaly, relationship, and record checks; omit `grades` to verify all grades |
 | `task_list` | `status=open`, `person`, `kind`, `origin`, `limit=50` | Matching tasks |
 | `task_update` | `task_id`, `status` (both required); `note`, `evidence_ids` | Updated task |
 | `evidence_add` | `kind`, `title` (both required); `persons`, `url`, `system`, `external_id`, `date`, `place`, `text`, `snippet`, `metadata` | Saved evidence and its person links |

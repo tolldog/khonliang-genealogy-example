@@ -204,13 +204,26 @@ class GenealogyAgent(BaseAgent):
                 **_PERSON,
                 generations=_integer(30, "Maximum generations back when a root is specified."),
             )),
+            ("graph_clusters", "Find place, record, and name clusters with FAN search keys.", dict(
+                **_TREE,
+                kinds=_list("Filter by kind: place_decade, shared_record, name_set."),
+                min_size=_integer(3, "Minimum number of people in each cluster."),
+                place=_text("Optional county or region filter."),
+                decade={"type": "integer", "minimum": 0, "description": "Optional decade filter."},
+                limit=_integer(50, "Maximum clusters to return."),
+            )),
+            ("graph_anomalies", "Find possible identity, location, and record anomalies.", dict(
+                **_TREE,
+                kinds=_list("Filter by name_set_duplicate, kin_place_gap, or shared_record_split."),
+                limit=_integer(100, "Maximum anomalies to return."),
+            )),
             ("person_support", "Show evidence, relationship scores, and tasks for a person.",
              _PERSON),
             ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
                 **_PERSON,
                 generations=_GENERATIONS,
                 limit=_integer(200, "Maximum research leads to process."),
-                include_verifier=_boolean(True, "Include relationship verification tasks."),
+                include_verifier=_boolean(True, "Include relationship and graph verification."),
                 grades=_list("Verification grades to queue; omit to include all grades."),
             )),
             ("task_list", "List research tasks by status, person, kind, or origin.", dict(
@@ -303,6 +316,7 @@ class GenealogyAgent(BaseAgent):
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
+            "graph_clusters", "graph_anomalies",
         }
         skills = []
         for name, description, parameters in specs:
@@ -536,6 +550,28 @@ class GenealogyAgent(BaseAgent):
             xref=_get_text(args, "xref"),
             generations=_get_integer(args, "generations", 30),
         )
+
+    @handler("graph_clusters")
+    async def graph_clusters(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        clusters = await asyncio.to_thread(
+            workflow.graph_clusters,
+            kinds=_get_list(args, "kinds"),
+            min_size=_get_integer(args, "min_size", 3),
+            place=_get_text(args, "place"),
+            decade=_get_integer(args, "decade", 0) if "decade" in args else None,
+            limit=_get_integer(args, "limit", 50),
+        )
+        return {"clusters": clusters}
+
+    @handler("graph_anomalies")
+    async def graph_anomalies(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        anomalies = await asyncio.to_thread(
+            workflow.graph_anomalies, kinds=_get_list(args, "kinds"),
+            limit=_get_integer(args, "limit", 100),
+        )
+        return {"anomalies": anomalies}
 
     @handler("person_support")
     async def person_support(self, args: dict) -> dict:

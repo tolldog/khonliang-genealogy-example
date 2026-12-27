@@ -123,8 +123,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "5. Start a session: `research_brief` or `person_support`; run `verify_tree` "
                 "to prioritize weak or conflicting relationships. Use `confidence_report` to see "
                 "anchors, frontier links, and trends. Use `snapshot_register` to save the export.",
-                "6. Plan work: `tasks_sync` turns research leads into tasks, `task_list` "
-                "shows open work, and `task_update` records progress.",
+                "6. Plan work: `graph_clusters` finds groups and `graph_anomalies` flags "
+                "suspect patterns. `tasks_sync` queues leads, `task_list` shows open work, "
+                "and `task_update` records progress.",
                 "7. Gather and review: `external_lookup` finds leads (see topic=integrations); "
                 "`evidence_add` and `evidence_search` manage evidence. Use `assertion_add` "
                 "and `assertion_update` to record and review claims.",
@@ -159,10 +160,10 @@ class GenealogyMCPServer(KhonliangMCPServer):
             tools.append(forest_line + ".")
         if has_workflow:
             tools.append(
-                "RESEARCH WORKFLOW: verify_tree, confidence_report, person_support, tasks_sync, "
-                "task_list, task_update, evidence_add, evidence_search, external_lookup, "
-                "assertion_add, "
-                "assertion_update, correction_add, corrections_list, correction_update, "
+                "RESEARCH WORKFLOW: verify_tree, confidence_report, graph_clusters, "
+                "graph_anomalies, person_support, tasks_sync, task_list, task_update, "
+                "evidence_add, evidence_search, external_lookup, assertion_add, assertion_update, "
+                "correction_add, corrections_list, correction_update, "
                 "research_brief, snapshot_register."
             )
         if training:
@@ -457,6 +458,28 @@ class GenealogyMCPServer(KhonliangMCPServer):
             validate_format(format)
             report = self.workflow.confidence_report(name=name, xref=xref, generations=generations)
             return report["markdown"] if format == "markdown" else json_result(report)
+
+        @workflow_tool
+        def graph_clusters(
+            kinds: str = "", min_size: int = 3, place: str = "",
+            decade: int | None = None, limit: int = 50,
+        ) -> str:
+            """Find graph clusters and FAN search keys in the GEDCOM and its research overlay.
+
+            kinds: comma-separated place_decade, shared_record, name_set (empty for all).
+            """
+            return json_result(self.workflow.graph_clusters(
+                kinds=csv(kinds) or None, min_size=min_size, place=place,
+                decade=decade, limit=limit,
+            ))
+
+        @workflow_tool
+        def graph_anomalies(kinds: str = "", limit: int = 100) -> str:
+            """Find possible identity, location, and co-citation anomalies.
+
+            kinds: comma-separated name_set_duplicate, kin_place_gap, shared_record_split.
+            """
+            return json_result(self.workflow.graph_anomalies(kinds=csv(kinds) or None, limit=limit))
 
         @workflow_tool
         def person_support(name: str = "", xref: str = "", format: str = "json") -> str:

@@ -14,6 +14,7 @@ from .evidence_store import EvidenceStore
 from .external import links, loc_newspapers, nara, wikitree
 from .external.http import PoliteClient, RateLimited
 from .gedcom_parser import GedcomTree, Person
+from .graph_clusters import TreeGraph
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
 from .verification import EdgeScore, TreeVerifier
@@ -27,6 +28,11 @@ _GRADES = frozenset(GRADE_ORDER)
 _CONFIDENT_GRADES = frozenset({"moderate", "strong"})
 _CONFIDENT_TASKS = frozenset(f"verify_{grade}" for grade in _CONFIDENT_GRADES)
 _FINISHED_TASKS = frozenset({"done", "wontfix"})
+_GRAPH_TASK_KINDS = {
+    "name_set_duplicate": "duplicate_profile",
+    "kin_place_gap": "kin_place_gap",
+    "shared_record_split": "shared_record_split",
+}
 
 
 def _selected_grades(grades):
@@ -46,11 +52,14 @@ class _TaskCandidate:
     origin: str
 
     def order(self) -> tuple:
-        score = self.details.get("score", self.details.get("metadata", {}).get(
-            "confidence_score", 0,
-        ))
-        return (-self.priority, score, *location_order(self.details["frontier"],
-                                                        self.details["anchor_distance"]))
+        if self.origin == "graph":
+            score, anomaly_score = self.details["confidence_score"], self.details["score"]
+        elif self.origin == "verifier":
+            score, anomaly_score = self.details["score"], 0
+        else:
+            score, anomaly_score = self.details["metadata"].get("confidence_score", 0), 0
+        return (-self.priority, score, -anomaly_score,
+                *location_order(self.details["frontier"], self.details["anchor_distance"]))
 
 
 class _WikiTreeTransport(PoliteClient):
@@ -116,9 +125,10 @@ class ResearchWorkflow:
         )
 
     def _confidence(
-        self, root_xref: str, generations: int,
+        self, root_xref: str, generations: int, verifier: TreeVerifier | None = None,
     ) -> tuple[list[EdgeScore], ConfidenceMap]:
-        verifier = self._verifier()
+        if verifier is None:
+            verifier = self._verifier()
         scores = verifier.verify(root_xref=root_xref, generations=generations)
         root_anchor = root_xref if root_xref and verifier.root_is_anchor(root_xref) else ""
         return scores, ConfidenceMap.build(scores, root_anchor)
@@ -231,6 +241,76 @@ class ResearchWorkflow:
             )
         return result
 
+    def _graph(self) -> TreeGraph:
+        return TreeGraph(self.tree, self.store.verification_overlay(self.tree_name))
+
+    def graph_clusters(self, kinds=None, min_size=3, place="", decade=None, limit=50) -> list[dict]:
+        graph = self._graph()
+        return [
+            cluster.to_dict() | {"search_keys": graph.search_keys(cluster)}
+            for cluster in graph.clusters(
+                kinds, min_size, place=place, decade=decade, limit=limit,
+            )
+        ]
+
+    def graph_anomalies(self, kinds=None, limit=100) -> list[dict]:
+        return self._graph().anomalies(limit, kinds=kinds)
+
+    def _graph_candidates(
+        self, graph: TreeGraph, verifier: TreeVerifier, scores: list[EdgeScore],
+        confidence: ConfidenceMap, root_xref: str, finished: set[str],
+    ) -> dict[str, _TaskCandidate]:
+        scope = ({root_xref, *(xref for edge in scores for xref in (edge.a_xref, edge.b_xref))}
+                 if root_xref else None)
+        anomalies = {}
+        for anomaly in graph.anomalies(limit=None):
+            persons = anomaly["persons"]
+            if scope is not None and scope.isdisjoint(persons):
+                continue
+            kind = _GRAPH_TASK_KINDS[anomaly["kind"]]
+            key = f"graph:{kind}:{','.join(sorted(persons))}"
+            if key not in finished and key not in anomalies:
+                # Anomalies arrive in descending anomaly score; keep the strongest duplicate.
+                anomalies[key] = anomaly
+        if not anomalies:
+            return {}
+
+        people = {person for anomaly in anomalies.values() for person in anomaly["persons"]}
+        relevant = scores
+        if root_xref:
+            # A cross-branch lead inherits confidence from its weakest incident edge, even
+            # if that edge was outside the requested ancestor branch.
+            indexed = {(e.kind, e.a_xref, e.b_xref, e.family_xref) for e in scores}
+            relevant = chain(scores, (verifier.score_edge(*edge) for edge in verifier.edges()
+                                      if (edge[1] in people or edge[2] in people)
+                                      and edge not in indexed))
+        weakest = {}
+        for edge in relevant:
+            rank = confidence_order(edge)
+            for xref in (edge.a_xref, edge.b_xref):
+                if xref in people and (xref not in weakest or rank < weakest[xref]):
+                    weakest[xref] = rank
+
+        candidates = {}
+        for key, anomaly in anomalies.items():
+            persons = anomaly["persons"]
+            kind = _GRAPH_TASK_KINDS[anomaly["kind"]]
+            person_xref = persons[0]
+            rank = min((weakest[xref] for xref in persons if xref in weakest), default=None)
+            # Unlinked profiles have no relationship evidence to grade.
+            grade, score = (GRADE_ORDER[rank[0]], rank[1]) if rank is not None else ("weak", 0.55)
+            distance = min((confidence.anchor_distances[xref] for xref in persons
+                            if xref in confidence.anchor_distances), default=None)
+            frontier = any(confidence.anchor_distances.get(xref) == 1 for xref in persons)
+            title = f"Review {kind.replace('_', ' ')}: {self.tree.persons[person_xref].full_name}"
+            candidates[key] = _TaskCandidate(
+                kind, person_xref, title, verification_priority(grade, score),
+                anomaly | {"confidence_grade": grade, "confidence_score": score,
+                           "frontier": frontier, "anchor_distance": distance},
+                "graph",
+            )
+        return candidates
+
     def person_support(self, name="", xref="") -> dict:
         person = resolve_person(self.tree, name, xref)
         xref = person.xref
@@ -256,7 +336,9 @@ class ResearchWorkflow:
         root = self._optional_person(name, xref)
         root_xref = root.xref if root else ""
         selected = _selected_grades(grades)
-        scores, confidence = self._confidence(root_xref, generations) if limit else ((), None)
+        verifier = self._verifier() if limit else None
+        scores, confidence = (self._confidence(root_xref, generations, verifier)
+                              if verifier else ([], None))
         avenues = self.planner.avenues(
             root_xref=root_xref, generations=generations,
             limit=None if limit > 0 else limit, confidence=confidence,
@@ -298,10 +380,16 @@ class ResearchWorkflow:
                 person_xref = edge.b_xref if edge.kind == "parent_child" else edge.a_xref
                 frontier, distance = confidence.edge_location(edge)
                 candidates[key] = _TaskCandidate(
-                    f"verify_{edge.grade}", person_xref, title, verification_priority(edge),
+                    f"verify_{edge.grade}", person_xref, title,
+                    verification_priority(edge.grade, edge.score),
                     edge.to_dict() | {"frontier": frontier, "anchor_distance": distance},
                     "verifier",
                 )
+
+            graph = TreeGraph(self.tree, verifier.overlay)
+            candidates.update(
+                self._graph_candidates(graph, verifier, scores, confidence, root_xref, finished),
+            )
 
         created = 0
         updated = len(closed)
@@ -309,6 +397,8 @@ class ResearchWorkflow:
         queued = islice((key for key in keys if key not in finished), limit)
         for key in chain((key for key in closed if key in candidates), queued):
             task = candidates[key]
+            if task.origin == "graph":
+                task.details["search_keys"] = graph.place_search_keys(task.details["persons"])
             self.store.upsert_task(
                 key, task.kind, task.person_xref, task.title, priority=task.priority,
                 details=task.details, origin=task.origin, tree_name=self.tree_name,

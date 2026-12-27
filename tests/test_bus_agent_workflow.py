@@ -26,6 +26,8 @@ def test_workflow_skill_schemas(harness):
     expected = {
         "verify_tree": person | {"generations", "grades", "limit", "record"},
         "confidence_report": person | {"generations"},
+        "graph_clusters": {"kinds", "min_size", "place", "decade", "limit"},
+        "graph_anomalies": {"kinds", "limit"},
         "person_support": person,
         "tasks_sync": person | {"generations", "limit", "include_verifier", "grades"},
         "task_list": {"status", "person", "kind", "origin", "limit"},
@@ -46,8 +48,9 @@ def test_workflow_skill_schemas(harness):
         "snapshot_register": set(),
     }
     read_only = {"person_support", "task_list", "evidence_search", "corrections_list",
-                 "research_brief", "confidence_report"}
-    long_running = {"verify_tree", "tasks_sync", "external_lookup", "confidence_report"}
+                 "research_brief", "confidence_report", "graph_clusters", "graph_anomalies"}
+    long_running = {"verify_tree", "tasks_sync", "external_lookup", "confidence_report",
+                    "graph_clusters", "graph_anomalies"}
     for name, fields in expected.items():
         skill = harness.assert_skill_exists(name)
         assert set(skill.input_schema) == fields | {"tree"}
@@ -93,6 +96,19 @@ async def test_confidence_report_reports_recorded_run_without_creating_one(harne
     assert report["trend"]["latest"]["run_id"] == run["run_id"]
     assert report["trend"]["previous"] is None
     assert "Relationship confidence" in report["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_graph_skills_return_filtered_tree_results(harness):
+    clusters = await harness.call("graph_clusters", {
+        "kinds": ["place_decade"], "place": "Springfield, IL", "decade": 1850, "min_size": 2,
+    })
+    row, = clusters["clusters"]
+    assert row["members"] == ["@I1@", "@I2@"]
+    result = await harness.call("graph_anomalies", {"kinds": "kin_place_gap", "limit": 1})
+    anomaly, = result["anomalies"]
+    assert anomaly["kind"] == "kin_place_gap"
+    assert "@I3@" in anomaly["persons"]
 
 
 @pytest.mark.asyncio

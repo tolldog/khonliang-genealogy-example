@@ -17,6 +17,7 @@ class ResearchAssertion:
     confidence: float
     note: str
     evidence_ids: tuple[int, ...]
+    source: str
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class VerificationOverlay:
 
     @staticmethod
     def edge_key(kind: str, a: str, b: str) -> tuple[str, str, str]:
-        if kind == "spouse" and a > b:
+        if kind in {"spouse", "same_as"} and a > b:
             a, b = b, a
         return kind, a, b
 
@@ -53,12 +54,13 @@ class VerificationOverlay:
                     evidence_tiers[evidence_id] = tier
         for row, ids in grouped_assertions.values():
             assertion = ResearchAssertion(
-                row["id"], row["status"], row["confidence"], row["note"], tuple(ids),
+                row["id"], row["status"], row["confidence"], row["note"], tuple(ids), row["source"],
             )
             if row["predicate"] == "child_of":
                 relationships[("parent_child", row["obj"], row["subject"])].append(assertion)
-            elif row["predicate"] == "spouse_of":
-                key = cls.edge_key("spouse", row["subject"], row["obj"])
+            elif row["predicate"] in {"spouse_of", "same_as"}:
+                kind = "spouse" if row["predicate"] == "spouse_of" else "same_as"
+                key = cls.edge_key(kind, row["subject"], row["obj"])
                 relationships[key].append(assertion)
             else:
                 vitals[row["subject"]].append(assertion)

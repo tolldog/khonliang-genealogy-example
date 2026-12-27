@@ -12,6 +12,7 @@ from .config import load_config
 from .external.links import parse_apid
 from .forest import load_forest_from_config
 from .gedcom_parser import Citation, GedcomTree, parse_year
+from .overlay import SUPPORTED, VerificationOverlay
 from .source_quality import classify_source
 from .verification import _fold, _place_parts
 
@@ -21,7 +22,7 @@ _Location = tuple[str, int]
 _Edge = tuple[str, str, str]
 _PLACEHOLDERS = {"n", "nn", "n n", "unknown", "unnamed", "unidentified", "vrouw"}
 _MAX_RECORD_MEMBERS = 12
-_ANOMALY_KINDS = ("kin_place_gap", "name_set_duplicate", "shared_record_split")
+ANOMALY_KINDS = ("kin_place_gap", "name_set_duplicate", "shared_record_split")
 _GIVEN_VARIANTS = {
     "johann": "john", "johannes": "john", "hans": "john",
     "jakob": "jacob", "maria": "mary", "catharina": "catherine",
@@ -64,6 +65,26 @@ class _NameMatch:
     members: set[str]
     score: float
     detail: str
+
+
+def _selected_kinds(kinds, allowed: tuple[str, ...]) -> tuple[str, ...]:
+    if kinds is None:
+        return allowed
+    chosen = (kinds,) if isinstance(kinds, str) else tuple(dict.fromkeys(kinds))
+    if unknown := sorted(set(chosen) - set(allowed)):
+        raise ValueError(f"Unknown graph kind(s): {', '.join(unknown)}")
+    return chosen
+
+
+def _overlay_rows(overlay: VerificationOverlay):
+    for (kind, a, b), assertions in overlay.relationships.items():
+        if kind == "parent_child":
+            subject, predicate, obj = b, "child_of", a
+        else:
+            subject, predicate, obj = a, "spouse_of" if kind == "spouse" else "same_as", b
+        for assertion in reversed(assertions):
+            yield dict(subject=subject, predicate=predicate, obj=obj, status=assertion.status,
+                       confidence=assertion.confidence, source=assertion.source)
 
 
 def _location_parts(place: str) -> tuple[str, ...]:
@@ -150,7 +171,8 @@ class TreeGraph:
     """A read-only graph view; overlay changes never mutate the GEDCOM tree."""
 
     def __init__(
-        self, tree: GedcomTree, overlay_assertions: list[dict] | None = None, kin_hops: int = 4,
+        self, tree: GedcomTree, overlay_assertions: list[dict] | VerificationOverlay | None = None,
+        kin_hops: int = 4,
     ):
         if kin_hops < 0:
             raise ValueError("kin_hops must be nonnegative")
@@ -176,12 +198,16 @@ class TreeGraph:
         self._place_groups: dict[_Location, set[str]] = defaultdict(set)
         self._record_groups: dict[str, set[str]] = defaultdict(set)
         self._nearby: dict[str, set[str]] = {}
+        self._fan_keys: dict[_Location, list[str]] = {}
         self._excluded_sources = {
             xref for xref, source in tree.sources.items()
             if (quality := classify_source(source.title)).tier == "authored"
             or quality.category == "compiled_index"
         }
-        self._build_kinship(overlay_assertions or ())
+        assertions = (_overlay_rows(overlay_assertions)
+                      if isinstance(overlay_assertions, VerificationOverlay)
+                      else overlay_assertions or ())
+        self._build_kinship(assertions)
         for xref, person in tree.persons.items():
             self._event(xref, "born", person.birth_place, self._births.get(xref))
             self._event(xref, "died", person.death_place, person.death_year)
@@ -212,7 +238,7 @@ class TreeGraph:
             subject, predicate, obj = (assertion[key] for key in ("subject", "predicate", "obj"))
             status = assertion.get("status")
             if (subject == obj or subject not in persons or obj not in persons
-                    or status not in {"supported", "confirmed", "refuted"}):
+                    or (status not in SUPPORTED and status != "refuted")):
                 continue
             if predicate == "child_of":
                 edge = (obj, "parent_of", subject)
@@ -456,23 +482,49 @@ class TreeGraph:
             kin_components=len(set(self._components(set(members)).values())),
         )
 
-    def clusters(self, kinds=KINDS, min_size=3) -> list[Cluster]:
-        if isinstance(kinds, str):
-            kinds = (kinds,)
-        return [self._cluster(kind, key, members, places, decades)
-                for kind, key, members, places, decades in self._groups(dict.fromkeys(kinds))
-                if len(members) >= min_size]
+    def clusters(
+        self, kinds=None, min_size=3, *, place="", decade=None, limit=None,
+    ) -> list[Cluster]:
+        chosen = _selected_kinds(kinds, KINDS)
+        place_parts = _location_parts(place)
+        place_filter = ", ".join(place_parts)
+        decade = decade // 10 * 10 if decade is not None else None
+
+        def matches(members, places, decades):
+            if place_filter:
+                locations = places if places is not None else (
+                    p for xref in members for p in self._places.get(xref, ())
+                )
+                if len(place_parts) == 1:
+                    found = any(place_filter in p.split(", ") for p in locations)
+                else:
+                    found = place_filter in locations
+                if not found:
+                    return False
+            if decade is None:
+                return True
+            if decades is not None:
+                return decade in decades
+            return any(decade in self._decades.get(xref, ()) for xref in members)
+
+        clusters = (
+            self._cluster(kind, key, members, places, decades)
+            for kind, key, members, places, decades in self._groups(chosen)
+            if len(members) >= min_size and matches(members, places, decades)
+        )
+        return list(islice(clusters, None if limit is None else max(0, limit)))
 
     def person_clusters(self, xref: str) -> list[Cluster]:
         return [self._cluster(kind, key, members, places, decades)
                 for kind, key, members, places, decades in self._groups(KINDS)
                 if len(members) >= 3 and xref in members]
 
-    def anomalies(self, limit=50) -> list[dict]:
-        if limit <= 0:
+    def anomalies(self, limit=50, *, kinds=None) -> list[dict]:
+        chosen = _selected_kinds(kinds, ANOMALY_KINDS)
+        if not chosen or (limit is not None and limit <= 0):
             return []
         items = []
-        for xref, neighbours in self._relations.items():
+        for xref, neighbours in self._relations.items() if "kin_place_gap" in chosen else ():
             if not self._places.get(xref):
                 continue
             located = self._located.get(xref)
@@ -483,9 +535,28 @@ class TreeGraph:
                                             "with kin neighbours.")
                 items.append(dict(kind="kin_place_gap", persons=[xref, *sorted(neighbours)],
                                   detail=detail, score=0.75 if located else 0.60))
-        for match in self._name_matches:
-            items.append(dict(kind="name_set_duplicate", persons=sorted(match.members),
-                              detail=match.detail, score=round(match.score, 3)))
+        if "name_set_duplicate" in chosen:
+            items.extend(dict(kind="name_set_duplicate", persons=sorted(match.members),
+                              detail=match.detail, score=round(match.score, 3))
+                         for match in self._name_matches)
+        if "shared_record_split" in chosen:
+            items.extend(self._record_anomalies())
+        items.sort(key=lambda item: (-item["score"], item["kind"], item["persons"]))
+        if limit is None:
+            return items
+        cap = (limit + len(chosen) - 1) // len(chosen)
+        counts = Counter()
+        selected = []
+        for item in items:
+            kind = item["kind"]
+            if counts[kind] < cap:
+                counts[kind] += 1
+                selected.append(item)
+                if len(selected) == limit:
+                    break
+        return selected
+
+    def _record_anomalies(self):
         keys_by_person = defaultdict(list)
         for key, members in self._shared_records.items():
             if len(members) >= 2:
@@ -503,21 +574,23 @@ class TreeGraph:
             if others >= 2:
                 people = sorted(p for p in components if p != xref)
                 score = 0.73 + min(others - 2, 4) * 0.025 + min(len(keys) - 1, 4) * 0.02
-                items.append(dict(kind="shared_record_split", persons=[xref, *people],
-                                  detail=f"Co-citers span {others} kin components across "
-                                         f"{len(keys)} shared record keys.", score=round(score, 3)))
-        items.sort(key=lambda item: (-item["score"], item["kind"], item["persons"]))
-        cap = (limit + len(_ANOMALY_KINDS) - 1) // len(_ANOMALY_KINDS)
-        counts = Counter()
-        selected = []
-        for item in items:
-            kind = item["kind"]
-            if counts[kind] < cap:
-                counts[kind] += 1
-                selected.append(item)
-                if len(selected) == limit:
-                    break
-        return selected
+                yield dict(kind="shared_record_split", persons=[xref, *people],
+                           detail=f"Co-citers span {others} kin components across "
+                                  f"{len(keys)} shared record keys.", score=round(score, 3))
+
+    def place_search_keys(self, persons) -> list[str]:
+        """Collect FAN search keys from dated place groups containing any of the people."""
+        locations = {location for xref in persons for location in self._located.get(xref, ())
+                     if len(self._place_groups[location]) >= 3}
+        keys = {}
+        for place, decade in sorted(locations):
+            location = (place, decade)
+            if location not in self._fan_keys:
+                cluster = self._cluster("place_decade", f"{place}|{decade}s",
+                                        self._place_groups[location], [place], [decade])
+                self._fan_keys[location] = self.search_keys(cluster)
+            keys.update(dict.fromkeys(self._fan_keys[location]))
+        return list(keys)
 
     def search_keys(self, cluster: Cluster, limit=5) -> list[str]:
         if limit <= 0:

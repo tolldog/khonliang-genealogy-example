@@ -9,7 +9,7 @@ import pytest
 from genealogy_agent.external import ExternalHit
 from genealogy_agent.external.http import PoliteClient, RateLimited
 from genealogy_agent.external.nara import MissingCredentials
-from genealogy_agent.gedcom_parser import Citation, Source
+from genealogy_agent.gedcom_parser import Citation, Family, GedcomTree, Person, Residence, Source
 from genealogy_agent.verification import TreeVerifier
 from genealogy_agent.workflow import ResearchWorkflow
 
@@ -27,6 +27,106 @@ def cited_workflow(workflow):
     person.citation_details.append(Citation("BIRT", source.xref, "Page 4", apid="1,432::123"))
     workflow.tree.sources[source.xref] = source
     return workflow
+
+
+@pytest.fixture
+def graph_workflow(workflow):
+    tree = GedcomTree()
+    county = "Somerset, Maryland"
+    people = [
+        Person("@P@", "Nora", "Ross", birth_date="1860", residences=[Residence("1884", county)]),
+        Person("@D1@", "Jamie", "Ross", birth_date="1885", birth_place=county,
+               citation_details=[Citation("BIRT", "@S@", "Birth 1")]),
+        Person("@D2@", "Jamie", "Ross", birth_date="1886", birth_place=county,
+               citation_details=[Citation("BIRT", "@S@", "Birth 2")]),
+        Person("@G1@", "Joan", "Clark", birth_date="1900", birth_place="York, Virginia"),
+        Person("@G2@", "Drew", "Clark", birth_date="1880", birth_place=county),
+    ]
+    for group, pages in (
+        ("C", (("1", "2"), ("1",), ("2",))),
+        ("X", (("3", "4", "5"), ("3", "5"), ("4",))),
+    ):
+        people.extend(Person(
+            f"@{group}{i}@", citation_details=[Citation("INDI", "@S@", f"Record {p}") for p in ps],
+        ) for i, ps in enumerate(pages, 1))
+    tree.persons.update((person.xref, person) for person in people)
+    tree.families["@F1@"] = Family("@F1@", "@P@", children=["@D1@", "@D2@"])
+    tree.families["@F2@"] = Family("@F2@", "@G1@", children=["@G2@"])
+    tree.sources["@S@"] = Source("@S@", "County Birth Register")
+    return workflow.for_tree(tree, "graph")
+
+
+def test_graph_clusters_filter_and_apply_reviewed_overlay(graph_workflow):
+    workflow = graph_workflow
+
+    def cluster():
+        row, = workflow.graph_clusters(
+            "place_decade", min_size=4, place="Somerset County, MD", decade=1880, limit=1,
+        )
+        return row
+
+    before = cluster()
+    assert before["members"] == ["@D1@", "@D2@", "@G2@", "@P@"]
+    assert before["kin_components"] == 2
+    assert all('"somerset, maryland" 1880s' in key for key in before["search_keys"])
+    assert '"Drew Clark"' in before["search_keys"][0]
+    assert not workflow.graph_clusters("place_decade", place="Somerset, MD", decade=1890)
+    assert not workflow.graph_clusters("place_decade", min_size=5)
+
+    _assertion(workflow, "@D1@", "child_of", "@P@", status="refuted")
+    assert cluster()["kin_components"] == 3
+    _assertion(workflow, "@G2@", "child_of", "@P@", status="confirmed")
+    assert cluster()["kin_components"] == 2
+    assert not workflow.graph_anomalies(["name_set_duplicate"])
+    other = workflow.for_tree(workflow.tree, "other")
+    duplicate, = other.graph_anomalies(["name_set_duplicate"])
+    assert duplicate["persons"] == ["@D1@", "@D2@"]
+    split, = workflow.graph_anomalies("shared_record_split", limit=1)
+    assert split["persons"][0] == "@X1@"
+    assert not workflow.graph_anomalies([], limit=2)
+    with pytest.raises(ValueError, match="Unknown graph kind"):
+        workflow.graph_anomalies("unrecognized")
+
+
+def test_sync_graph_tasks_use_confidence_before_anomaly_strength(graph_workflow):
+    workflow = graph_workflow
+    workflow.sync_tasks()
+    first = workflow.task_list(origin="graph", limit=None)
+    assert [task["key"] for task in first] == [
+        "graph:kin_place_gap:@G1@,@G2@",
+        "graph:shared_record_split:@X1@,@X2@,@X3@",
+        "graph:shared_record_split:@C1@,@C2@,@C3@",
+        "graph:duplicate_profile:@D1@,@D2@",
+    ]
+    gap, more_records, fewer_records, duplicate = first
+    assert gap["details"]["confidence_grade"] == "conflicted"
+    assert duplicate["details"]["confidence_grade"] == "strong"
+    assert gap["details"]["score"] < duplicate["details"]["score"]
+    assert gap["priority"] > duplicate["priority"]
+    assert more_records["priority"] == fewer_records["priority"]
+    assert more_records["details"]["score"] > fewer_records["details"]["score"]
+    assert gap["details"]["persons"] == ["@G1@", "@G2@"]
+    assert "county and decade" in gap["details"]["detail"]
+    place_cluster, = workflow.graph_clusters("place_decade", place="Somerset")
+    assert gap["details"]["search_keys"] == duplicate["details"]["search_keys"]
+    assert gap["details"]["search_keys"] == place_cluster["search_keys"]
+    assert fewer_records["details"]["search_keys"] == []
+
+    workflow.task_update(gap["id"], "in_progress", "Checking the locations.")
+    result = workflow.sync_tasks()
+    assert result["created"] == 0
+    second = workflow.task_list(origin="graph", status="", limit=None)
+    assert [(task["key"], task["id"]) for task in second] == [
+        (task["key"], task["id"]) for task in first
+    ]
+    assert second[0]["status"] == "in_progress"
+
+
+def test_branch_sync_queues_only_touching_anomalies_with_full_edge_confidence(graph_workflow):
+    graph_workflow.sync_tasks(xref="@G2@", generations=0)
+    gap, = graph_workflow.task_list(origin="graph")
+    assert gap["key"] == "graph:kin_place_gap:@G1@,@G2@"
+    assert gap["details"]["confidence_grade"] == "conflicted"
 
 
 def test_register_snapshot_is_idempotent(workflow):
