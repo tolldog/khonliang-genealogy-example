@@ -1,0 +1,454 @@
+"""Prioritize historical places and discover US publications in Internet Archive."""
+
+import math
+import re
+import sqlite3
+from collections import defaultdict
+
+from .place_queries import _all, _union
+from .places import _ADMINS, admin1_name, admin2_name, country_code, place_name
+
+IA_SEARCH = "https://archive.org/advancedsearch.php"
+WARS = ((1775, 1783), (1812, 1815), (1846, 1848), (1861, 1865), (1898, 1898), (1917, 1918))
+_TITLE_KINDS = tuple(
+    (re.compile(pattern), kind, weight)
+    for pattern, kind, weight in (
+        (r"\b(?:rosters?|adjutant[- ]general|muster rolls?|military records?)\b", "roster", 0.31),
+        (r"\b(?:biograph\w*|portrait and biographical record)\b", "biographical", 0.30),
+        (r"\b(?:atlas|atlases|plat books?|gazetteers?)\b", "atlas", 0.28),
+        (r"\b(?:cemeter(?:y|ies)|burials?|tombstone\w*|graveyard\w*)\b", "cemetery", 0.26),
+        (r"\b(?:church\w*|parish\w*|baptism\w*)\b", "church", 0.26),
+        (r"\bdirector(?:y|ies)\b", "directory", 0.26),
+        (r"\b(?:genealog\w*|family records?)\b", "genealogy", 0.26),
+        (r"\b(?:histor(?:y|ical)|centennial|pioneers?|annals)\b", "history", 0.29),
+    )
+)
+KINDS = frozenset(kind for _, kind, _ in _TITLE_KINDS if kind != "history") | {
+    "county_history",
+    "state_history",
+    "other",
+}
+
+
+def positive_int(value, name):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+
+
+def priority_places(workflow, *, ancestors_of=None, min_people=5, level="county"):
+    positive_int(min_people, "min_people")
+    if level not in ("county", "state"):
+        raise ValueError("level must be county or state.")
+    return _priority_places(workflow, workflow._place_ancestors(ancestors_of), min_people, (level,))
+
+
+def _priority_places(workflow, scope, min_people, levels, selected=None):
+    grouped = defaultdict(lambda: defaultdict(list))
+    for row in _all(workflow._presence, scope):
+        country, state = row["country"], row["admin1"]
+        if not country or not state:
+            continue
+        start, end = row["start_year"], row["end_year"]
+        for level in levels:
+            county = row["admin2"] if level == "county" else None
+            if level == "county" and not county:
+                continue
+            key = country, state, county
+            if selected is not None and key not in selected:
+                continue
+            intervals = grouped[key][row["xref"]]
+            if start is not None or end is not None:
+                intervals.append(
+                    (start if start is not None else end, end if end is not None else start)
+                )
+    places = []
+    for (country, state, county), people in grouped.items():
+        if len(people) < min_people:
+            continue
+        start = end = None
+        ancestor_years = 0
+        for intervals in people.values():
+            for lo, hi in _union(intervals):
+                start = lo if start is None else min(start, lo)
+                end = hi if end is None else max(end, hi)
+                ancestor_years += hi - lo + 1
+        places.append(
+            dict(
+                country=country,
+                state=state,
+                county=county,
+                people=len(people),
+                ancestor_years=ancestor_years,
+                start=start,
+                end=end,
+            )
+        )
+    return sorted(
+        places,
+        key=lambda p: (
+            -p["people"],
+            -p["ancestor_years"],
+            p["country"],
+            p["state"],
+            p["county"] or "",
+        ),
+    )
+
+
+def _phrase(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _war_periods(place):
+    start, end = place["start"], place["end"]
+    return [
+        (first, last)
+        for first, last in WARS
+        if start is not None and end is not None and start <= last and end >= first
+    ]
+
+
+def _queries(place, wars):
+    state_name = place["state"].title()
+    state = _phrase(state_name)
+    if county := place["county"]:
+        name = f"{county.title()} County"
+        county_phrase = _phrase(name)
+        subject = _phrase(f"{name} ({state_name})")
+        yield f"title:({county_phrase}) AND ({state})"
+        yield f"subject:({subject})"
+        yield (
+            f'(title:("history" OR "biographical" OR "atlas" OR "centennial" OR "pioneer" '
+            f'OR "directory" OR "cemetery" OR "church") AND '
+            f"(subject:({county_phrase}) OR description:({county_phrase}))) AND ({state})"
+        )
+    else:
+        history = _phrase(f"History of {state_name}")
+        yield (
+            f"(title:({state}) OR subject:({state})) "
+            f'AND title:("gazetteer" OR "state history" OR {history})'
+        )
+        if wars:
+            yield (
+                f"(title:({state}) OR subject:({state}) OR description:({state})) "
+                'AND title:("adjutant general" OR "roster" OR "muster rolls")'
+            )
+
+
+def _field(record, key):
+    value = record.get(key)
+    if isinstance(value, list):
+        return " ".join(str(part) for part in value)
+    return "" if value is None else str(value)
+
+
+def _state_matches(state, text):
+    # Do not recognize a state name inside a county name, or use a case-folded
+    # postal abbreviation (IN, OR, ME, etc.) as a geographic match.
+    prefix = r"(?<!west )" if state == "virginia" else ""
+    if re.search(rf"{prefix}\b{re.escape(state)}\b(?! (?:county|parish)\b)", place_name(text)):
+        return True
+    abbreviations = [
+        abbr.upper() for abbr, name in _ADMINS["US"].items() if name == state and len(abbr) == 2
+    ]
+    if any(re.search(rf"(?:[,(\[]\s*|^){abbr}(?!\w)", text) for abbr in abbreviations):
+        return True
+    # Common older catalog abbreviations appended to a jurisdiction.
+    historical = {
+        "indiana": "Ind",
+        "pennsylvania": "Pa",
+        "illinois": "Ill",
+        "maryland": "Md",
+        "kentucky": "Ky",
+        "virginia": "Va",
+    }
+    return state in historical and bool(
+        re.search(
+            rf"\b{historical[state]}\.(?!\w)",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _candidate(place, record, wars):
+    identifier = _field(record, "identifier")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in (".", ".."):
+        return None
+    title = _field(record, "title")
+    date = re.match(r"^([0-9]{4})(?![0-9])", _field(record, "date"))
+    if not date or not 1 <= (year := int(date[1])) <= 1928:
+        return None
+    title_key = place_name(title)
+    heading = f"{title} {_field(record, 'subject')}"
+    description = _field(record, "description")
+    state, county = place["state"], place["county"]
+    state_heading = _state_matches(state, heading)
+    state_description = _state_matches(state, description)
+    if not (state_heading or state_description):
+        return None
+    county_heading = county_description = False
+    if county:
+        county_pattern = rf"\b{re.escape(county)} (?:county|parish)\b"
+        county_heading = bool(re.search(county_pattern, place_name(heading)))
+        county_description = bool(re.search(county_pattern, place_name(description)))
+        if not (county_heading or county_description):
+            county = None
+    named_county_history = county and re.search(
+        rf"\bhistory of (?:the )?{re.escape(county)} county\b",
+        title_key,
+    )
+    if named_county_history:
+        kind, pattern_weight = "county_history", 0.33
+    else:
+        kind, pattern_weight = next(
+            ((kind, weight) for pattern, kind, weight in _TITLE_KINDS if pattern.search(title_key)),
+            ("other", 0),
+        )
+    if kind == "history":
+        kind = "county_history" if county else "state_history"
+    if not county and kind == "roster" and (not wars or year < wars[0][0]):
+        return None
+    exact_place = state_heading and (not county or county_heading)
+    location_weight = 0.55 if exact_place else 0.23 if state_heading or county_heading else 0.12
+    if place["county"] and not county:
+        location_weight *= 0.5
+    reason = []
+    if exact_place:
+        reason.append("place in title or subject")
+    elif location_weight:
+        reason.append("partial place match")
+    if pattern_weight:
+        reason.append(kind.replace("_", " "))
+    year_weight = 0.07 if 1870 <= year <= 1925 else 0.02
+    downloads = _field(record, "downloads")
+    popularity = min(0.04, math.log10(int(downloads) + 1) * 0.008) if downloads.isdecimal() else 0
+    relevance = round(min(1, location_weight + pattern_weight + year_weight + popularity), 4)
+    return dict(
+        source="internet_archive",
+        external_id=identifier,
+        title=title,
+        year=year,
+        url=f"https://archive.org/details/{identifier}",
+        kind=kind,
+        country=place["country"],
+        state=state,
+        county=county,
+        relevance=relevance,
+        reason="; ".join(reason) or "publication date",
+    )
+
+
+def _rank(volume):
+    return -(volume["relevance"] or 0), volume["external_id"]
+
+
+def discover(place, *, http):
+    """Find and rank public-domain-era US titles, without downloading books."""
+    if place["country"] != "US":
+        return []
+    wars = _war_periods(place)
+    candidates = {}
+    for query in _queries(place, wars):
+        data = http.get_json(
+            {
+                "q": f"({query}) AND mediatype:texts AND date:[* TO 1928]",
+                "fl[]": ["identifier", "title", "date", "subject", "description", "downloads"],
+                "rows": 50,
+                "output": "json",
+            }
+        )
+        for record in data["response"]["docs"]:
+            if candidate := _candidate(place, record, wars):
+                identifier = candidate["external_id"]
+                if identifier not in candidates or _rank(candidate) < _rank(candidates[identifier]):
+                    candidates[identifier] = candidate
+    return sorted(candidates.values(), key=_rank)
+
+
+def _place_key(place):
+    return place["country"], place["state"], place["county"] or None
+
+
+def _explicit_places(places):
+    if not isinstance(places, list) or not places:
+        raise ValueError("places must be a nonempty list of place objects.")
+    cleaned = {}
+    for value in places:
+        if (
+            not isinstance(value, dict)
+            or value.keys() - {"country", "state", "county"}
+            or not isinstance(value.get("country"), str)
+            or not isinstance(value.get("state"), str)
+            or not value["state"].strip()
+            or (value.get("county") is not None and not isinstance(value["county"], str))
+        ):
+            raise ValueError("Each place needs country and state strings, and an optional county.")
+        country = country_code(value["country"])
+        if not country:
+            raise ValueError("Each place needs a recognized country.")
+        state = admin1_name(country, value["state"])
+        county = admin2_name(value.get("county") or "") or None
+        cleaned[country, state, county] = dict(
+            country=country,
+            state=state,
+            county=county,
+            people=0,
+            ancestor_years=0,
+            start=None,
+            end=None,
+        )
+    return cleaned
+
+
+def discover_job(store, query, *, http):
+    place = query["place"]
+    candidates = discover(place, http=http)[: query["max_volumes_per_place"]]
+    existing = {
+        (v["source"], v["external_id"]): v
+        for v in store.volumes(
+            status="candidate",
+            state=place["state"],
+        )
+    }
+    for row in candidates:
+        prior = existing.get((row["source"], row["external_id"]))
+        if prior and (bool(prior["county"]), prior["relevance"] or 0) > (
+            bool(row["county"]),
+            row["relevance"],
+        ):
+            continue
+        store.upsert_volume(expected_status="candidate", **row)
+
+
+def plan_library(
+    workflow,
+    *,
+    ancestors_of=None,
+    min_people=5,
+    max_volumes_per_place=8,
+    places=None,
+    xref=None,
+    discover_now=False,
+):
+    positive_int(max_volumes_per_place, "max_volumes_per_place")
+    positive_int(min_people, "min_people")
+    if type(discover_now) is not bool:
+        raise ValueError("discover_now must be a boolean.")
+    if xref is not None and (not isinstance(xref, str) or not xref.strip()):
+        raise ValueError("xref must be a person name or GEDCOM xref.")
+    if ancestors_of and xref:
+        raise ValueError("Provide ancestors_of or xref, not both.")
+    explicit = _explicit_places(places) if places is not None else None
+    if discover_now and (explicit is None or len(places) > 5):
+        raise ValueError("discover_now requires an explicit list of at most five places.")
+    if xref:
+        person = workflow._person_ref(xref).xref
+        scope = {person}
+        scope.update(
+            member["xref"]
+            for line in workflow.lines_for(person)["lines"]
+            for member in line["generations"]
+        )
+    else:
+        scope = workflow._place_ancestors(ancestors_of)
+    priorities = _priority_places(
+        workflow,
+        scope,
+        1 if xref or explicit else min_people,
+        ("county", "state"),
+        selected=explicit,
+    )
+    if explicit:
+        explicit.update((_place_key(place), place) for place in priorities)
+        priorities = list(explicit.values())
+    store = workflow.library_store()
+    path = str(workflow.library_path())
+    jobs = [
+        dict(
+            tree=workflow.tree_name,
+            person_xref="",
+            source="library_discover",
+            query=dict(
+                place={key: place[key] for key in ("country", "state", "county", "start", "end")},
+                max_volumes_per_place=max_volumes_per_place,
+                library_db=path,
+            ),
+            retry_terminal=True,
+            priority=place["people"],
+        )
+        for place in priorities
+        if place["country"] == "US"
+    ]
+    if discover_now:
+        http = workflow.library_http()
+        for job in jobs:
+            discover_job(store, job["query"], http=http)
+        queued = []
+    else:
+        queued = workflow.store.enqueue_source_searches(jobs) if jobs else []
+    keys = {_place_key(place) for place in priorities}
+    keys.update((country, state, None) for country, state, _ in list(keys))
+    candidates = sorted((v for v in store.volumes() if _place_key(v) in keys), key=_rank)
+    return {"places": priorities, "queued_discoveries": queued, "existing_candidates": candidates}
+
+
+def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
+    if volume_ids is not None and all_candidates_above is not None:
+        raise ValueError("Provide volume_ids or all_candidates_above, not both.")
+    if volume_ids is not None:
+        if not isinstance(volume_ids, (list, tuple)) or not volume_ids:
+            raise ValueError("volume_ids must be a nonempty list of positive integers.")
+        for identifier in volume_ids:
+            positive_int(identifier, "volume_ids entries")
+    else:
+        if all_candidates_above is None:
+            all_candidates_above = 0.6
+        if type(all_candidates_above) not in (float, int) or not 0 <= all_candidates_above <= 1:
+            raise ValueError("all_candidates_above must be a number from 0 to 1.")
+    store = workflow.library_store()
+    if volume_ids is not None:
+        volumes = []
+        for identifier in dict.fromkeys(volume_ids):
+            volume = store.volume(identifier)
+            if volume is None:
+                raise LookupError(f"Unknown library volume: {identifier}")
+            if volume["status"] in ("candidate", "failed"):
+                volumes.append(volume)
+    else:
+        volumes = [
+            v
+            for v in store.volumes(status="candidate")
+            if (v["relevance"] or 0) >= all_candidates_above
+        ]
+    for volume in volumes:
+        if volume["source"] != "internet_archive" or not 1 <= (volume["year"] or 0) <= 1928:
+            raise ValueError(f"Volume {volume['id']} is not eligible for automatic download.")
+    path = str(workflow.library_path())
+    claimed = [
+        volume
+        for volume in volumes
+        if store.set_status(
+            volume["id"],
+            "queued",
+            expected_status=volume["status"],
+        )
+    ]
+    jobs = [
+        dict(
+            tree=workflow.tree_name,
+            person_xref="",
+            source="library_ia",
+            query={"volume_id": volume["id"], "library_db": path},
+            retry_terminal=True,
+            priority=volume["relevance"] or 0,
+        )
+        for volume in claimed
+    ]
+    try:
+        job_ids = workflow.store.enqueue_source_searches(jobs) if jobs else []
+    except sqlite3.Error:
+        for volume in claimed:
+            store.set_status(volume["id"], volume["status"], expected_status="queued")
+        raise
+    return {"volume_ids": [volume["id"] for volume in claimed], "job_ids": job_ids}
