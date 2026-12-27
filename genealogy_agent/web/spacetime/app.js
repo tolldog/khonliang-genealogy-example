@@ -10,6 +10,7 @@ const readYear = (key) => {
 let requestedYears = [readYear('start'), readYear('end')];
 let requestedRoot = sample ? '' : queryParams.get('root') ?? '';
 const neutral = '#53688f';
+const ungrouped = Symbol('Ungrouped');
 const layers = {};
 const disabledGroups = new Set();
 const people = new Map();
@@ -52,7 +53,16 @@ const overlaps = (first, last, [start, end]) => first != null && last != null &&
 const inWindow = ({ year_from, year_to }, windowYears) => overlaps(year_from, year_to, windowYears);
 const person = (p) => data.persons[p.xref];
 const checked = (id) => groupIds.has(id) && !disabledGroups.has(id);
-const admitted = (p) => !disabledGroups.size || person(p).groups.some(checked);
+function admitted(p) {
+  if (!disabledGroups.size) return true;
+  let grouped = false;
+  for (const id of person(p).groups) {
+    if (!groupIds.has(id)) continue;
+    grouped = true;
+    if (!disabledGroups.has(id)) return true;
+  }
+  return !grouped && !disabledGroups.has(ungrouped);
+}
 const hasGroup = (p, id) => person(p).groups.includes(id);
 const hullPrecision = (p) => p.precision === 'city' || p.precision === 'county';
 const imprecisePoint = (p) => p.radius_km > 50 || p.precision === 'state' || p.precision === 'country';
@@ -314,8 +324,7 @@ function renderMoves(window) {
   const moves = data.moves.features.filter(({ properties: p }) => overlaps(p.from_year, p.to_year, window) && admitted(p));
   let displayed = moves;
   if (moves.length > 150) {
-    displayed = moves.filter(({ properties }) => focusedGroup
-      ? hasGroup(properties, focusedGroup) : person(properties).groups.some(checked)).slice(0, 150);
+    displayed = (focusedGroup ? moves.filter(({ properties }) => hasGroup(properties, focusedGroup)) : moves).slice(0, 150);
   }
   const hidden = moves.length - displayed.length;
   const hint = $('move-hint');
@@ -344,8 +353,7 @@ function render() {
   const points = enabled('people') || selected ? data.people.features.filter(({ properties }) =>
     (showImprecise || !imprecisePoint(properties)) && visible(properties)) : [];
   const addedNeighbourhoods = sync('neighbourhoods', data.neighbourhoods, (n) =>
-    overlaps(n.start, n.end, window) && (!disabledGroups.size || n.members.some((xref) =>
-      people.get(xref)?.some((feature) => admitted(feature.properties)))), (n) => [
+    overlaps(n.start, n.end, window), (n) => [
     L.circle(latLng(n.center), { radius: n.radius_km * 1000, color: '#167b65', weight: 1, fillOpacity: 0.12 })
       .bindTooltip(element('span', `${n.surnames.join(', ')} · ${interval(n.start, n.end)} · ${n.families} families`)),
   ]);
@@ -495,7 +503,11 @@ function populateGroups() {
     || group.surnames.some((name) => name.toLowerCase().includes(query))) : sortedGroups;
   const shown = Math.min(50, matches.length);
   $('group-count').textContent = `Showing ${shown} of ${matches.length} ${query ? 'matching ' : ''}groups`;
-  for (const group of matches.slice(0, shown)) {
+  // Keep the Ungrouped checkbox accessible even when the regular list is capped.
+  const pseudo = matches.find((group) => group.id === ungrouped);
+  const shownGroups = pseudo && matches.length > shown
+    ? [...matches.slice(0, shown - 1), pseudo] : matches.slice(0, shown);
+  for (const group of shownGroups) {
     const item = element('li', null, list);
     const row = element('div', null, item);
     row.className = 'row';
@@ -525,15 +537,17 @@ function populateGroups() {
     const displayLabel = group.label === fullSurnames ? shortNames : group.label;
     label.title = fullSurnames;
     label.append(displayLabel);
-    button('Focus', () => {
-      if (!check.checked) {
-        check.checked = true;
-        check.dispatchEvent(new Event('change'));
-      }
-      focusGroup(group, displayLabel);
-    }, row).setAttribute('aria-label', `Focus ${displayLabel}`);
+    if (group.id !== ungrouped) {
+      button('Focus', () => {
+        if (!check.checked) {
+          check.checked = true;
+          check.dispatchEvent(new Event('change'));
+        }
+        focusGroup(group, displayLabel);
+      }, row).setAttribute('aria-label', `Focus ${displayLabel}`);
+    }
     const meta = [displayLabel === shortNames ? '' : shortNames, group.generation != null ? `Gen. ${group.generation}` : '',
-      group.side, `${group.members.length} members`];
+      group.side, `${group.memberCount ?? group.members.length} members`];
     element('small', meta.filter(Boolean).join(' · '), item).title = fullSurnames;
   }
   if (!matches.length) element('li', query ? 'No matching groups.' : 'No family groups.', list);
@@ -706,6 +720,11 @@ async function load(root = requestedRoot) {
       (a.generation ?? Infinity) - (b.generation ?? Infinity) || b.members.length - a.members.length || a.label.localeCompare(b.label));
     groupIds.clear();
     for (const { id } of sortedGroups) groupIds.add(id);
+    let ungroupedCount = 0;
+    for (const record of Object.values(data.persons)) {
+      if (!record.groups.some((id) => groupIds.has(id))) ungroupedCount++;
+    }
+    sortedGroups.push({ id: ungrouped, label: 'Ungrouped', surnames: [], color: neutral, memberCount: ungroupedCount });
     for (const feature of data.people.features) {
       const { xref } = feature.properties;
       if (!people.has(xref)) people.set(xref, []);

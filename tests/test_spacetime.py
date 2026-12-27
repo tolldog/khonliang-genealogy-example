@@ -217,6 +217,60 @@ def test_privacy_applies_to_layers_and_details(workflow):
         person_detail(workflow, "@PRIVATE@")
 
 
+def test_public_parent_does_not_reveal_private_children_through_presence(workflow):
+    tree = GedcomTree()
+    for person in (
+        Person(
+            "@PARENT@",
+            "Rowan",
+            "Spindlefen",
+            "M",
+            birth_date="1970",
+            death_recorded=True,
+            family_spouse=["@FAMILY@"],
+        ),
+        Person(
+            "@HIDDEN1@",
+            "Indigo",
+            "Spindlefen",
+            birth_date="2000",
+            birth_place=HOME,
+            family_child=["@FAMILY@"],
+        ),
+        Person(
+            "@HIDDEN2@",
+            "Saffron",
+            "Spindlefen",
+            birth_date="2010",
+            birth_place=HOME,
+            family_child=["@FAMILY@"],
+        ),
+    ):
+        tree.persons[person.xref] = person
+    tree.families["@FAMILY@"] = Family("@FAMILY@", "@PARENT@", children=["@HIDDEN1@", "@HIDDEN2@"])
+    work = ResearchWorkflow(tree, workflow.store, "private-presence", current_year=2026)
+
+    unredacted = person_detail(work, "@PARENT@", include_private=True)
+    assert {row["basis"] for row in unredacted["presence"]} >= {
+        "child_birth",
+        "extrapolated",
+        "interpolated",
+    }
+    assert any(row["source_ref"] == "@HIDDEN1@" for row in unredacted["presence"])
+
+    layers = build_layers(work)
+    detail = person_detail(work, "@PARENT@")
+    assert detail["presence"] == []
+    assert detail["home_ranges"] == []
+    assert all(not layers[key]["features"] for key in ("people", "ranges", "moves"))
+    public_json = json.dumps({"detail": detail, "layers": layers})
+    assert "@HIDDEN1@" not in public_json
+    assert "@HIDDEN2@" not in public_json
+    public_direct = person_detail(workflow, "@R@")["presence"]
+    assert any(row["basis"] == "direct" for row in public_direct)
+    assert all("source_ref" not in row for row in public_direct)
+
+
 def test_group_colors_stable_across_distinct_requests(workflow):
     direct = build_layers(workflow, include_inferred=False)
     inferred = build_layers(workflow, include_inferred=True)

@@ -30,7 +30,7 @@ _EVENT_TYPES = frozenset(
 # The index distinguishes inferred migration windows from local interpolation and
 # fallback observations from named kinship inferences. The map uses broader classes.
 _BASIS_ALIASES = {"migration_window": "interpolated", "relative": "overlay"}
-_KIN_BASES = {"child_birth", "spouse", "parent", "sibling", "relative"}
+_YEAR_GAPS = {"interpolated", "migration_window"}
 
 
 def _private(tree, today):
@@ -41,12 +41,35 @@ def _private(tree, today):
     }
 
 
-def _presence_visible(row, private):
-    return row["xref"] not in private and not (
-        private
-        and row["basis"] in _KIN_BASES
-        and not private.isdisjoint(row["source_ref"].split(","))
-    )
+def _private_kin(tree, private):
+    if not private:
+        return set()
+    # Kin inference follows FAM membership and also accepts FAMC-only children.
+    linked = defaultdict(set)
+    for person in tree.persons.values():
+        for family in person.family_child:
+            linked[family].add(person.xref)
+    kin = set()
+    for ref, family in tree.families.items():
+        members = {family.husband, family.wife, *family.children}
+        members.update(linked.get(ref, ()))
+        if not private.isdisjoint(members):
+            kin.update(members)
+    return kin
+
+
+def _public_presence(rows, private, *, has_private_kin):
+    if not rows or not private:
+        return rows
+    # Year-only provenance identifies neither of the two anchor records. For
+    # people with private kin, keep such gaps only if the index used direct rows.
+    hide_year_gaps = has_private_kin and not any(row["basis"] == "direct" for row in rows)
+    return [
+        row
+        for row in rows
+        if not (hide_year_gaps and row["basis"] in _YEAR_GAPS)
+        and private.isdisjoint(row["source_ref"].split(","))
+    ]
 
 
 def _overlaps(low, high, start, end):
@@ -256,6 +279,10 @@ def _feature(kind, coordinates, properties):
     }
 
 
+def _range_key(row):
+    return tuple(row[key] for key in ("lat", "lon", "start_year", "end_year", "place", "radius_km"))
+
+
 def _coords(row):
     lon, lat = row["lon"], row["lat"]
     return [round(lon, 4), round(lat, 4)] if lon is not None and lat is not None else None
@@ -337,16 +364,23 @@ def _build_layers(
 
     visible = scope - private
     by_person = defaultdict(list)
-    first = last = None
     for row in place_queries._all(workflow._presence, visible if root is not None else None):
-        if not _presence_visible(row, private):
-            continue
-        by_person[row["xref"]].append(row)
-        low, high = row["start_year"], row["end_year"]
-        for year in (low, high):
-            if year is not None:
-                first = year if first is None else min(first, year)
-                last = year if last is None else max(last, year)
+        if row["xref"] in visible:
+            by_person[row["xref"]].append(row)
+
+    first = last = None
+    redacted = set()
+    private_kin = _private_kin(tree, private)
+    for xref, rows in by_person.items():
+        public_rows = _public_presence(rows, private, has_private_kin=xref in private_kin)
+        if len(public_rows) != len(rows):
+            by_person[xref] = public_rows
+            redacted.add(xref)
+        for row in public_rows:
+            for year in (row["start_year"], row["end_year"]):
+                if year is not None:
+                    first = year if first is None else min(first, year)
+                    last = year if last is None else max(last, year)
 
     if first is None:
         first = last = today.year
@@ -366,7 +400,10 @@ def _build_layers(
         ancestry[root] = (0, 1, None)
 
     neighbourhoods = []
+    hidden_anchors = private | redacted
     for row in workflow.neighbourhoods(from_year, to_year, radius_km=_NEIGHBOURHOOD_RADIUS):
+        if not hidden_anchors.isdisjoint(row["members"]):
+            continue
         members = [xref for xref in row["members"] if xref in visible]
         if len(members) < 3:
             continue
@@ -388,6 +425,7 @@ def _build_layers(
 
     points, ranges, moves = [], [], []
     plotted = set()
+    safe_migration_anchors = {}
     unlocated = 0
     for xref, rows in by_person.items():
         for row in rows:
@@ -427,7 +465,10 @@ def _build_layers(
             )
             plotted.add(xref)
         # Batch the index read, but use the same range engine as workflow.home_ranges.
-        for row in place_spatial.home_ranges(rows, workflow._presence.settings.home_radius_km):
+        person_ranges = place_spatial.home_ranges(rows, workflow._presence.settings.home_radius_km)
+        if xref in redacted:
+            safe_migration_anchors[xref] = {_range_key(row) for row in person_ranges}
+        for row in person_ranges:
             low, high = row["start_year"], row["end_year"]
             if _overlaps(low, high, start, end):
                 ranges.append(
@@ -447,22 +488,27 @@ def _build_layers(
     for row in workflow.migrations():
         xref, before, after = row["xref"], row["before"], row["after"]
         low, high = before["end_year"], after["start_year"]
-        if xref in visible and _overlaps(low, high, start, end):
-            moves.append(
-                _feature(
-                    "LineString",
-                    [_coords(before), _coords(after)],
-                    {
-                        "xref": xref,
-                        "from_year": low,
-                        "to_year": high,
-                        "km": row["distance_km"],
-                        "from_place": before["place"],
-                        "to_place": after["place"],
-                    },
-                )
+        if xref not in visible or not _overlaps(low, high, start, end):
+            continue
+        if xref in redacted and not safe_migration_anchors[xref].issuperset(
+            (_range_key(before), _range_key(after))
+        ):
+            continue
+        moves.append(
+            _feature(
+                "LineString",
+                [_coords(before), _coords(after)],
+                {
+                    "xref": xref,
+                    "from_year": low,
+                    "to_year": high,
+                    "km": row["distance_km"],
+                    "from_place": before["place"],
+                    "to_place": after["place"],
+                },
             )
-            plotted.add(xref)
+        )
+        plotted.add(xref)
 
     persons = {}
     for xref in sorted(plotted | memberships.keys()):
@@ -516,11 +562,16 @@ def person_detail(workflow, xref, *, include_private=False):
     private = set() if include_private else _private(tree, date.today())
     if xref in private:
         raise KeyError(xref)
-    presence = [row for row in workflow.probable_locations(xref) if _presence_visible(row, private)]
-    if private:
-        ranges = place_spatial.home_ranges(presence, workflow._presence.settings.home_radius_km)
-    else:
-        ranges = workflow.home_ranges(xref)
+    presence = _public_presence(
+        workflow.probable_locations(xref),
+        private,
+        has_private_kin=xref in _private_kin(tree, private),
+    )
+    ranges = place_spatial.home_ranges(presence, workflow._presence.settings.home_radius_km)
+    if not include_private:
+        presence = [
+            {key: value for key, value in row.items() if key != "source_ref"} for row in presence
+        ]
     with workflow.store._transaction() as db:
         grade = db.execute(
             """
