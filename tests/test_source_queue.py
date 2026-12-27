@@ -108,6 +108,7 @@ def test_provider_normalization(monkeypatch, payloads, source, fixture, kind, id
                                       {'name': 'Sam Example', 'role': 'Father of bride'})
         assert normalized.state == 'Noord-Brabant'
     if source == 'loc_newspapers':
+        assert calls[0][1]['timeout'] == 90  # loc.gov full-text search is slow
         assert normalized.precision == 'city'
         assert normalized.city == 'Richmond'
         assert normalized.place_note == 'Publication place; event place unknown.'

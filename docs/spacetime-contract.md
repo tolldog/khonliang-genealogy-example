@@ -4,7 +4,7 @@ Engine repo: ~/dev/khonliang-genealogy-example (Python 3.10+ compatible, stdlib 
 Branch: feat/spacetime-visualizer (one shared worktree: ~/dev/khonliang-genealogy-example-wt-spacetime). Each unit edits ONLY its listed files.
 
 ## 1. Data layer (unit Backend): `genealogy_agent/spacetime.py`
-`build_layers(workflow, *, root=None, start=None, end=None, include_inferred=True, min_confidence=0.0, include_private=False, group_mode="lines") -> dict`
+`build_layers(workflow, *, root=None, start=None, end=None, include_inferred=True, min_confidence=0.0, include_private=False, group_mode="lines", max_distance=6) -> dict`
 `person_detail(workflow, xref, *, include_private=False) -> dict`
 `search_roots(workflow, query, limit=20) -> list[dict]`  (people matching a name; private people only when include_private)
 
@@ -13,11 +13,11 @@ Branch: feat/spacetime-visualizer (one shared worktree: ~/dev/khonliang-genealog
 {
   "meta": {"tree": "...", "root": "@I1@|null", "start": 1650, "end": 1950,
            "generated_at": "ISO8601", "people": 1234, "private_excluded": 141,
-           "colors": {"<group_id>": "#rrggbb"}},
+           "max_distance_present": 2, "colors": {"<group_id>": "#rrggbb"}},
   "persons": {
     "@I1@": {"name": "John Toll", "surname": "Toll", "sex": "M", "birth_year": 1810,
              "death_year": 1860, "groups": ["grp:toll", "nb:12"], "generation": 3,
-             "side": "paternal|maternal|null"}
+             "side": "paternal|maternal|null", "distance": 0, "in_law": false}
   },
   "people": {"type": "FeatureCollection", "features": [
      {"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
@@ -48,6 +48,8 @@ Rules:
 - Coordinates [lon, lat] (GeoJSON order), rounded to four decimal places. Omit points without coordinates (count them in meta.unlocated). Confidence is rounded to two decimal places.
 - Each feature refers to its person by `xref`; use `persons[xref]` for display, group membership and ancestry metadata. Birth and death years may be null.
 - `start`/`end` filter by year overlap; years may be null when unknown (omit those features).
+- With a root, relationship distance is 0 for the root and their direct ancestors and descendants, 1 for their siblings (including half-siblings), and increases by one per generation of collateral descent. Use the shortest blood path. Spouses also qualify at their blood relative partner's distance; `in_law` is true only when this is the shortest path and no blood path ties it. In-law links are not followed further.
+- `max_distance` defaults to 6 and is clamped to 0–10. People beyond the cutoff or without a qualifying path are absent from all layers and member lists. `meta.max_distance_present` is the largest distance in `persons` (0 if empty). Without a root, the cutoff is ignored, distances and `meta.max_distance_present` are null, and `in_law` is false.
 - Groups: when `root` is given, use `ancestral_groups(root)` (descendant-centric surname lines with junction generation, side and ahnentafel). A line whose junction is private remains visible if it has public members, without identifying the junction person. Identical groups by kind and visible membership retain the lowest ahnentafel. Without a root, `group_mode="lines"` shows paternal surname lines; `"community"` shows community and affinal family groups.
 - Neighbourhoods come from `neighbourhoods`, ranges and moves from `home_ranges` and `migrations`, and points from `person_presence` (one row per direct event plus inferred rows when enabled).
 - Colors: deterministic per group id (stable hash → HSL → hex), returned in meta.colors and group.color.
@@ -61,7 +63,7 @@ Rules:
 - Routes:
   - `GET /` → 302 to `/spacetime/`
   - `GET /spacetime/` and its static assets from `genealogy_agent/web/spacetime/`
-  - `GET /api/spacetime/layers?root=&start=&end=&inferred=1&min_confidence=&private=0&groups=lines` → build_layers (`groups=community` selects whole-tree community groups)
+  - `GET /api/spacetime/layers?root=&start=&end=&inferred=1&min_confidence=&private=0&groups=lines&distance_max=6` → build_layers (`groups=community` selects whole-tree community groups; `distance_max` sets `max_distance` and must be an integer from 0 to 10, otherwise 400)
   - `GET /api/spacetime/person?xref=` → person_detail
   - `GET /api/spacetime/search?q=&limit=` → search_roots
   - `GET /api/spacetime/health` → {"ok": true, "tree": ...}

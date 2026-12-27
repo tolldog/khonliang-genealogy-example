@@ -182,7 +182,9 @@ class _OnePageLoc(PoliteClient):
 
 
 def _loc(q):
-    http = _OnePageLoc(NEWSPAPER_API, 0, retry_after_floor_s=3600, retry_after_cap_s=None)
+    # loc.gov full-text search routinely takes 25-60 s; the queue runs in the background.
+    http = _OnePageLoc(NEWSPAPER_API, 0, timeout=90, retry_after_floor_s=3600,
+                       retry_after_cap_s=None)
     hits = LocNewspapersClient(http).search(_name(q), q.get('place', ''), q.get('year_from'),
                                            q.get('year_to'), LIMIT)
     states = {state.casefold(): state for state in _US_STATES}

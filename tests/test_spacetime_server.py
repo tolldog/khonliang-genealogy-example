@@ -31,6 +31,7 @@ def visualizer(monkeypatch, tmp_path):
         min_confidence,
         include_private,
         group_mode,
+        max_distance,
     ):
         if root not in {None, "@I1@"}:
             raise KeyError(root)
@@ -44,6 +45,7 @@ def visualizer(monkeypatch, tmp_path):
                 min_confidence,
                 include_private,
                 group_mode,
+                max_distance,
             ],
         }
 
@@ -113,16 +115,23 @@ def test_layers_defaults_and_query_parameters(visualizer):
     assert headers["Cache-Control"] == "no-store"
     assert json.loads(body) == {
         "tree": "hawthorn",
-        "args": [None, None, None, True, 0.0, False, "lines"],
+        "args": [None, None, None, True, 0.0, False, "lines", 6],
     }
     status, _, body = request(
         server,
         "/api/spacetime/layers?root=%40I1%40&start=1740&end=1790"
-        "&inferred=0&min_confidence=0.6&private=1&groups=community",
+        "&inferred=0&min_confidence=0.6&private=1&groups=community&distance_max=2",
     )
     assert status == 200
-    assert json.loads(body)["args"] == ["@I1@", 1740, 1790, False, 0.6, True, "community"]
+    assert json.loads(body)["args"] == ["@I1@", 1740, 1790, False, 0.6, True, "community", 2]
     status, _, _ = request(server, "/api/spacetime/layers?groups=everyone")
+    assert status == 400
+
+
+@pytest.mark.parametrize("distance_max", ["11", "-1", "2.5", ""])
+def test_invalid_distance_limit(visualizer, distance_max):
+    server, _ = visualizer
+    status, _, _ = request(server, f"/api/spacetime/layers?distance_max={distance_max}")
     assert status == 400
 
 
