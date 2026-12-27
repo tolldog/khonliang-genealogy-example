@@ -42,6 +42,7 @@ python -m genealogy_agent.mcp_server --transport http --port 8080
 | `tree_migration` | `name: str, generations: int = 10` | Migration timeline through ancestor line |
 | `tree_context` | `name: str` | Raw LLM context (what the agent sees for this person) |
 | `tree_gaps` | `name: str = ""` | Gap analysis and research opportunities |
+| `research_avenues` | `name = "", generations = 12, kinds = "", limit = 25, format = "markdown"` | Prioritized [research leads](research-avenues.md) with record sets and search queries |
 
 ## Forest Tools
 

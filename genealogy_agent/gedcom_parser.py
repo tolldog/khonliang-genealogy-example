@@ -7,11 +7,119 @@ Ancestry, FamilySearch, MyHeritage, etc.)
 
 import logging
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+_YEAR = re.compile(r"(?<!\d)[1-9]\d{3}(?!\d)")
+_SOURCE_XREF = re.compile(r"@[^@\s]+@")
+_TEXT_VALUE = re.compile(r"\s*\S+\s+\S+[ \t](.*)")
+
+
+def _text_value(line: str) -> str:
+    """Skip the GEDCOM delimiter without discarding text at a CONC boundary."""
+    match = _TEXT_VALUE.match(line)
+    return match.group(1) if match else ""
+
+
+def parse_year(date_str: str) -> Optional[int]:
+    """Return the first four-digit year in a GEDCOM date or date range."""
+    match = _YEAR.search(date_str)
+    return int(match.group()) if match else None
+
+
+@dataclass
+class Residence:
+    date: str = ""
+    place: str = ""
+    year: Optional[int] = None
+    citations: int = 0
+
+
+@dataclass
+class Citation:
+    tag: str
+    source_xref: str
+    page: str = ""
+    event_year: Optional[int] = None
+    apid: str = ""
+
+
+@dataclass
+class Source:
+    xref: str
+    title: str = ""
+    author: str = ""
+    publication: str = ""
+    apid: str = ""
+
+
+class _RecordCitations:
+    """Track SOUR details as the caller traverses an INDI or FAM record."""
+
+    def __init__(self, record_tag: str):
+        self.record_tag = record_tag
+        self.counts: Dict[str, int] = {}
+        self.details: List[Citation] = []
+        self.xrefs: Dict[str, None] = {}
+        self.event_tag = ""
+        self.event_year: Optional[int] = None
+        self.event_start = 0
+        self.source_level = 0
+        self.page_open = False
+
+    def feed(self, level: str, tag: str, value: str, line: str) -> bool:
+        """Return whether this line starts a counted citation."""
+        if tag == "SOUR":
+            xref = value if _SOURCE_XREF.fullmatch(value) else ""
+            if xref:
+                self.xrefs[xref] = None
+        if level == "1":
+            self.event_tag = tag
+            self.event_year = None
+            self.event_start = len(self.details)
+            self.source_level = 0
+        if level == "2" and tag == "DATE" and self.event_tag not in ("", "SOUR"):
+            self.event_year = parse_year(value)
+            for i in range(self.event_start, len(self.details)):
+                self.details[i].event_year = self.event_year
+
+        key = ""
+        if tag == "SOUR":
+            if level == "1" and self.record_tag == "INDI":
+                key = "INDI"
+            elif level == "2":
+                key = self.event_tag
+        if key:
+            self.counts[key] = self.counts.get(key, 0) + 1
+            self.details.append(Citation(key, xref, event_year=self.event_year))
+            self.source_level = int(level)
+            self.page_open = False
+            return True
+        if self.source_level:
+            child_level = str(self.source_level + 1)
+            if level == str(self.source_level):
+                self.source_level = 0
+            elif level == child_level:
+                self.page_open = tag == "PAGE"
+                if self.page_open:
+                    self.details[-1].page = _text_value(line)
+                elif tag == "_APID":
+                    self.details[-1].apid = value
+            elif self.page_open and level == str(self.source_level + 2):
+                if tag in ("CONC", "CONT"):
+                    self.details[-1].page += ("\n" if tag == "CONT" else "") + _text_value(line)
+                else:
+                    self.page_open = False
+        return False
+
+    def finish(self) -> List[Citation]:
+        for citation in self.details:
+            citation.page = citation.page.strip()
+        return self.details
 
 
 @dataclass
@@ -31,6 +139,19 @@ class Person:
     notes: List[str] = field(default_factory=list)
     family_spouse: List[str] = field(default_factory=list)  # FAM xrefs as spouse
     family_child: List[str] = field(default_factory=list)  # FAM xrefs as child
+    residences: List[Residence] = field(default_factory=list)
+    citations: Dict[str, int] = field(default_factory=dict)
+    source_xrefs: List[str] = field(default_factory=list)
+    media_count: int = 0
+    citation_details: List[Citation] = field(default_factory=list)
+
+    @property
+    def birth_year(self) -> Optional[int]:
+        return parse_year(self.birth_date)
+
+    @property
+    def death_year(self) -> Optional[int]:
+        return parse_year(self.death_date)
 
     @property
     def full_name(self) -> str:
@@ -73,6 +194,8 @@ class Family:
     marriage_date: str = ""
     marriage_place: str = ""
     divorce_date: str = ""
+    citations: Dict[str, int] = field(default_factory=dict)
+    citation_details: List[Citation] = field(default_factory=list)
 
 
 class GedcomTree:
@@ -89,6 +212,7 @@ class GedcomTree:
     def __init__(self):
         self.persons: Dict[str, Person] = {}
         self.families: Dict[str, Family] = {}
+        self.sources: Dict[str, Source] = {}
         self.source_file: str = ""
 
     @classmethod
@@ -194,6 +318,24 @@ class GedcomTree:
         ancestors.extend(parents)
         for parent in parents:
             ancestors.extend(self.get_ancestors(parent.xref, generations - 1))
+        return ancestors
+
+    def get_ancestor_generations(
+        self, xref: str, generations: int = 12
+    ) -> List[Tuple[int, Person]]:
+        """Return each ancestor once, at their shortest distance from the root."""
+        seen = {xref}
+        queue = deque([(0, xref)])
+        ancestors = []
+        while queue:
+            generation, current = queue.popleft()
+            if generation >= generations:
+                continue
+            for parent in self.get_parents(current):
+                if parent.xref not in seen:
+                    seen.add(parent.xref)
+                    ancestors.append((generation + 1, parent))
+                    queue.append((generation + 1, parent.xref))
         return ancestors
 
     def get_descendants(self, xref: str, generations: int = 4) -> List[Person]:
@@ -314,13 +456,15 @@ class GedcomTree:
                         self._parse_individual(xref, record[1:])
                     elif record_type == "FAM":
                         self._parse_family(xref, record[1:])
+                    elif record_type == "SOUR":
+                        self._parse_source(xref, record[1:])
 
     def _split_records(self, lines: List[str]) -> List[List[str]]:
         """Split GEDCOM lines into level-0 records."""
         records: List[List[str]] = []
         current: List[str] = []
-        for line in lines:
-            line = line.strip()
+        for raw in lines:
+            line = raw.strip()
             if not line:
                 continue
             if line.startswith("0 "):
@@ -328,7 +472,7 @@ class GedcomTree:
                     records.append(current)
                 current = [line]
             else:
-                current.append(line)
+                current.append(raw)
         if current:
             records.append(current)
         return records
@@ -336,10 +480,12 @@ class GedcomTree:
     def _parse_individual(self, xref: str, lines: List[str]) -> None:
         """Parse an INDI record."""
         person = Person(xref=xref)
+        citations = _RecordCitations("INDI")
+        residence = None
         i = 0
         while i < len(lines):
             line = lines[i]
-            parts = line.split(None, 2)
+            parts = line.strip().split(None, 2)
             if len(parts) < 2:
                 i += 1
                 continue
@@ -348,7 +494,9 @@ class GedcomTree:
             tag = parts[1]
             value = parts[2] if len(parts) > 2 else ""
 
+            is_citation = citations.feed(level, tag, value, line)
             if level == "1":
+                residence = None
                 if tag == "NAME":
                     # Parse name: "Given /Surname/"
                     name_match = re.match(r"(.+?)\s*/(.+?)/", value)
@@ -369,6 +517,11 @@ class GedcomTree:
                     )
                 elif tag == "BURI":
                     _, person.burial_place = self._parse_event(lines, i)
+                elif tag in ("RESI", "CENS"):
+                    residence = Residence()
+                    person.residences.append(residence)
+                elif tag == "OBJE":
+                    person.media_count += 1
                 elif tag == "OCCU":
                     person.occupation = value
                 elif tag == "FAMS":
@@ -380,7 +533,7 @@ class GedcomTree:
                     # Collect continuation lines
                     j = i + 1
                     while j < len(lines):
-                        np = lines[j].split(None, 2)
+                        np = lines[j].strip().split(None, 2)
                         if len(np) >= 2 and int(np[0]) > int(level):
                             if np[1] in ("CONT", "CONC"):
                                 note += " " + (np[2] if len(np) > 2 else "")
@@ -388,17 +541,29 @@ class GedcomTree:
                         else:
                             break
                     person.notes.append(note.strip())
+            elif level == "2" and residence is not None:
+                if tag == "DATE":
+                    residence.date = value
+                    residence.year = parse_year(value)
+                elif tag == "PLAC":
+                    residence.place = value
+                elif is_citation:
+                    residence.citations += 1
             i += 1
 
+        person.citations = citations.counts
+        person.source_xrefs = list(citations.xrefs)
+        person.citation_details = citations.finish()
         self.persons[xref] = person
 
     def _parse_family(self, xref: str, lines: List[str]) -> None:
         """Parse a FAM record."""
         family = Family(xref=xref)
+        citations = _RecordCitations("FAM")
         i = 0
         while i < len(lines):
             line = lines[i]
-            parts = line.split(None, 2)
+            parts = line.strip().split(None, 2)
             if len(parts) < 2:
                 i += 1
                 continue
@@ -407,6 +572,7 @@ class GedcomTree:
             tag = parts[1]
             value = parts[2] if len(parts) > 2 else ""
 
+            citations.feed(level, tag, value, line)
             if level == "1":
                 if tag == "HUSB":
                     family.husband = value.strip()
@@ -422,7 +588,30 @@ class GedcomTree:
                     family.divorce_date, _ = self._parse_event(lines, i)
             i += 1
 
+        family.citations = citations.counts
+        family.citation_details = citations.finish()
         self.families[xref] = family
+
+    def _parse_source(self, xref: str, lines: List[str]) -> None:
+        """Parse a source record's bibliographic text and continuations."""
+        source = Source(xref=xref)
+        fields = {"TITL": "title", "AUTH": "author", "PUBL": "publication", "_APID": "apid"}
+        attr = None
+        for line in lines:
+            parts = line.split(None, 2)
+            if len(parts) < 2:
+                continue
+            level, tag = parts[:2]
+            if level == "1":
+                attr = fields.get(tag)
+                if attr:
+                    setattr(source, attr, _text_value(line))
+            elif level == "2" and attr and tag in ("CONC", "CONT"):
+                separator = "\n" if tag == "CONT" else ""
+                setattr(source, attr, getattr(source, attr) + separator + _text_value(line))
+        for attr in fields.values():
+            setattr(source, attr, getattr(source, attr).strip())
+        self.sources[xref] = source
 
     @staticmethod
     def _parse_event(lines: List[str], start: int) -> tuple:

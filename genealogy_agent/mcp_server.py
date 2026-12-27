@@ -12,7 +12,6 @@ Usage:
 import argparse
 import json
 import logging
-import re
 
 from khonliang.gateway.blackboard import Blackboard
 from khonliang.knowledge.store import KnowledgeStore
@@ -107,6 +106,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "3. Trace lines: `tree_ancestors` / `tree_descendants` (set generations); "
             "`tree_migration` follows a line's places over time.",
             "4. Inspect: `tree_gaps` surfaces missing/uncertain relationships; "
+            "`research_avenues` prioritizes concrete record sets and searches for a line. "
             "`tree_context <name>` returns the raw LLM context for one person (what "
             "the agent sees) — it takes a person NAME, not a free-text query.",
         ]
@@ -127,7 +127,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "# Tool catalog (this server)\n",
             "TREE: tree_summary, tree_search, tree_person, tree_ancestors, "
             "tree_descendants, tree_migration, tree_context (raw context for one "
-            "person by name), tree_gaps.",
+            "person by name), tree_gaps, research_avenues (prioritized record leads).",
         ]
         if has_forest:
             forest_line = "FOREST: forest_list, forest_search"
@@ -254,28 +254,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
             if not person:
                 return f"Person '{name}' not found."
 
-            ancestors = tree.get_ancestors(person.xref, generations=generations)
-            all_people = [person] + ancestors
+            from genealogy_agent.queries import migration_timeline
 
-            moves = []
-            for p in all_people:
-                year = None
-                for date_str in [p.birth_date, p.death_date]:
-                    if date_str:
-                        m = re.search(r"\d{4}", date_str)
-                        if m:
-                            year = int(m.group())
-                            break
-                place = p.birth_place or p.death_place or ""
-                if place:
-                    moves.append({
-                        "name": p.full_name,
-                        "year": year,
-                        "birth_place": p.birth_place,
-                        "death_place": p.death_place,
-                    })
-
-            moves.sort(key=lambda x: x["year"] or 9999)
+            moves = migration_timeline(tree, person, generations=generations)
 
             lines = [f"Migration timeline for {person.full_name}'s line:\n"]
             for m in moves:
@@ -305,6 +286,24 @@ class GenealogyMCPServer(KhonliangMCPServer):
             if name:
                 return analyzer.summary(root_name=name)
             return analyzer.summary()
+
+        @app.tool()
+        def research_avenues(
+            name: str = "", generations: int = 12, kinds: str = "",
+            limit: int = 25, format: str = "markdown",
+        ) -> str:
+            """Prioritize record searches for direct ancestors, or the whole tree.
+
+            kinds: comma-separated conflict, immigrant, dead_end, census_gap,
+            unsourced_vital, missing_vital (empty selects all).
+            format: markdown or json.
+            """
+            from genealogy_agent.research_avenues import render_avenues
+
+            try:
+                return render_avenues(tree, name, generations, kinds, limit, format)
+            except ValueError as exc:
+                return str(exc)
 
         @app.resource("tree://summary")
         def tree_summary_resource() -> str:

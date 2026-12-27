@@ -25,6 +25,9 @@ Usage:
     # Get ancestors
     python -m genealogy_agent.tool ancestors "Timothy Toll" --generations 4
 
+    # Prioritize records to check
+    python -m genealogy_agent.tool avenues "John Smith" --kinds dead_end,conflict
+
     # Get tree summary
     python -m genealogy_agent.tool summary
 
@@ -39,6 +42,7 @@ Environment:
     OLLAMA_URL   Ollama server URL (default: http://localhost:11434)
 """
 
+import argparse
 import asyncio
 import json
 import os
@@ -334,6 +338,24 @@ def cmd_dead_ends(name: str) -> str:
     return "\n".join(lines)
 
 
+def cmd_avenues(argv: list[str]) -> str:
+    """Prioritize record searches in the configured GEDCOM."""
+    from genealogy_agent.research_avenues import render_avenues
+
+    parser = argparse.ArgumentParser(prog="python -m genealogy_agent.tool avenues")
+    parser.add_argument("name", nargs="?", default="", help="Root person (default: whole tree)")
+    parser.add_argument("--generations", type=int, default=12)
+    parser.add_argument("--kinds", default="", help="Comma-separated avenue kinds")
+    parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument("--json", action="store_true", help="Return JSON instead of Markdown")
+    args = parser.parse_args(argv)
+    try:
+        return render_avenues(_get_tree(), args.name, args.generations, args.kinds, args.limit,
+                              "json" if args.json else "markdown").rstrip()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
 def cmd_anomalies() -> str:
     """Find date anomalies in the tree."""
     from genealogy_agent.tree_analysis import TreeAnalyzer
@@ -378,7 +400,7 @@ def main():
         print(
             "Usage: python -m genealogy_agent.tool <command> [args]\n"
             "Commands: summary, search, list, person, ancestors, "
-            "descendants, context, gaps, dead-ends, anomalies, "
+            "descendants, context, gaps, avenues, dead-ends, anomalies, "
             "query, check, narrate, websearch"
         )
         sys.exit(1)
@@ -419,6 +441,7 @@ def main():
             args.rsplit(None, 1)[1] if " " in args else "1800",
         ),
         "gaps": lambda: cmd_gaps(args),
+        "avenues": lambda: cmd_avenues(sys.argv[2:]),
         "dead-ends": lambda: cmd_dead_ends(args),
         "report": lambda: cmd_report(args),
         "anomalies": lambda: cmd_anomalies(),

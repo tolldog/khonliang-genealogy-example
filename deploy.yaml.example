@@ -1,0 +1,10 @@
+# Copy to deploy.yaml and set paths for the deployment host.
+source: /path/to/khonliang-genealogy-example
+venv: /path/to/genealogy/.venv
+bus: http://localhost:8788
+deploy_user: your-user
+ref: main
+source_mode: local
+agents: [genealogy-primary]
+entrypoint: genealogy_agent.bus_agent
+verify_import: "import genealogy_agent.bus_agent"

@@ -7,6 +7,7 @@ Usage:
     genealogy query family.ged "who were John Smith's parents?"
     genealogy summary family.ged
     genealogy search family.ged "Smith"
+    genealogy avenues family.ged "John Smith"
 
 Multi-tree:
     genealogy trees family.ged [other.ged ...]
@@ -30,6 +31,7 @@ from genealogy_agent.forest import TreeForest, load_forest_from_config
 from genealogy_agent.gedcom_parser import GedcomTree
 from genealogy_agent.importer import GedcomImporter
 from genealogy_agent.merge import MergeEngine
+from genealogy_agent.research_avenues import render_avenues
 from genealogy_agent.roles import FactCheckerRole, NarratorRole, ResearcherRole
 from genealogy_agent.router import GenealogyRouter
 
@@ -107,6 +109,16 @@ def cmd_search(args):
         parents = tree.get_parents(person.xref)
         if parents:
             print(f"    Parents: {', '.join(p.full_name for p in parents)}")
+
+
+def cmd_avenues(args):
+    """Print prioritized research avenues."""
+    tree = GedcomTree.from_file(args.file)
+    try:
+        print(render_avenues(tree, args.name, args.generations, args.kinds, args.limit,
+                             "json" if args.json else "markdown").rstrip())
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def cmd_query(args):
@@ -388,6 +400,14 @@ def main():
     p_search.add_argument("file", help="Path to GEDCOM file")
     p_search.add_argument("query", help="Search query")
 
+    p_avenues = sub.add_parser("avenues", help="Prioritize record searches")
+    p_avenues.add_argument("file", help="Path to GEDCOM file")
+    p_avenues.add_argument("name", nargs="?", default="", help="Root person (default: whole tree)")
+    p_avenues.add_argument("--generations", type=int, default=12)
+    p_avenues.add_argument("--kinds", default="", help="Comma-separated avenue kinds")
+    p_avenues.add_argument("--limit", type=int, default=25)
+    p_avenues.add_argument("--json", action="store_true", help="Return JSON instead of Markdown")
+
     p_query = sub.add_parser("query", help="One-shot query")
     p_query.add_argument("file", help="Path to GEDCOM file")
     p_query.add_argument("query", help="Question to ask")
@@ -442,6 +462,7 @@ def main():
         "load": cmd_load,
         "summary": cmd_summary,
         "search": cmd_search,
+        "avenues": cmd_avenues,
         "query": cmd_query,
         "chat": cmd_chat,
         "trees": cmd_trees,
