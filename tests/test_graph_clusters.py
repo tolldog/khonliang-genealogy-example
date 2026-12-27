@@ -137,6 +137,19 @@ def test_components_connect_cousins_through_nonmembers_within_bound():
     assert shorter.kin_components == 3
 
 
+def test_person_side_famc_link_counts_as_kinship():
+    child = Person("@I3@", birth_date="1735", birth_place="Somerset County, Maryland")
+    child.family_child.append("@F1@")  # no reciprocal FAM/CHIL
+    tree = _tree(
+        Person("@I1@", birth_date="1731", birth_place="Somerset County, Maryland"),
+        Person("@I2@", birth_date="1732", birth_place="Somerset County, Maryland"),
+        child,
+        families=[Family("@F1@", "@I1@", "@I2@")],
+    )
+    cluster, = TreeGraph(tree).clusters("place_decade")
+    assert cluster.kin_components == 1
+
+
 def test_record_anomaly_detects_disconnected_cociters_across_records():
     def cite(page):
         return Citation("INDI", "@S1@", page)

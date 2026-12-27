@@ -234,11 +234,16 @@ class TreeGraph:
     def _build_kinship(self, assertions) -> None:
         persons = self._tree.persons
         relations: dict[_Edge, tuple[float, str]] = {}
-        for family in self._tree.families.values():
+        # Children linked only person-side (INDI/FAMC without a reciprocal FAM/CHIL).
+        famc_children: dict[str, set[str]] = defaultdict(set)
+        for xref, person in persons.items():
+            for fam_xref in person.family_child:
+                famc_children[fam_xref].add(xref)
+        for fam_xref, family in self._tree.families.items():
             couple = sorted({xref for xref in (family.husband, family.wife) if xref in persons})
             if len(couple) == 2:
                 relations[couple[0], "spouse_of", couple[1]] = (1.0, "gedcom")
-            for child in family.children:
+            for child in set(family.children) | famc_children.get(fam_xref, set()):
                 if child in persons:
                     for parent in couple:
                         if parent != child:
