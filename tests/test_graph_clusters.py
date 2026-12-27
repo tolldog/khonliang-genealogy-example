@@ -2,12 +2,13 @@
 
 import json
 import re
+from collections import Counter
 from time import perf_counter
 
 import pytest
 from khonliang.knowledge.triples import TripleStore
 
-from genealogy_agent.gedcom_parser import Citation, Family, GedcomTree, Person, Residence
+from genealogy_agent.gedcom_parser import Citation, Family, GedcomTree, Person, Residence, Source
 from genealogy_agent.graph_clusters import TreeGraph, main
 
 
@@ -75,6 +76,47 @@ def test_shared_record_keeps_apid_database_and_source_page_namespaces():
     }
 
 
+def test_collection_citations_do_not_create_shared_records():
+    tree = GedcomTree()
+    sources = ["Ancestry Family Trees", "OneWorldTree", "Family Data Collection - Marriages",
+               "1880 Census Index"]
+    for i, title in enumerate(sources):
+        xref = f"@S{i}@"
+        tree.sources[xref] = Source(xref, title)
+    for i in range(13):
+        xref = f"@I{i}@"
+        tree.persons[xref] = Person(xref, citation_details=[
+            Citation("INDI", "@S3@", "Entire collection"),
+            Citation("INDI", "@S3@", "  ", apid="not an APID"),
+        ])
+        if i < 3:
+            for j in range(4):
+                tree.persons[xref].citation_details.append(
+                    Citation("INDI", f"@S{j}@", "Record page", apid=f"10::{j}"),
+                )
+    graph = TreeGraph(tree)
+    assert {c.key for c in graph.clusters("shared_record", min_size=2)} == {
+        "@S3@|Record page", "APID:10::3",
+    }
+    assert {a["persons"][0] for a in graph.anomalies()} == {"@I0@", "@I1@", "@I2@"}
+
+
+def test_components_connect_cousins_through_nonmembers_within_bound():
+    tree = _tree(
+        Person("@I1@", birth_date="1731", birth_place="Somerset, Maryland"),
+        Person("@I2@", birth_date="1732", birth_place="Somerset, Maryland"),
+        Person("@I3@"), Person("@I4@"), Person("@I5@"),
+        Person("@I6@", birth_date="1733", birth_place="Somerset, Maryland"),
+        families=[Family("@F1@", "@I5@", children=["@I3@", "@I4@"]),
+                  Family("@F2@", "@I3@", children=["@I1@"]),
+                  Family("@F3@", "@I4@", children=["@I2@"])],
+    )
+    cluster, = TreeGraph(tree).clusters("place_decade")
+    assert cluster.kin_components == 2
+    shorter, = TreeGraph(tree, kin_hops=3).clusters("place_decade")
+    assert shorter.kin_components == 3
+
+
 def test_record_anomaly_detects_disconnected_cociters_across_records():
     def cite(page):
         return Citation("INDI", "@S1@", page)
@@ -109,6 +151,59 @@ def test_name_set_matches_spelling_variant_and_maiden_surname_across_generations
     assert anomaly["kind"] == "name_set_duplicate"
     assert "1 repeated name occurrences" in anomaly["detail"]
     assert anomaly["score"] == 1.0
+
+
+def test_name_set_accepts_three_matches_even_at_low_jaccard_overlap():
+    people = [
+        Person("@I1@", "Johannes", "Muller"), Person("@I2@", "Catharina", "Bruck"),
+        Person("@I3@", "Elisabetha", "Mueller"), Person("@I4@", "Hans", "Mueller"),
+        Person("@I5@", "Catherine", "Bruk"), Person("@I6@", "Elizabeth", "Mulle"),
+    ]
+    extras = [Person(f"@I{i}@", name, "Jones") for i, name in enumerate(
+        ["Brian", "Donald", "Elizabeth", "Freda", "Gloria", "Helen"], 10,
+    )]
+    tree = _tree(*people, *extras, families=[
+        Family("@F1@", "@I1@", "@I2@", ["@I3@", "@I10@", "@I11@", "@I12@"]),
+        Family("@F2@", "@I4@", "@I5@", ["@I6@", "@I13@", "@I14@", "@I15@"]),
+    ])
+    graph = TreeGraph(tree)
+    match, = graph.anomalies()
+    assert match["kind"] == "name_set_duplicate"
+    assert "3 matching names (33% overlap)" in match["detail"]
+
+
+def test_name_set_matches_split_spouse_profiles_only_for_same_decades():
+    tree = _tree(
+        Person("@I1@", "Johann", "Ross"), Person("@I2@", "Maria", "Rucker"),
+        Person("@I3@", "Mary", "Ruke"), Person("@I4@", "Mary", "Rucke"),
+        families=[Family("@F1@", "@I1@", "@I2@", marriage_date="1732"),
+                  Family("@F2@", "@I1@", "@I3@", marriage_date="1736"),
+                  Family("@F3@", "@I1@", "@I4@", marriage_date="1776")],
+    )
+    graph = TreeGraph(tree)
+    cluster, = graph.clusters("name_set")
+    assert cluster.members == ["@I1@", "@I2@", "@I3@"]
+    match, = graph.anomalies()
+    assert "both partners' names match in the 1730s" in match["detail"]
+
+
+def test_name_set_child_duplicates_need_folded_given_name_and_nearby_birth_years():
+    tree = _tree(
+        Person("@I1@", "Jacob", "Gayle", birth_date="1734"),
+        Person("@I2@", "Jakob", birth_date="1736"),
+        Person("@I3@", "Jakob", "Gail", birth_date="1739"),
+        Person("@I4@", "Georg", "Gail", birth_date="1748"), Person("@I5@"),
+        Person("@I6@", "George", "Gail", birth_date="1750"),
+        families=[Family("@F1@", "@I5@", children=["@I1@", "@I2@", "@I3@", "@I4@", "@I6@"])],
+    )
+    graph = TreeGraph(tree)
+    assert [cluster.members for cluster in graph.clusters("name_set", min_size=2)] == [
+        ["@I1@", "@I2@"], ["@I4@", "@I6@"],
+    ]
+    matches = graph.anomalies()
+    assert {match["kind"] for match in matches} == {"name_set_duplicate"}
+    assert "1734 and 1736" in matches[0]["detail"]
+    assert "1748 and 1750" in matches[1]["detail"]
 
 
 def test_kin_place_gap_uses_even_two_person_place_clusters():
@@ -158,7 +253,7 @@ def test_cli_loads_named_tree_and_emits_json(sample_gedcom_path, tmp_path, capsy
     assert any(row["kind"] == "kin_place_gap" and row["persons"][0] == "@I3@" for row in rows)
 
 
-def test_graph_clusters_at_synthetic_tree_scale():
+def _scale_tree():
     tree = GedcomTree()
     for i in range(2000):
         xref = f"@I{i}@"
@@ -171,10 +266,21 @@ def test_graph_clusters_at_synthetic_tree_scale():
     for i in range(600):
         xref = f"@F{i}@"
         tree.families[xref] = Family(xref, f"@I{3 * i}@", f"@I{3 * i + 1}@", [f"@I{3 * i + 2}@"])
+    return tree
+
+
+def test_graph_clusters_at_synthetic_tree_scale():
+    tree = _scale_tree()
     start = perf_counter()
     graph = TreeGraph(tree)
     clusters = graph.clusters()
     assert {c.kind for c in clusters} == {"place_decade", "shared_record", "name_set"}
-    assert graph.anomalies(limit=10)[0]["kind"] == "name_set_duplicate"
+    anomalies = graph.anomalies(limit=12)
+    assert Counter(a["kind"] for a in anomalies) == {
+        "name_set_duplicate": 4, "kin_place_gap": 4, "shared_record_split": 4,
+    }
+    assert [item["score"] for item in anomalies] == sorted(
+        (item["score"] for item in anomalies), reverse=True,
+    )
     assert graph.triples()
     assert perf_counter() - start < 5

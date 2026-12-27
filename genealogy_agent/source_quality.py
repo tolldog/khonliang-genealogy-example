@@ -20,6 +20,9 @@ _RULES = tuple(
          r"\b(?:ancestry family trees?|(?:public |private )?member trees?|genealogie\s*online|"
          r"wikitree|geni(?:\.com)?|familysearch(?:\.org)?(?:'s)? family tree|"
          r"oneworldtree|family tree (?:index|collection))\b"),
+        ("compiled_index", "Compiled family data index", "derivative",
+         r"\b(?:family data collection|family group (?:records?|sheets?|index)|"
+         r"international genealogical index)\b"),
         ("cemetery_index", "Cemetery or memorial collection", "derivative",
          r"\b(?:find[ -]a[ -]grave|billion\s*graves|cemeter(?:y|ies)|funeral home|"
          r"grave(?:stone|yard)s?|burial index)\b"),
