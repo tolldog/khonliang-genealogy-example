@@ -10,7 +10,7 @@ Add this block to the genealogy bus agent's configuration and restart the agent:
 visualizer:
   enabled: true
   host: "127.0.0.1"
-  port: 8790
+  port: 8796
 ```
 
 The visualizer is disabled unless enabled in the configuration. The Tolltop deployment template enables it. Keep the listener bound to loopback: the server has no built-in authentication. Private people are omitted by default.
@@ -20,7 +20,7 @@ The visualizer is disabled unless enabled in the configuration. The Tolltop depl
 On your computer, run:
 
 ```sh
-ssh -L 8790:localhost:8790 tolltop-ai
+ssh -L 8796:localhost:8796 tolltop-ai
 ```
 
-Keep the SSH session open, then visit [http://localhost:8790/](http://localhost:8790/). The map loads its basemap tiles from OpenStreetMap, so the browser still needs internet access for the basemap.
+Keep the SSH session open, then visit [http://localhost:8796/](http://localhost:8796/). The map loads its basemap tiles from OpenStreetMap, so the browser still needs internet access for the basemap.

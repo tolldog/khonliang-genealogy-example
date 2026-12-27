@@ -37,7 +37,7 @@ source_queue:
 visualizer:
   enabled: true
   host: "127.0.0.1"
-  port: 8790
+  port: 8796  # 8790 is the dispatcher agent on tolltop-ai
 
 matching:
   auto_scan: false
