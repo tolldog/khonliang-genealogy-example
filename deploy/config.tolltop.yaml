@@ -1,0 +1,62 @@
+# Provisioned once as /opt/khonliang/agents/genealogy/config.yaml.
+server:
+  host: "127.0.0.1"
+  ws_port: 8765
+  web_port: 8766
+
+app:
+  title: "Genealogy Agent"
+  gedcom: "/opt/khonliang/agents/genealogy/data/snapshots/current.ged"
+  gedcoms: {}
+  knowledge_db: "/opt/khonliang/agents/genealogy/data/knowledge.db"
+  evidence_db: "/opt/khonliang/agents/genealogy/data/evidence.db"
+  max_context_persons: 100
+  max_context_persons_fact_checker: 150
+
+ollama:
+  url: "http://localhost:11434"
+  models:
+    researcher: "llama3.2:3b"
+    fact_checker: "qwen2.5:7b"
+    narrator: "qwen3:14b"
+    match_agent: "qwen2.5:7b"
+
+external:
+  wikitree_app_id: "khonliang-genealogy"
+  cache_dir: "/opt/khonliang/agents/genealogy/data/cache"
+  loc_min_interval_s: 1.0
+  nara_enabled: false
+
+matching:
+  auto_scan: false
+  min_heuristic_score: 0.6
+  min_agent_confidence: 0.75
+  max_scan_results: 50
+
+personalities:
+  enabled: true
+
+consensus:
+  enabled: true
+  timeout: 30
+  debate_enabled: true
+  debate_rounds: 2
+  disagreement_threshold: 0.6
+
+training:
+  feedback_enabled: true
+  heuristics_enabled: true
+
+reports:
+  enabled: false
+  port: 5050
+  db: "/opt/khonliang/agents/genealogy/data/reports.db"
+
+theme:
+  primary: "#e94560"
+  background: "#1a1a2e"
+  surface: "#16213e"
+  border: "#0f3460"
+  text: "#e0e0e0"
+  text_muted: "#666666"
+  success: "#4ecca3"

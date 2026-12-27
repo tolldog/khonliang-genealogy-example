@@ -1,0 +1,117 @@
+import json
+
+import pytest
+from khonliang.mcp.server import KhonliangMCPServer
+
+from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.forest import TreeForest
+from genealogy_agent.gedcom_parser import Citation
+from genealogy_agent.importer import GedcomImporter
+from genealogy_agent.mcp_server import GenealogyMCPServer
+from genealogy_agent.workflow import ResearchWorkflow
+from tests.test_genealogy_guide import _FakeApp
+
+
+WORKFLOW_TOOLS = {
+    "verify_tree", "person_support", "tasks_sync", "task_list", "task_update",
+    "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
+    "correction_add", "corrections_list", "correction_update", "research_brief",
+    "snapshot_register",
+}
+
+
+@pytest.fixture
+def workflow(tree, tmp_path):
+    return ResearchWorkflow(tree, EvidenceStore(tmp_path / "evidence.db"), current_year=2026)
+
+
+@pytest.fixture
+def create_tools(monkeypatch, tree):
+    def create(**kwargs):
+        app = _FakeApp()
+        monkeypatch.setattr(KhonliangMCPServer, "create_app", lambda self: app)
+        return GenealogyMCPServer(tree=tree, **kwargs).create_app().registered
+
+    return create
+
+
+def test_workflow_tools_and_guide_follow_configuration(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    assert WORKFLOW_TOOLS <= tools.keys()
+    assert "tree_summary" in tools
+    for topic in ("tools", "workflow"):
+        guide = tools["genealogy_guide"](topic=topic)
+        assert all(name in guide for name in WORKFLOW_TOOLS)
+    integrations = tools["genealogy_guide"](topic="integrations")
+    assert "links for manual review only" in integrations
+    assert "NARA results are transient" in integrations
+
+    basic = create_tools()
+    assert WORKFLOW_TOOLS.isdisjoint(basic.keys())
+    for topic in ("tools", "workflow"):
+        guide = basic["genealogy_guide"](topic=topic)
+        assert not any(name in guide for name in WORKFLOW_TOOLS)
+
+
+def test_verify_tree_returns_markdown_and_filtered_json(create_tools, workflow):
+    verify = create_tools(workflow=workflow)["verify_tree"]
+    result = json.loads(verify(name="William Smith", limit=1, format="json"))
+    assert result["total_edges"] > 1
+    edge, = result["edges"]
+    grade = edge["grade"]
+    assert result["run_id"] is not None
+    report = verify(name="William Smith", grades=f" {grade}, {grade} ")
+    assert "| Grade | Edges |" in report
+    assert f"{grade} (" in report
+    assert "markdown" in verify(format="html")
+
+
+def test_sync_tasks_and_link_evidence(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    summary = json.loads(tools["tasks_sync"](name="William Smith"))
+    assert summary["total_open"] > 0
+    task = json.loads(tools["task_list"]())[0]
+    assert task["status"] == "open"
+
+    evidence = json.loads(tools["evidence_add"](
+        kind="note", title="Synthetic research note", persons=" @I3@, @I4@ ",
+    ))
+    for person in ("@I3@", "@I4@"):
+        matches = json.loads(tools["evidence_search"](person=person))
+        assert [item["id"] for item in matches] == [evidence["id"]]
+    updated = json.loads(tools["task_update"](
+        task_id=task["id"], status="done", evidence_ids=f" {evidence['id']}, ",
+    ))
+    assert updated["evidence_ids"] == [evidence["id"]]
+    assert all(item["id"] != task["id"] for item in json.loads(tools["task_list"]()))
+    assert "comma-separated integers" in tools["task_update"](
+        task_id=task["id"], status="done", evidence_ids="not an id",
+    )
+
+
+def test_manual_lookup_links_and_person_errors(create_tools, workflow, tree):
+    tree.persons["@I3@"].citation_details.append(Citation("BIRT", "@S1@", apid="1, 123::456"))
+    tools = create_tools(workflow=workflow)
+    result = json.loads(tools["external_lookup"](system="links", xref="@I3@"))
+    assert result["system"] == "links"
+    assert result["hits"][0]["url"] == "https://www.ancestry.com/discoveryui-content/view/456:123"
+    assert result["attached_ids"] == []
+    error = tools["person_support"](xref="@I9999@")
+    assert "@I9999@" in error and "not found" in error
+
+
+def test_import_registers_the_imported_tree_in_the_shared_store(
+    create_tools, workflow, sample_gedcom_path, tmp_path,
+):
+    forest = TreeForest()
+    forest.load("ancestry", sample_gedcom_path)
+    tools = create_tools(workflow=workflow, forest=forest, importer=GedcomImporter(forest))
+    original = json.loads(tools["snapshot_register"]())
+    assert json.loads(tools["snapshot_register"]())["id"] == original["id"]
+
+    assert "rejected" not in tools["import_gedcom"](sample_gedcom_path, name="research_export")
+    imported, = workflow.store.list_snapshots("research_export")
+    assert imported["id"] != original["id"]
+    assert imported["sha256"] == original["sha256"]
+    assert "rejected" in tools["import_gedcom"](str(tmp_path / "missing.ged"), name="missing")
+    assert not workflow.store.list_snapshots("missing")

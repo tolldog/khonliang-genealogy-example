@@ -1,0 +1,12 @@
+source: /opt/khonliang/src/khonliang-genealogy-example
+venv: /opt/khonliang/agents/genealogy/.venv
+bus: http://localhost:8788
+deploy_user: khonliang
+ref: main
+# Set source_mode: git once source is a clone and the feature is merged to main.
+source_mode: local
+agents: [genealogy-primary]
+entrypoint: genealogy_agent.bus_agent
+# Bootstrap metadata; use scripts/deploy-tolltop.sh to install the local dependencies.
+sibling_libs: [bus-lib]
+verify_import: "import genealogy_agent.bus_agent; import genealogy_agent.mcp_server"

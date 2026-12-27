@@ -1,7 +1,9 @@
 # Genealogy Bus Agent
 
-`genealogy-primary` serves local GEDCOM trees on the khonliang bus. It reads family records and
-proposes research leads without editing the GEDCOM, contacting genealogy sites, or calling an LLM.
+`genealogy-primary` serves local GEDCOM trees on the khonliang bus. Ancestry remains the master
+tree. The agent never edits Ancestry or the GEDCOM export; it saves verification scores,
+evidence, claims, tasks, and proposed corrections to a separate SQLite database. Only
+`external_lookup` with a search system makes external requests. The agent does not call an LLM.
 
 ## Laptop setup
 
@@ -19,7 +21,12 @@ app:
   gedcoms:
     main: data/family.ged
     branch: data/branch.ged
+  evidence_db: /absolute/path/to/data/evidence.db
 ```
+
+Protect the evidence database like the GEDCOM: the agent needs write access to its directory,
+and the database can contain private research notes. If omitted, `app.evidence_db` defaults to
+`data/evidence.db` relative to the agent's working directory.
 
 The first tree is the default. Register the agent with the laptop bus using the **absolute** path
 to your config:
@@ -30,12 +37,10 @@ to your config:
 ```
 
 Install registers the launch command; start the agent with the `khonliang` MCP tool
-`bus_start_agent` (`agent_id: genealogy-primary`). Skills appear as tools such as
-`genealogy-primary_tree_summary`. Use `bus_refresh_skills` after a manual start or restart if
-skills haven't appeared. To refresh just this agent and nudge a stale MCP client, call
-`bus_force_resync` with `agent_id: genealogy-primary`. The adapter takes a JSON object encoded in
-the tool's `args` parameter, for example `{"name":"John Smith","format":"markdown"}` for
-`genealogy-primary_research_avenues`.
+`bus_start_agent` (`agent_id: genealogy-primary`). Call `bus_skills` to confirm the adapter's
+registered tool names, such as `genealogy-primary_research_brief`. Use `bus_refresh_skills`
+after a manual start or restart if skills haven't appeared. To refresh just this agent and
+nudge a stale MCP client, call `bus_force_resync` with `agent_id: genealogy-primary`.
 
 ## Skills
 
@@ -55,11 +60,52 @@ unless otherwise stated.
 | `tree_gaps` | `name` | Counts and summary of data gaps; the name scopes dead-end lines |
 | `research_avenues` | `name` or `xref`, `generations=12`, `kinds`, `limit=25`, `format=json` | Prioritized leads, suggested record sets, and search queries; `format=markdown` also includes a Markdown report |
 | `forest_list` | None | Names and counts for the configured trees |
-| `reload` | None | Re-read GEDCOM files and return updated counts without modifying them |
+| `reload` | None | Re-read GEDCOM files, register their snapshots, and return updated counts |
+| `verify_tree` | `name` or `xref`, `generations=12`, `grades`, `limit=50`, `record=true` | Grade histogram, weakest matching relationships, and Markdown report; optionally saves the full run |
+| `person_support` | `name` or `xref` (required) | Person, relationship scores, citations, evidence, assertions, and open tasks |
+| `tasks_sync` | `name` or `xref`, `generations=12`, `limit=200`, `include_verifier=true` | Create or refresh tasks from research leads and weak relationships without resetting task status |
+| `task_list` | `status=open`, `person`, `kind`, `origin`, `limit=50` | Matching tasks |
+| `task_update` | `task_id`, `status` (both required); `note`, `evidence_ids` | Updated task |
+| `evidence_add` | `kind`, `title` (both required); `persons`, `url`, `system`, `external_id`, `date`, `place`, `text`, `snippet`, `metadata` | Saved evidence and its person links |
+| `evidence_search` | `query`, `person`, `system`, `kind`, `limit=50` | Matching evidence |
+| `external_lookup` | `system` (required); `name` or `xref`, `query`, `limit=10`, `attach=false` | Deep links or search hits, with IDs of any evidence saved |
+| `assertion_add` | `subject`, `predicate`, `obj`, `confidence` (required); `evidence_ids`, `note` | Proposed claim |
+| `assertion_update` | `assertion_id`, `status` (both required); `note` | Reviewed claim |
+| `correction_add` | `person_xref`, `field`, `current`, `proposed`, `rationale` (required); `evidence_ids` | Proposed change to make manually in Ancestry |
+| `corrections_list` | `status=open` | Correction worklist |
+| `correction_update` | `correction_id`, `status` (both required); `note` | Updated worklist entry, without editing Ancestry |
+| `research_brief` | `name` or `xref` (required) | Markdown session starter with scores, open tasks, evidence, and suggested lookups |
+| `snapshot_register` | None | Register the current export in the overlay; same tree name and file contents return the same snapshot |
 
-Without a root, `research_avenues` scans the whole selected tree. `kinds` accepts a list of strings
-or a comma-separated string. Available kinds: `conflict`, `immigrant`, `dead_end`, `census_gap`,
-`unsourced_vital`, and `missing_vital`. For registered schemas, call the agent's built-in `help`.
+Without a root, `research_avenues`, `verify_tree`, and `tasks_sync` use the whole selected tree.
+`kinds`, `grades`, `persons`, and `evidence_ids` accept arrays or comma-separated strings.
+`person`, `persons`, and `subject` accept names or GEDCOM xrefs. Use `record=false` for a
+read-only verification preview; `verify_tree` saves a run by default. For all statuses and
+argument schemas, call the agent's built-in `help`.
+
+For `external_lookup`, `system=links` builds links for a person from the local export without
+making a network request. `wikitree`, `loc` (Chronicling America), and `nara` (National Archives
+Catalog) search external services. Use `attach=true` with a person to save WikiTree or newspaper
+hits as linked evidence. NARA hits are transient, and manual deep links are never saved
+automatically.
+
+### Example calls through khonliang MCP
+
+The adapter's `args` parameter takes a JSON-encoded object. Confirm the tool names with
+`bus_skills`, then pass the arguments shown below.
+
+| MCP tool | JSON to encode in `args` |
+| --- | --- |
+| `genealogy-primary_research_brief` | `{"tree":"main","xref":"@I1@"}` |
+| `genealogy-primary_verify_tree` | `{"xref":"@I1@","grades":["weak","doubtful","conflicted"],"record":false}` |
+| `genealogy-primary_tasks_sync` | `{"xref":"@I1@"}` |
+| `genealogy-primary_task_list` | `{"status":"open","person":"@I1@"}` |
+| `genealogy-primary_external_lookup` | `{"system":"links","xref":"@I1@"}` |
+| `genealogy-primary_evidence_add` | `{"kind":"note","title":"Reviewed birth register","persons":["@I1@"]}` |
+| `genealogy-primary_task_update` | `{"task_id":12,"status":"done","evidence_ids":[25]}` |
+
+Use IDs returned by the agent, not the example IDs. Task, assertion, and correction IDs are
+unique across the database, even when several trees share it.
 
 ## Production on tolltop-ai
 

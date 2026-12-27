@@ -1,10 +1,12 @@
-# Copy to deploy.yaml and set paths for the deployment host.
-source: /path/to/khonliang-genealogy-example
-venv: /path/to/genealogy/.venv
+# Copy to deploy.yaml and adjust for your host. See docs/deploy-tolltop.md.
+source: /opt/khonliang/src/khonliang-genealogy-example
+venv: /opt/khonliang/agents/genealogy/.venv
 bus: http://localhost:8788
-deploy_user: your-user
+deploy_user: khonliang
 ref: main
+# Use git once the source is a clone and the deployed code is on main.
 source_mode: local
 agents: [genealogy-primary]
 entrypoint: genealogy_agent.bus_agent
-verify_import: "import genealogy_agent.bus_agent"
+sibling_libs: [bus-lib]
+verify_import: "import genealogy_agent.bus_agent; import genealogy_agent.mcp_server"

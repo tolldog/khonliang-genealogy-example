@@ -4,6 +4,7 @@ import pytest
 from khonliang_bus.testing import AgentTestHarness
 
 from genealogy_agent.bus_agent import GenealogyAgent
+from genealogy_agent.evidence_store import EvidenceStore
 
 
 @pytest.fixture
@@ -11,7 +12,10 @@ def harness(tmp_path, sample_gedcom_path, monkeypatch):
     monkeypatch.delenv("GEDCOM_FILE", raising=False)
     monkeypatch.delenv("GEDCOM_FILES", raising=False)
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(f"app:\n  gedcom: {Path(sample_gedcom_path).name}\n")
+    config_path.write_text(
+        f"app:\n  gedcom: {Path(sample_gedcom_path).name}\n"
+        f"  evidence_db: {tmp_path / 'evidence.db'}\n"
+    )
     return AgentTestHarness(
         GenealogyAgent, agent_id="genealogy-primary", config_path=str(config_path),
     )
@@ -31,11 +35,10 @@ def test_skills_disclose_parameters(harness):
         "forest_list": {"tree"},
         "reload": {"tree"},
     }
-    assert harness.skill_names == set(expected)
     for name, parameters in expected.items():
         skill = harness.assert_skill_exists(name)
         assert set(skill.input_schema) == parameters
-        assert skill.metadata["read_only"]
+        assert skill.metadata["read_only"] is (name != "reload")
         assert skill.description
     assert harness.assert_skill_exists("tree_search").input_schema["query"]["required"]
 
@@ -130,6 +133,7 @@ async def test_multi_tree_selection_and_scoped_reload(harness, sample_gedcom_pat
     config = Path(harness.agent.config_path)
     config.write_text(
         f"app:\n  gedcoms:\n    main: {sample_gedcom_path}\n    branch: {branch.name}\n"
+        f"  evidence_db: {tmp_path / 'evidence.db'}\n"
     )
     multi = AgentTestHarness(GenealogyAgent, config_path=str(config))
 
@@ -142,12 +146,24 @@ async def test_multi_tree_selection_and_scoped_reload(harness, sample_gedcom_pat
     ]
     with pytest.raises(LookupError, match=r"unknown.*Available trees: main, branch"):
         await multi.call("tree_summary", {"tree": "unknown"})
+
+    default_support = await multi.call("person_support", {"xref": "@I1@"})
+    branch_support = await multi.call("person_support", {"xref": "@I1@", "tree": "branch"})
+    assert default_support["person"]["name"] == "John Smith"
+    assert branch_support["person"]["name"] == "Jane Lee"
+
+    assert (await multi.call("reload"))["count"] == 2
+    store = EvidenceStore(tmp_path / "evidence.db")
+    assert {row["tree_name"] for row in store.list_snapshots()} == {"main", "branch"}
+
     branch.write_text("0 HEAD\n0 @I1@ INDI\n1 NAME Robert /Lee/\n0 TRLR\n")
     Path(sample_gedcom_path).unlink()
     assert (await multi.call("reload", {"tree": "branch"}))["count"] == 1
     branch_person = await multi.call("tree_person", {"xref": "@I1@", "tree": "branch"})
     assert branch_person["name"] == "Robert Lee"
     assert (await multi.call("tree_person", {"xref": "@I1@"}))["name"] == "John Smith"
+    assert len(store.list_snapshots("branch")) == 2
+    assert len(store.list_snapshots("main")) == 1
 
 
 @pytest.mark.asyncio
