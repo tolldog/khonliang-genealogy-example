@@ -3,8 +3,8 @@ venv: /opt/khonliang/agents/genealogy/.venv
 bus: http://localhost:8788
 deploy_user: khonliang
 ref: main
-# Set source_mode: git once source is a clone and the feature is merged to main.
-source_mode: local
+# Prod pulls origin/main into the host clone; pass --local only for a dev mirror.
+source_mode: git
 agents: [genealogy-primary]
 entrypoint: genealogy_agent.bus_agent
 # Bootstrap metadata; use scripts/deploy-tolltop.sh to install the local dependencies.

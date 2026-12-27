@@ -65,8 +65,13 @@ id=genealogy-primary
 
 sudo -n install -d -o khonliang -g khonliang -m 750 \
     "$source" "$agent" "$agent/data" "$snapshots" "$agent/data/cache"
-sudo -n rsync -a --delete --chown=khonliang:khonliang --chmod=D750 \
-    "$@" "$staging/" "$source/"
+if sudo -n test -d "$source/.git"; then
+    # Git mode: code comes from khonliang-deploy; never mirror a worktree over the clone.
+    printf 'Git checkout at %s: skipping mirror (deploy code with khonliang-deploy).\n' "$source"
+else
+    sudo -n rsync -a --delete --chown=khonliang:khonliang --chmod=D750 \
+        "$@" "$staging/" "$source/"
+fi
 
 if [[ ! -x "$python" ]]; then
     "${owner[@]}" python3 -m venv "$agent/.venv"
