@@ -245,3 +245,19 @@ def test_assertion_and_correction_lifecycle(workflow):
 def test_unknown_person_reports_lookup_error(workflow, method):
     with pytest.raises(LookupError, match="Candidates:.*John Smith"):
         getattr(workflow, method)(name="Missing Smith")
+
+
+def test_updates_cannot_touch_another_trees_records(workflow, tree):
+    other = ResearchWorkflow(tree, workflow.store, "other")
+    workflow.sync_tasks(xref="@I3@")
+    task_id = workflow.task_list()[0]["id"]
+
+    with pytest.raises(ValueError, match="Unknown task ID"):
+        other.task_update(task_id, "done")
+    assert workflow.task_update(task_id, "done")["status"] == "done"
+
+
+def test_negative_limit_returns_empty_list(workflow):
+    workflow.sync_tasks(xref="@I3@")
+    assert workflow.task_list(limit=-1) == []
+    assert workflow.evidence_search(person="@I1@", limit=-1) == []

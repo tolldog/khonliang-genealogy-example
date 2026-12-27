@@ -16,6 +16,11 @@ from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
 from .verification import TreeVerifier
 
+
+def _limit(limit):
+    return None if limit is None else max(0, limit)
+
+
 _REVIEW_GRADES = {"conflicted", "doubtful", "weak"}
 _GRADES = _REVIEW_GRADES | {"moderate", "strong"}
 
@@ -183,10 +188,11 @@ class ResearchWorkflow:
     def task_list(self, status="open", person="", kind="", origin="", limit=50) -> list[dict]:
         xref = self._person_ref(person).xref if person.strip() else ""
         rows = self.store.list_tasks(status, xref, kind, origin, limit=-1)
-        return list(islice((row for row in rows if row["tree_name"] == self.tree_name), limit))
+        return list(islice((row for row in rows if row["tree_name"] == self.tree_name),
+                           _limit(limit)))
 
     def task_update(self, task_id: int, status: str, note="", evidence_ids=()) -> dict:
-        return self.store.update_task(task_id, status, note, evidence_ids)
+        return self.store.update_task(task_id, status, note, evidence_ids, self.tree_name)
 
     def evidence_add(self, kind: str, title: str, persons=(), **fields) -> dict:
         xrefs = [self._person_ref(person).xref for person in persons]
@@ -205,7 +211,7 @@ class ResearchWorkflow:
         return list(islice((row for row in rows if any(
             link["person_xref"] == xref and link["tree_name"] == self.tree_name
             for link in row["person_links"]
-        )), limit))
+        )), _limit(limit)))
 
     def _client(self, system):
         method = "search_person" if system == "wikitree" else "search"
@@ -311,7 +317,7 @@ class ResearchWorkflow:
         return next(row for row in assertions if row["id"] == assertion_id)
 
     def assertion_update(self, assertion_id: int, status: str, note="") -> dict:
-        return self.store.set_assertion_status(assertion_id, status, note)
+        return self.store.set_assertion_status(assertion_id, status, note, self.tree_name)
 
     def correction_add(
         self, person_xref, field, current, proposed, rationale, evidence_ids=(),
@@ -328,7 +334,7 @@ class ResearchWorkflow:
                 if row["tree_name"] == self.tree_name]
 
     def correction_update(self, correction_id: int, status: str, note="") -> dict:
-        return self.store.set_correction_status(correction_id, status, note)
+        return self.store.set_correction_status(correction_id, status, note, self.tree_name)
 
     def research_brief(self, name="", xref="") -> str:
         data = self.person_support(name, xref)

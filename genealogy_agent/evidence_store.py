@@ -16,6 +16,8 @@ _ASSERTION_STATUSES = frozenset({"proposed", "supported", "refuted", "confirmed"
 _TASK_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "wontfix"})
 _CORRECTION_STATUSES = frozenset({"open", "applied_in_ancestry", "rejected"})
 _EDGE_KINDS = frozenset({"parent_child", "spouse"})
+# Row by id, restricted to a tree unless the tree name is empty.
+_SCOPED = "SELECT * FROM {} WHERE id = ? AND (? = '' OR tree_name = ?)"
 
 _SCHEMA = """
 BEGIN IMMEDIATE;
@@ -320,9 +322,11 @@ class EvidenceStore:
         """, (row["id"],))]
         return result
 
-    def set_assertion_status(self, assertion_id, status, note="") -> dict:
+    def set_assertion_status(self, assertion_id, status, note="", tree_name="") -> dict:
         _validate(status, _ASSERTION_STATUSES, "assertion status")
         with self._transaction(write=True) as db:
+            _require_row(db, _SCOPED.format("assertions"), (assertion_id, tree_name, tree_name),
+                         "assertion")
             db.execute("""
                 UPDATE assertions SET status = ?, note = COALESCE(NULLIF(?, ''), note),
                                       updated_at = ? WHERE id = ?
@@ -404,10 +408,11 @@ class EvidenceStore:
             return db.execute("SELECT id FROM tasks WHERE tree_name = ? AND key = ?",
                               (tree_name, key)).fetchone()["id"]
 
-    def update_task(self, task_id, status, note="", evidence_ids=()) -> dict:
+    def update_task(self, task_id, status, note="", evidence_ids=(), tree_name="") -> dict:
         _validate(status, _TASK_STATUSES, "task status")
         with self._transaction(write=True) as db:
-            row = _require_row(db, "SELECT * FROM tasks WHERE id = ?", (task_id,), "task")
+            row = _require_row(db, _SCOPED.format("tasks"), (task_id, tree_name, tree_name),
+                               "task")
             task = _decode(row, "details", "notes", "evidence_ids")
             now = _now()
             linked = list(dict.fromkeys(evidence_ids))
@@ -456,9 +461,11 @@ class EvidenceStore:
                 SELECT * FROM corrections WHERE :status = '' OR status = :status ORDER BY id DESC
             """, {"status": status})]
 
-    def set_correction_status(self, correction_id, status, note="") -> dict:
+    def set_correction_status(self, correction_id, status, note="", tree_name="") -> dict:
         _validate(status, _CORRECTION_STATUSES, "correction status")
         with self._transaction(write=True) as db:
+            _require_row(db, _SCOPED.format("corrections"),
+                         (correction_id, tree_name, tree_name), "correction")
             db.execute("""
                 UPDATE corrections SET status = ?, note = COALESCE(NULLIF(?, ''), note),
                                        updated_at = ? WHERE id = ?

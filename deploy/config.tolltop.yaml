@@ -26,7 +26,7 @@ ollama:
 external:
   wikitree_app_id: "khonliang-genealogy"
   cache_dir: "/opt/khonliang/agents/genealogy/data/cache"
-  loc_min_interval_s: 1.0
+  loc_min_interval_s: 3.5
   nara_enabled: false
 
 matching:
