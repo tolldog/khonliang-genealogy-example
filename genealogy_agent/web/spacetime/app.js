@@ -14,7 +14,7 @@ const ungrouped = Symbol('Ungrouped');
 const layers = {};
 const disabledGroups = new Set();
 const people = new Map();
-let map, data, years, yearCounts, multiYearPoints, lastWindow, animation, timer, urlTimer;
+let map, data, years, histogram, lastWindow, animation, timer, urlTimer;
 let sortedGroups = [];
 const groupIds = new Set();
 let cachedShapes = new WeakMap();
@@ -117,15 +117,20 @@ function showTime(debounce = false) {
   if (lastWindow?.[0] !== start || lastWindow[1] !== end) queueRender(debounce);
 }
 
-function countYears() {
-  yearCounts = new Map();
-  multiYearPoints = [];
+function countDecades() {
+  const bins = new Map();
+  let peak = 1;
+  let total = 0;
   const showImprecise = $('imprecise-ranges').checked;
   for (const { properties: p } of data.people.features) {
     if (p.year_from == null || (!showImprecise && imprecisePoint(p)) || !admitted(p)) continue;
-    yearCounts.set(p.year_from, (yearCounts.get(p.year_from) ?? 0) + 1);
-    if (p.year_to > p.year_from) multiYearPoints.push(p);
+    const decade = Math.floor(p.year_from / 10) * 10;
+    const count = (bins.get(decade) ?? 0) + 1;
+    bins.set(decade, count);
+    peak = Math.max(peak, count);
+    total++;
   }
+  histogram = { bins, peak, total };
 }
 
 function drawHistogram() {
@@ -141,33 +146,23 @@ function drawHistogram() {
   }
   const context = canvas.getContext('2d');
   const [start, end] = windowYears();
-  const scale = width / (end - start + 1);
-  const bins = new Map();
-  let peak = 1;
-  let total = 0;
-  function countAt(year, count) {
-    const decade = Math.floor(year / 10) * 10;
-    const sum = (bins.get(decade) ?? 0) + count;
-    bins.set(decade, sum);
-    peak = Math.max(peak, sum);
-    total += count;
-  }
-  for (const [year, count] of yearCounts) {
-    if (year >= start && year <= end) countAt(year, count);
-  }
-  for (const p of multiYearPoints) {
-    if (p.year_from < start && p.year_to >= start) countAt(start, 1);
-  }
-  canvas.title = `${interval(start, end)}: ${total} people points, grouped by decade`;
-  context.clearRect(0, 0, width, height);
+  const [first, last] = years;
+  const scale = width / (last - first + 1);
+  const { bins, peak, total } = histogram;
+  canvas.title = `${interval(first, last)}: ${total} people points by decade. Selected: ${interval(start, end)}.`;
+  canvas.setAttribute('aria-label', canvas.title);
   context.fillStyle = '#0f3460';
   context.fillRect(0, 0, width, height);
-  context.fillStyle = '#4ecca3';
+  context.fillStyle = '#245579';
+  context.fillRect((start - first) * scale, 0, (end - start + 1) * scale, height);
   for (const [decade, count] of bins) {
-    const left = Math.max(decade, start);
-    const right = Math.min(decade + 10, end + 1);
+    const left = Math.max(decade, first);
+    const right = Math.min(decade + 10, last + 1);
+    if (right <= left) continue;
     const bar = (height - 2 * ratio) * count / peak;
-    context.fillRect((left - start) * scale, height - bar, Math.max(1, (right - left) * scale - ratio), bar);
+    const size = (right - left) * scale;
+    context.fillStyle = left <= end && right > start ? '#4ecca3' : '#627999';
+    context.fillRect((left - first) * scale, height - bar, size - Math.min(ratio, size * 0.2), bar);
   }
 }
 
@@ -460,7 +455,7 @@ function checkGroups(checked) {
     if (focusedGroup) setFocus(null);
   }
   if (data) {
-    countYears();
+    countDecades();
     drawHistogram();
   }
   populateGroups();
@@ -523,7 +518,7 @@ function populateGroups() {
       }
       $('check-none').disabled = disabledGroups.size === sortedGroups.length;
       $('check-all').disabled = !disabledGroups.size;
-      countYears();
+      countDecades();
       drawHistogram();
       queueRender();
     });
@@ -730,7 +725,7 @@ async function load(root = requestedRoot) {
       if (!people.has(xref)) people.set(xref, []);
       people.get(xref).push(feature);
     }
-    countYears();
+    countDecades();
     years = [data.meta.start, data.meta.end];
     for (const id of ['start', 'end', 'current']) {
       $(id).min = years[0];
@@ -871,8 +866,7 @@ function init() {
       groupIds.clear();
       disabledGroups.clear();
       cachedShapes = new WeakMap();
-      yearCounts = undefined;
-      multiYearPoints = undefined;
+      histogram = undefined;
       populateGroups();
       const canvas = $('histogram');
       canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
@@ -884,7 +878,7 @@ function init() {
   $('group-query').addEventListener('input', populateGroups);
   $('imprecise-ranges').addEventListener('change', () => {
     if (data) {
-      countYears();
+      countDecades();
       drawHistogram();
     }
     queueRender();
