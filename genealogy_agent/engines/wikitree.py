@@ -60,13 +60,13 @@ class WikiTreeClient:
         """
         result = self._request("getPerson", key=key, fields=fields)
         if result and isinstance(result, list) and len(result) > 0:
-            return result[0].get("person")
+            return result[0].get("profile")
         return None
 
     def get_profile(self, key: str) -> Optional[Dict]:
         """Get a profile (alias for getPerson with bioFormat)."""
         result = self._request(
-            "getProfile", key=key, fields="*", bioFormat="text"
+            "getProfile", key=key, fields="*", bioFormat="wiki"
         )
         if result and isinstance(result, list) and len(result) > 0:
             return result[0].get("profile")

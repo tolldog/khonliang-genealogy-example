@@ -1,0 +1,472 @@
+"""Persistent research overlay for Ancestry GEDCOM exports."""
+
+import json
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+
+_EVIDENCE_KINDS = frozenset({
+    "record", "newspaper", "grave", "tree_profile", "catalog", "document", "note",
+})
+_PREDICATES = frozenset({
+    "child_of", "spouse_of", "birth_date", "birth_place", "death_date", "death_place",
+    "residence", "same_as", "external_id",
+})
+_ASSERTION_STATUSES = frozenset({"proposed", "supported", "refuted", "confirmed", "needs_review"})
+_TASK_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "wontfix"})
+_CORRECTION_STATUSES = frozenset({"open", "applied_in_ancestry", "rejected"})
+_EDGE_KINDS = frozenset({"parent_child", "spouse"})
+
+_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    tree_name TEXT NOT NULL,
+    persons INTEGER NOT NULL,
+    families INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (tree_name, sha256)
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    system TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    place TEXT NOT NULL,
+    text TEXT NOT NULL,
+    snippet TEXT NOT NULL,
+    metadata TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS evidence_external ON evidence (system, external_id)
+    WHERE external_id <> '';
+CREATE INDEX IF NOT EXISTS evidence_url ON evidence (url);
+CREATE TABLE IF NOT EXISTS evidence_persons (
+    evidence_id INTEGER NOT NULL REFERENCES evidence (id),
+    person_xref TEXT NOT NULL,
+    tree_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    PRIMARY KEY (evidence_id, person_xref, tree_name)
+);
+CREATE TABLE IF NOT EXISTS assertions (
+    id INTEGER PRIMARY KEY,
+    subject TEXT NOT NULL,
+    predicate TEXT NOT NULL,
+    obj TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    status TEXT NOT NULL,
+    source TEXT NOT NULL,
+    note TEXT NOT NULL,
+    tree_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assertion_evidence (
+    assertion_id INTEGER NOT NULL REFERENCES assertions (id),
+    evidence_id INTEGER NOT NULL REFERENCES evidence (id),
+    PRIMARY KEY (assertion_id, evidence_id)
+);
+CREATE TABLE IF NOT EXISTS score_runs (
+    id INTEGER PRIMARY KEY,
+    snapshot_id INTEGER REFERENCES snapshots (id),
+    run_label TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edge_scores (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES score_runs (id),
+    kind TEXT NOT NULL,
+    a_xref TEXT NOT NULL,
+    b_xref TEXT NOT NULL,
+    score REAL NOT NULL,
+    grade TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS edge_scores_edge ON edge_scores (kind, a_xref, b_xref, run_id);
+CREATE INDEX IF NOT EXISTS edge_scores_run ON edge_scores (run_id, score);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    person_xref TEXT NOT NULL,
+    title TEXT NOT NULL,
+    priority REAL NOT NULL,
+    details TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    tree_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    notes TEXT NOT NULL DEFAULT '[]',
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (tree_name, key)
+);
+CREATE INDEX IF NOT EXISTS tasks_priority ON tasks (priority DESC, id);
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY,
+    person_xref TEXT NOT NULL,
+    field TEXT NOT NULL,
+    current TEXT NOT NULL,
+    proposed TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    evidence_ids TEXT NOT NULL,
+    tree_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+_SCORE_RESULT = """
+SELECT e.id, e.run_id, e.payload, r.snapshot_id, r.run_label, r.created_at
+FROM edge_scores AS e JOIN score_runs AS r ON r.id = e.run_id
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _validate(value, allowed, label) -> None:
+    if value not in allowed:
+        raise ValueError(f"Unknown {label}: {value!r}")
+
+
+def _decode(row, *fields) -> dict:
+    result = dict(row)
+    for field in fields:
+        result[field] = json.loads(result[field])
+    return result
+
+
+def _require_row(db, sql, params, label):
+    row = db.execute(sql, params).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown {label} ID: {params[0]}")
+    return row
+
+
+class EvidenceStore:
+    """Store evidence, verification history, and research work in a SQLite file."""
+
+    def __init__(self, db_path: str):
+        self._db_path = db_path
+        with closing(self._connect()) as db, db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(_SCHEMA)
+            db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (1,))
+            try:
+                db.execute("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(title, snippet, text)
+                """)
+                db.execute("""
+                    INSERT INTO evidence_fts (rowid, title, snippet, text)
+                    SELECT id, title, snippet, text FROM evidence
+                    WHERE id > COALESCE((SELECT MAX(rowid) FROM evidence_fts), 0)
+                """)
+            except sqlite3.OperationalError as exc:
+                if "no such module: fts5" not in str(exc).lower():
+                    raise
+                self._fts = False
+            else:
+                self._fts = True
+
+    def _connect(self):
+        db = sqlite3.connect(self._db_path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        return db
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def register_snapshot(self, path, tree_name, persons, families, sha256) -> dict:
+        with self._transaction(write=True) as db:
+            db.execute("""
+                INSERT INTO snapshots (path, tree_name, persons, families, sha256, created_at)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (tree_name, sha256) DO NOTHING
+            """, (str(path), tree_name, persons, families, sha256, _now()))
+            return dict(db.execute("""
+                SELECT * FROM snapshots WHERE tree_name = ? AND sha256 = ?
+            """, (tree_name, sha256)).fetchone())
+
+    def list_snapshots(self, tree_name="") -> list[dict]:
+        with self._transaction() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT * FROM snapshots WHERE :tree_name = '' OR tree_name = :tree_name
+                ORDER BY id DESC
+            """, {"tree_name": tree_name})]
+
+    def add_evidence(self, kind, title, *, url="", system="", external_id="", date="", place="",
+                     text="", snippet="", persons=(), tree_name="", metadata=None) -> int:
+        _validate(kind, _EVIDENCE_KINDS, "evidence kind")
+        with self._transaction(write=True) as db:
+            existing = None
+            if external_id:
+                existing = db.execute("""
+                    SELECT id FROM evidence
+                    WHERE system = ? AND external_id = ? AND external_id <> ''
+                """, (system, external_id)).fetchone()
+            elif url:
+                existing = db.execute("""
+                    SELECT id FROM evidence WHERE url = ? ORDER BY id LIMIT 1
+                """, (url,)).fetchone()
+            if existing is None:
+                evidence_id = db.execute("""
+                    INSERT INTO evidence (kind, title, url, system, external_id, date, place,
+                                          text, snippet, metadata, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (kind, title, url, system, external_id, date, place, text, snippet,
+                      json.dumps({} if metadata is None else metadata), _now())).lastrowid
+                if self._fts:
+                    db.execute("""
+                        INSERT INTO evidence_fts (rowid, title, snippet, text) VALUES (?, ?, ?, ?)
+                    """, (evidence_id, title, snippet, text))
+            else:
+                evidence_id = existing["id"]
+            db.executemany("""
+                INSERT INTO evidence_persons (evidence_id, person_xref, tree_name, role)
+                VALUES (?, ?, ?, 'subject') ON CONFLICT DO NOTHING
+            """, ((evidence_id, person, tree_name) for person in persons))
+            return evidence_id
+
+    @staticmethod
+    def _evidence_result(db, row) -> dict:
+        result = _decode(row, "metadata")
+        links = [dict(link) for link in db.execute("""
+            SELECT person_xref, tree_name, role FROM evidence_persons
+            WHERE evidence_id = ? ORDER BY person_xref, tree_name
+        """, (row["id"],))]
+        result["persons"] = list(dict.fromkeys(link["person_xref"] for link in links))
+        result["person_links"] = links
+        return result
+
+    def get_evidence(self, evidence_id) -> dict | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM evidence WHERE id = ?", (evidence_id,)).fetchone()
+            return None if row is None else self._evidence_result(db, row)
+
+    def search_evidence(self, query="", person="", system="", kind="", limit=50) -> list[dict]:
+        if kind:
+            _validate(kind, _EVIDENCE_KINDS, "evidence kind")
+        params = {"person": person, "system": system, "kind": kind, "limit": limit}
+        sql = """
+            SELECT e.* FROM evidence AS e
+            WHERE (:person = '' OR EXISTS (
+                SELECT 1 FROM evidence_persons AS ep
+                WHERE ep.evidence_id = e.id AND ep.person_xref = :person
+            )) AND (:system = '' OR e.system = :system) AND (:kind = '' OR e.kind = :kind)
+        """
+        if query.strip():
+            if self._fts:
+                sql += """
+                    AND e.id IN (SELECT rowid FROM evidence_fts WHERE evidence_fts MATCH :query)
+                """
+                params["query"] = '"' + query.replace('"', '""') + '"'
+            else:
+                sql += """
+                    AND (e.title LIKE :query ESCAPE '!' OR e.snippet LIKE :query ESCAPE '!'
+                         OR e.text LIKE :query ESCAPE '!')
+                """
+                literal = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                params["query"] = f"%{literal}%"
+        sql += " ORDER BY e.id DESC LIMIT :limit"
+        with self._transaction() as db:
+            return [self._evidence_result(db, row) for row in db.execute(sql, params)]
+
+    def link_evidence(self, evidence_id, person_xref, tree_name="", role="subject") -> None:
+        with self._transaction(write=True) as db:
+            db.execute("""
+                INSERT INTO evidence_persons (evidence_id, person_xref, tree_name, role)
+                VALUES (?, ?, ?, ?) ON CONFLICT (evidence_id, person_xref, tree_name)
+                DO UPDATE SET role = excluded.role
+            """, (evidence_id, person_xref, tree_name, role))
+
+    def add_assertion(self, subject, predicate, obj, *, confidence, status="proposed",
+                      evidence_ids=(), source="", note="", tree_name="") -> int:
+        _validate(predicate, _PREDICATES, "assertion predicate")
+        _validate(status, _ASSERTION_STATUSES, "assertion status")
+        now = _now()
+        with self._transaction(write=True) as db:
+            assertion_id = db.execute("""
+                INSERT INTO assertions (subject, predicate, obj, confidence, status, source,
+                                        note, tree_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (subject, predicate, obj, confidence, status, source, note, tree_name,
+                  now, now)).lastrowid
+            db.executemany("""
+                INSERT INTO assertion_evidence (assertion_id, evidence_id) VALUES (?, ?)
+                ON CONFLICT DO NOTHING
+            """, ((assertion_id, evidence_id) for evidence_id in evidence_ids))
+            return assertion_id
+
+    @staticmethod
+    def _assertion_result(db, row) -> dict:
+        result = dict(row)
+        result["evidence_ids"] = [link[0] for link in db.execute("""
+            SELECT evidence_id FROM assertion_evidence WHERE assertion_id = ? ORDER BY rowid
+        """, (row["id"],))]
+        return result
+
+    def set_assertion_status(self, assertion_id, status, note="") -> dict:
+        _validate(status, _ASSERTION_STATUSES, "assertion status")
+        with self._transaction(write=True) as db:
+            db.execute("""
+                UPDATE assertions SET status = ?, note = COALESCE(NULLIF(?, ''), note),
+                                      updated_at = ? WHERE id = ?
+            """, (status, note, _now(), assertion_id))
+            row = _require_row(db, "SELECT * FROM assertions WHERE id = ?", (assertion_id,),
+                               "assertion")
+            return self._assertion_result(db, row)
+
+    def assertions_for(self, subject="", predicate="", status="", tree_name="") -> list[dict]:
+        if predicate:
+            _validate(predicate, _PREDICATES, "assertion predicate")
+        if status:
+            _validate(status, _ASSERTION_STATUSES, "assertion status")
+        with self._transaction() as db:
+            return [self._assertion_result(db, row) for row in db.execute("""
+                SELECT * FROM assertions
+                WHERE (:subject = '' OR subject = :subject)
+                  AND (:predicate = '' OR predicate = :predicate)
+                  AND (:status = '' OR status = :status)
+                  AND (:tree_name = '' OR tree_name = :tree_name)
+                ORDER BY id DESC
+            """, {"subject": subject, "predicate": predicate, "status": status,
+                  "tree_name": tree_name})]
+
+    def record_scores(self, scores: list[dict], snapshot_id=None, run_label="") -> int:
+        with self._transaction(write=True) as db:
+            run_id = db.execute("""
+                INSERT INTO score_runs (snapshot_id, run_label, created_at) VALUES (?, ?, ?)
+            """, (snapshot_id, run_label, _now())).lastrowid
+
+            def rows():
+                for score in scores:
+                    _validate(score["kind"], _EDGE_KINDS, "edge kind")
+                    yield (run_id, score["kind"], score["a_xref"], score["b_xref"], score["score"],
+                           score["grade"], json.dumps(score))
+
+            db.executemany("""
+                INSERT INTO edge_scores (run_id, kind, a_xref, b_xref, score, grade, payload)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, rows())
+            return run_id
+
+    @staticmethod
+    def _score_result(row) -> dict:
+        result = dict(row)
+        payload = json.loads(result.pop("payload"))
+        return payload | result
+
+    def score_history(self, a_xref, b_xref, kind="parent_child") -> list[dict]:
+        _validate(kind, _EDGE_KINDS, "edge kind")
+        with self._transaction() as db:
+            return [self._score_result(row) for row in db.execute(_SCORE_RESULT + """
+                WHERE e.kind = ? AND e.a_xref = ? AND e.b_xref = ?
+                ORDER BY e.run_id DESC, e.id
+            """, (kind, a_xref, b_xref))]
+
+    def latest_scores(self, grade="", limit=100) -> list[dict]:
+        with self._transaction() as db:
+            return [self._score_result(row) for row in db.execute(_SCORE_RESULT + """
+                WHERE e.run_id = (SELECT MAX(id) FROM score_runs)
+                  AND (:grade = '' OR e.grade = :grade)
+                ORDER BY e.score, e.id LIMIT :limit
+            """, {"grade": grade, "limit": limit})]
+
+    def upsert_task(self, key, kind, person_xref, title, *, priority, details=None, origin="",
+                    tree_name="") -> int:
+        now = _now()
+        with self._transaction(write=True) as db:
+            db.execute("""
+                INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
+                                   tree_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (tree_name, key) DO UPDATE SET kind = excluded.kind,
+                    person_xref = excluded.person_xref, title = excluded.title,
+                    priority = excluded.priority, details = excluded.details,
+                    origin = excluded.origin, updated_at = excluded.updated_at
+            """, (key, kind, person_xref, title, priority,
+                  json.dumps({} if details is None else details), origin, tree_name, now, now))
+            return db.execute("SELECT id FROM tasks WHERE tree_name = ? AND key = ?",
+                              (tree_name, key)).fetchone()["id"]
+
+    def update_task(self, task_id, status, note="", evidence_ids=()) -> dict:
+        _validate(status, _TASK_STATUSES, "task status")
+        with self._transaction(write=True) as db:
+            row = _require_row(db, "SELECT * FROM tasks WHERE id = ?", (task_id,), "task")
+            task = _decode(row, "details", "notes", "evidence_ids")
+            now = _now()
+            linked = list(dict.fromkeys(evidence_ids))
+            if note or linked:
+                task["notes"].append({"note": note, "status": status, "evidence_ids": linked,
+                                      "created_at": now})
+            if linked:
+                task["evidence_ids"] = list(dict.fromkeys(task["evidence_ids"] + linked))
+            db.execute("""
+                UPDATE tasks SET status = ?, notes = ?, evidence_ids = ?, updated_at = ?
+                WHERE id = ?
+            """, (status, json.dumps(task["notes"]), json.dumps(task["evidence_ids"]), now,
+                  task_id))
+            return task | {"status": status, "updated_at": now}
+
+    def list_tasks(self, status="open", person="", kind="", origin="", limit=50) -> list[dict]:
+        if status:
+            _validate(status, _TASK_STATUSES, "task status")
+        with self._transaction() as db:
+            return [_decode(row, "details", "notes", "evidence_ids") for row in db.execute("""
+                SELECT * FROM tasks
+                WHERE (:status = '' OR status = :status)
+                  AND (:person = '' OR person_xref = :person)
+                  AND (:kind = '' OR kind = :kind)
+                  AND (:origin = '' OR origin = :origin)
+                ORDER BY priority DESC, id LIMIT :limit
+            """, {"status": status, "person": person, "kind": kind, "origin": origin,
+                  "limit": limit})]
+
+    def add_correction(self, person_xref, field, current, proposed, rationale, *, evidence_ids=(),
+                       tree_name="") -> int:
+        now = _now()
+        with self._transaction(write=True) as db:
+            return db.execute("""
+                INSERT INTO corrections (person_xref, field, current, proposed, rationale,
+                                         evidence_ids, tree_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (person_xref, field, current, proposed, rationale,
+                  json.dumps(list(dict.fromkeys(evidence_ids))), tree_name, now, now)).lastrowid
+
+    def list_corrections(self, status="open") -> list[dict]:
+        if status:
+            _validate(status, _CORRECTION_STATUSES, "correction status")
+        with self._transaction() as db:
+            return [_decode(row, "evidence_ids") for row in db.execute("""
+                SELECT * FROM corrections WHERE :status = '' OR status = :status ORDER BY id DESC
+            """, {"status": status})]
+
+    def set_correction_status(self, correction_id, status, note="") -> dict:
+        _validate(status, _CORRECTION_STATUSES, "correction status")
+        with self._transaction(write=True) as db:
+            db.execute("""
+                UPDATE corrections SET status = ?, note = COALESCE(NULLIF(?, ''), note),
+                                       updated_at = ? WHERE id = ?
+            """, (status, note, _now(), correction_id))
+            row = _require_row(db, "SELECT * FROM corrections WHERE id = ?", (correction_id,),
+                               "correction")
+            return _decode(row, "evidence_ids")
+
+    def export_external_ids(self, person_xref) -> list[dict]:
+        # An empty subject is a wildcard in assertions_for, not a person ID.
+        return self.assertions_for(person_xref, "external_id") if person_xref else []
