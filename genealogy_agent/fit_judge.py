@@ -539,7 +539,7 @@ class FitJudge:
             signal, corroborated, impossible, reasons = _signals(target, candidate.data, geography)
             ranked.append((candidate, name_score * signal, corroborated, impossible, geography,
                            [*name_reasons, *reasons]))
-        ranked.sort(key=lambda row: (-row[1], row[0].key))
+        ranked.sort(key=lambda row: (row[3], -row[1], row[0].key))
         remote_safe = all(self._public_candidate(c) for c, *_ in ranked)
         return self._rank_selected(target, ranked[:max_candidates], votes, remote_safe)
 

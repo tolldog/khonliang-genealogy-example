@@ -57,6 +57,16 @@ def test_rank_calibration_and_impossible_records(family):
     assert set(called) == {"corroborated", "name only", "different"}
 
 
+def test_impossible_exact_name_does_not_displace_viable_hit(family):
+    judge = FitJudge(client=lambda *_: judgment())
+    row, = judge.rank(person_profile(*family), [
+        candidate("impossible", date="1925", birth_date="1840"),
+        candidate("viable", name="Bill Smith", date="1880"),
+    ], max_candidates=1)
+    assert row["record"]["label"] == "viable"
+    assert row["route"] == "local"
+
+
 def test_exact_day_can_exclude_same_year_without_excluding_approximate_dates(family):
     profile = person_profile(*family) | {"birth_date": "15 DEC 1840"}
     judge = FitJudge(client=lambda *_: judgment())
@@ -206,6 +216,19 @@ def test_overlay_text_does_not_mistake_a_longer_surname_for_exact_match(tmp_path
                for row in results)
     assert not any(row["record"]["id"] == other and row["record"]["name"] == "John Smith"
                    for row in results)
+
+
+def test_external_newspaper_name_is_found_in_snippet(tmp_path, family):
+    tree, person = family
+    store = EvidenceStore(str(tmp_path / "evidence.db"))
+    judge = FitJudge(client=lambda *_: judgment())
+    workflow = ResearchWorkflow(tree, store, fit_judge=judge)
+    hit = ExternalHit("loc", "newspaper", "issue-1", "The Albany News", "", "1880",
+                      snippet="Attending was William Smith, age 40.")
+    row, = workflow.judge_person_fit(xref=person.xref, sources=(), external_hits=[hit])
+    assert row["record"]["name"] == "William Smith"
+    assert row["record"]["title"] == "The Albany News"
+    assert row["route"] == "local"
 
 
 def test_fit_review_appends_ranked_leads_without_changing_task_status(tmp_path, family):

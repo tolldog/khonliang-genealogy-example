@@ -412,24 +412,27 @@ class ResearchWorkflow:
                 for person in tree.persons.values():
                     if (name, person.xref) != (self.tree_name, target.xref):
                         yield Candidate.from_person(tree, person, name)
+        names = [target.full_name, *profile["name_variants"]]
+        names.extend(" ".join(filter(None, (given, surname or target.surname)))
+                     for given, surname in target.aliases)
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)",
+                             re.IGNORECASE)
+
+        def candidate(source, row):
+            if not (row.get("name") or (row.get("metadata") or {}).get("name")):
+                for field in ("title", "snippet", "text"):
+                    if match := pattern.search(row.get(field) or ""):
+                        row = row | {"name": match.group()}
+                        break
+            return Candidate.from_record(source, row)
+
         if "evidence" in sources:
-            names = [target.full_name, *profile["name_variants"]]
-            names.extend(" ".join(filter(None, (given, surname or target.surname)))
-                         for given, surname in target.aliases)
-            pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)",
-                                 re.IGNORECASE)
             for row in self.store.search_evidence(limit=-1):
-                if not row["metadata"].get("name"):
-                    for field in ("title", "snippet", "text"):
-                        if match := pattern.search(row[field]):
-                            row["name"] = match.group()
-                            break
-                yield Candidate.from_record("evidence", row)
+                yield candidate("evidence", row)
         for hit in external_hits:
-            yield Candidate.from_record("external", asdict(hit) if isinstance(hit, ExternalHit)
-                                        else hit)
+            yield candidate("external", asdict(hit) if isinstance(hit, ExternalHit) else hit)
         for row in records:
-            yield Candidate.from_record("records", row)
+            yield candidate("records", row)
 
     def _record_fit_leads(self, xref, ranked):
         leads = [row for row in ranked if row["fit"] == "same_person" and row["score"] >= 0.75]
