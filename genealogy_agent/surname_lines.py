@@ -68,25 +68,35 @@ def _codes(spellings):
                  dm_soundex=sorted(dm_soundex(value))) for value in spellings]
 
 
-def _father_lines(fathers, wife_xref, depth):
-    stack = [(father,) for father in sorted(fathers[wife_xref] - {wife_xref}, reverse=True)]
+def _paternal_paths(fathers, xref, depth):
+    stack = [(xref,)]
     while stack:
         path = stack.pop()
-        remaining = fathers[path[-1]] - {wife_xref, *path}
-        if remaining and len(path) < depth:
+        recorded = fathers[path[-1]]
+        remaining = recorded - set(path)
+        if remaining and len(path) - 1 < depth:
             stack.extend((*path, father) for father in sorted(remaining, reverse=True))
         else:
-            yield path
+            end = 'no_father' if not recorded else 'generation_limit' if remaining else 'cycle'
+            yield path, end
+
+
+def _recorded_marriages(tree, men):
+    marriages = defaultdict(list)
+    for family in tree.families.values():
+        if family.husband in men and family.wife in tree.persons and family.husband != family.wife:
+            marriages[family.husband].append(family)
+    return marriages
 
 
 def _affinal_surnames(tree, marriages, fathers, aliases, xref, depth):
     for marriage in marriages.get(xref, ()):
         wife = tree.persons[marriage.wife]
         paternal_lines = [
-            dict(generation_xrefs=list(reversed(path)),
-                 surname_variants=_codes(_spellings(tree, path, aliases)))
-            for path in _father_lines(fathers, wife.xref, depth)
-        ] if depth else []
+            dict(generation_xrefs=list(reversed(path[1:])),
+                 surname_variants=_codes(_spellings(tree, path[1:], aliases)))
+            for path, _ in _paternal_paths(fathers, wife.xref, depth) if len(path) > 1
+        ]
         spellings = set(_spellings(tree, (wife.xref,), aliases))
         spellings.update(
             row['spelling'] for line in paternal_lines for row in line['surname_variants']
@@ -183,10 +193,7 @@ def surname_lines(
     men = males & scope.keys()
     upstream = {father for child in men for father in fathers[child] if father in men}
     aliases = overlay.name_variants if overlay else {}
-    marriages = defaultdict(list)
-    for family in tree.families.values():
-        if family.husband in men and family.wife in tree.persons and family.husband != family.wife:
-            marriages[family.husband].append(family)
+    marriages = _recorded_marriages(tree, men)
 
     def affinal(xref):
         return _affinal_surnames(tree, marriages, fathers, aliases, xref, generations)
@@ -226,3 +233,63 @@ def surname_lines(
         if start not in visited:
             walk(start)
     return lines
+
+
+def lines_for(
+    tree: GedcomTree, xref: str, *, max_generations: int = 12,
+    overlay: VerificationOverlay | None = None,
+) -> list[dict]:
+    """Return each paternal surname line joining the given person's ancestry."""
+    if max_generations < 0:
+        raise ValueError('Generations must be non-negative.')
+    if xref not in tree.persons:
+        raise ValueError(f'Person {xref!r} not found in the tree.')
+    if not max_generations:
+        return []
+
+    males, parents, fathers, confirmed = _relationships(tree, overlay)
+    aliases = overlay.name_variants if overlay else {}
+    marriages = _recorded_marriages(tree, males)
+    scope = {xref: 0}
+    queue = deque([(xref, 1, 0, None)])
+    junctions = []
+    while queue:
+        child, number, generation, side = queue.popleft()
+        if generation >= max_generations:
+            continue
+        male_parents = fathers[child]
+        other_parents = parents[child] - male_parents
+        for offset, candidates in enumerate((male_parents, other_parents)):
+            for ancestor in sorted(candidates - scope.keys()):
+                slot = 2 * number + offset
+                branch = side or ('maternal' if offset else 'paternal')
+                distance = generation + 1
+                scope[ancestor] = distance
+                queue.append((ancestor, slot, distance, branch))
+                if offset or not generation:
+                    father = ancestor if not offset else _unique(male_parents)
+                    mother = ancestor if offset else _unique(other_parents)
+                    junctions.append(dict(
+                        ancestor_xref=ancestor, child_xref=child, ahnentafel=slot,
+                        generation=distance, side=branch, father_xref=father, mother_xref=mother,
+                    ))
+
+    def affinal(person):
+        return _affinal_surnames(tree, marriages, fathers, aliases, person, max_generations)
+
+    result = []
+    seen_lines = set()
+    for junction in sorted(junctions, key=lambda row: (row['generation'], row['ahnentafel'])):
+        depth = max_generations - junction['generation']
+        for path, end in _paternal_paths(fathers, junction['ancestor_xref'], depth):
+            if path[-1] == xref or path[-1] in seen_lines:
+                continue
+            seen_lines.add(path[-1])
+            line = _report(tree, path, scope, end, aliases, confirmed, affinal)
+            line['junction'] = junction
+            result.append(line)
+    return result
+
+
+def _unique(values):
+    return next(iter(values)) if len(values) == 1 else None

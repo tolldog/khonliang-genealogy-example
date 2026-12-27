@@ -202,6 +202,10 @@ class GenealogyAgent(BaseAgent):
             ("surname_lines", "Trace paternal surname spellings and dead ends.", dict(
                 **_PERSON, generations=_GENERATIONS,
             )),
+            ("lines_for", "Find paternal surname lines feeding one person's ancestry.", dict(
+                **_TREE, xref=_text("Person's GEDCOM xref.", required=True),
+                max_generations=_GENERATIONS,
+            )),
             ("forest_list", "List configured trees and their record counts.", _TREE),
             ("reload", "Re-read GEDCOM files and register their snapshots.", _TREE),
             ("verify_tree", "Score relationships; use record=false to skip saving scores.", dict(
@@ -328,7 +332,7 @@ class GenealogyAgent(BaseAgent):
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
-            "graph_clusters", "graph_anomalies", "surname_lines",
+            "graph_clusters", "graph_anomalies", "surname_lines", "lines_for",
         }
         skills = []
         for name, description, parameters in specs:
@@ -523,6 +527,13 @@ class GenealogyAgent(BaseAgent):
         return workflow.surname_lines(
             name=_get_text(args, "name"), xref=_get_text(args, "xref"),
             generations=_get_integer(args, "generations", 12),
+        )
+
+    @handler("lines_for")
+    @_threaded(workflow=True)
+    def lines_for(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.lines_for(
+            _get_text(args, "xref"), max_generations=_get_integer(args, "max_generations", 12),
         )
 
     @handler("forest_list")

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.wikitree import compare_with_person
 from genealogy_agent.gedcom_parser import Family, GedcomTree, Person
-from genealogy_agent.surname_lines import surname_lines
+from genealogy_agent.surname_lines import lines_for, surname_lines
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -74,6 +74,43 @@ def test_two_marriages_widen_surname_searches(tmp_path):
     wf = ResearchWorkflow(tree, EvidenceStore(str(tmp_path / 'evidence.db')), 'synthetic')
     avenue, = wf.research_avenues(xref='@B@', kinds=['surname_line'])['avenues']
     assert '"Toll" "Briar" Town B 1766 (wills OR deeds OR witnesses)' in avenue['search_queries']
+
+
+def test_grandchild_inherits_four_distinct_paternal_lines():
+    tree = GedcomTree()
+    tree.persons = {person.xref: person for person in (
+        Person('@C@', 'Eden', 'Ash'),
+        Person('@F@', 'Bram', 'Ash', sex='M'),
+        Person('@M@', 'Dora', 'Cedar', sex='F'),
+        Person('@FF@', 'Levi', 'Ash', sex='M', birth_date='1811', birth_place='Town A'),
+        Person('@FM@', 'Mina', 'Birch', sex='F'),
+        Person('@MF@', 'Hugh', 'Cedar', sex='M', birth_date='1814', birth_place='Town C'),
+        Person('@MM@', 'Ida', 'Elm', sex='F'),
+    )}
+    tree.families = {family.xref: family for family in (
+        Family('@G1@', '@F@', '@M@', ['@C@']),
+        Family('@G2@', '@FF@', '@FM@', ['@F@']),
+        Family('@G3@', '@MF@', '@MM@', ['@M@']),
+    )}
+    rows = lines_for(tree, '@C@', max_generations=2)
+    assert [
+        (line['search_keys']['surnames'], line['oldest_xref'], line['junction']) for line in rows
+    ] == [
+        (['Ash'], '@FF@', dict(ancestor_xref='@F@', child_xref='@C@', ahnentafel=2, generation=1,
+                               side='paternal', father_xref='@F@', mother_xref='@M@')),
+        (['Cedar'], '@MF@', dict(ancestor_xref='@M@', child_xref='@C@', ahnentafel=3, generation=1,
+                                 side='maternal', father_xref='@F@', mother_xref='@M@')),
+        (['Birch'], '@FM@', dict(ancestor_xref='@FM@', child_xref='@F@', ahnentafel=5, generation=2,
+                                 side='paternal', father_xref='@FF@', mother_xref='@FM@')),
+        (['Elm'], '@MM@', dict(ancestor_xref='@MM@', child_xref='@M@', ahnentafel=7, generation=2,
+                               side='maternal', father_xref='@MF@', mother_xref='@MM@')),
+    ]
+    assert rows[0]['search_keys']['places'] == ['Town A']
+    assert rows[1]['search_keys']['decade_window'] == [1810, 1810]
+    assert rows[1]['oldest_proven_generation'] is None
+    assert [line['end'] for line in lines_for(tree, '@C@', max_generations=1)] == [
+        'generation_limit', 'generation_limit',
+    ]
 
 
 def test_supported_assertion_enriches_matching_and_research(tmp_path):

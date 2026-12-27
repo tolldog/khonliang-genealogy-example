@@ -60,6 +60,7 @@ unless otherwise stated.
 | `tree_gaps` | `name` | Counts and summary of data gaps; the name scopes dead-end lines |
 | `research_avenues` | `name` or `xref`, `generations=12`, `kinds`, `limit=25`, `format=json` | Prioritized leads, suggested record sets, and search queries; `format=markdown` also includes a Markdown report |
 | `surname_lines` | `name` or `xref`, `generations=12` | [Paternal lines](name-matching.md) with observed surnames, places, decades, and search keys |
+| `lines_for` | `xref`, `max_generations=12` | Paternal lines in a person's ancestry, ordered by junction generation and ahnentafel number |
 | `forest_list` | None | Names and counts for the configured trees |
 | `reload` | None | Re-read GEDCOM files, register their snapshots, and return updated counts |
 | `verify_tree` | `name` or `xref`, `generations=12`, `grades`, `limit=50`, `record=true` | Grade histogram, weakest matching relationships, and Markdown report; optionally saves the full run |

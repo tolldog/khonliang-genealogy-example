@@ -20,4 +20,6 @@ Call `surname_lines` in the research workflow, MCP, or bus, optionally with `nam
 
 Each generation also lists recorded wives, their maiden surnames, and known paternal spellings. `affinal_groups` connects the surname groups through dated and located marriages where known. `combined_affinal_keys` pairs both families' surnames with a place and period for searches of wills, deeds, and records that name witnesses.
 
+Use `lines_for(xref, max_generations=12)` to see all distinct paternal lines feeding one person's ancestry, including maternal branches. Each result gives the earliest junction in the searched pedigree: its ancestor couple, generation, ahnentafel number, and side of the person’s ancestry. If a woman’s father is unknown, her recorded maiden surname is still a research lead; it does not establish her father’s identity.
+
 [nara]: https://www.archives.gov/research/census/soundex

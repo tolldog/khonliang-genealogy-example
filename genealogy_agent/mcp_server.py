@@ -151,7 +151,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "TREE: tree_summary, tree_search, tree_person, tree_ancestors, "
             "tree_descendants, tree_migration, tree_context (raw context for one "
             "person by name), tree_gaps, research_avenues (prioritized record leads), "
-            "surname_lines (paternal spellings and dead ends).",
+            "surname_lines (paternal spellings and dead ends), lines_for (ancestral junctions).",
         ]
         if has_forest:
             forest_line = "FOREST: forest_list, forest_search"
@@ -371,6 +371,21 @@ class GenealogyMCPServer(KhonliangMCPServer):
                               "count": len(lines), "lines": lines}
                 return json.dumps(result, ensure_ascii=False)
             except (LookupError, ValueError) as exc:
+                return str(exc)
+
+        @app.tool()
+        def lines_for(xref: str, max_generations: int = 12) -> str:
+            """Find the paternal surname lines and junctions in a person's ancestry."""
+            from genealogy_agent.surname_lines import lines_for as find_ancestral_lines
+
+            try:
+                if self.workflow is not None:
+                    result = self.workflow.lines_for(xref, max_generations)
+                else:
+                    lines = find_ancestral_lines(tree, xref, max_generations=max_generations)
+                    result = {"xref": xref, "count": len(lines), "lines": lines}
+                return json.dumps(result, ensure_ascii=False)
+            except ValueError as exc:
                 return str(exc)
 
         @app.resource("tree://summary")

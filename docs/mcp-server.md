@@ -44,6 +44,7 @@ python -m genealogy_agent.mcp_server --transport http --port 8080
 | `tree_gaps` | `name: str = ""` | Gap analysis and research opportunities |
 | `research_avenues` | `name = "", generations = 12, kinds = "", limit = 25, format = "markdown"` | Prioritized [research leads](research-avenues.md) with record sets and search queries |
 | `surname_lines` | `name = "", xref = "", generations = 12` | [Paternal lines](name-matching.md) with observed surnames, locations, decades, and search keys |
+| `lines_for` | `xref`, `max_generations = 12` | Paternal lines feeding a person's ancestry, with junction generation, ahnentafel number, and side |
 
 ## Research workflow tools
 

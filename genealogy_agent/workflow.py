@@ -18,7 +18,7 @@ from .gedcom_parser import GedcomTree, Person
 from .graph_clusters import TreeGraph
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
-from .surname_lines import surname_lines
+from .surname_lines import lines_for, surname_lines
 from .verification import EdgeScore, TreeVerifier
 
 
@@ -256,6 +256,13 @@ class ResearchWorkflow:
             overlay=self.store.verification_overlay(self.tree_name),
         )
         return {"root": root.full_name if root else None, "count": len(lines), "lines": lines}
+
+    def lines_for(self, xref: str, max_generations: int = 12) -> dict:
+        lines = lines_for(
+            self.tree, xref, max_generations=max_generations,
+            overlay=self.store.verification_overlay(self.tree_name),
+        )
+        return {"xref": xref, "count": len(lines), "lines": lines}
 
     def _graph(self) -> TreeGraph:
         return TreeGraph(self.tree, self.store.verification_overlay(self.tree_name))
