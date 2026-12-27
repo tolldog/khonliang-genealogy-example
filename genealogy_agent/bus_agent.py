@@ -2,8 +2,8 @@
 
 import asyncio
 import functools
+import logging
 import os
-from contextlib import suppress
 from pathlib import Path
 from threading import Lock
 
@@ -17,6 +17,18 @@ from genealogy_agent.queries import migration_timeline, person_card, resolve_per
 from genealogy_agent.source_queue import SourceQueue, SourceWorker
 from genealogy_agent.tree_analysis import TreeAnalyzer
 from genealogy_agent.workflow import ResearchWorkflow
+
+
+log = logging.getLogger(__name__)
+
+
+def _source_worker_done(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        error = task.exception()
+        if error is None:
+            log.error("Background source queue stopped unexpectedly")
+        else:
+            log.error("Background source queue stopped", exc_info=error)
 
 
 def _text(description: str, **schema) -> dict:
@@ -196,12 +208,12 @@ class GenealogyAgent(BaseAgent):
             workflow_for=lambda name: workflow.for_tree(self._select_tree(name), name),
         )
         task = asyncio.create_task(worker.run(), name="genealogy-source-queue")
+        task.add_done_callback(_source_worker_done)
         try:
             await super().start()
         finally:
             task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
 
     def register_skills(self) -> list[Skill]:
         specs = [

@@ -88,8 +88,7 @@ def delpher(hit, normalizer):
 
 
 def trove(hit, normalizer):
-    return _normalize(hit, normalizer, event='publication', country='AU',
-                      state=hit.metadata.get('state'), publication=True)
+    return _normalize(hit, normalizer, event='publication', country='AU', publication=True)
 
 
 def europeana(hit, normalizer):

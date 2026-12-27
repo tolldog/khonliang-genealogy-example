@@ -26,6 +26,14 @@ class RateLimited(RuntimeError):
         super().__init__(f"External API rate limited; retry after {retry_after}s")
 
 
+class RetryableRequestError(requests.RequestException):
+    """A sanitized network failure that may succeed on retry."""
+
+
+class RetryableHTTPError(requests.HTTPError, RetryableRequestError):
+    """An HTTP server failure that may succeed on retry."""
+
+
 class PoliteClient:
     def __init__(
         self,
@@ -116,6 +124,8 @@ class PoliteClient:
                     timeout=self.timeout,
                     allow_redirects=False,
                 )
+            except (requests.Timeout, requests.ConnectionError):
+                raise RetryableRequestError("External API connection or timeout failure") from None
             except requests.RequestException:
                 # Requests exceptions can contain the full query string.
                 raise requests.RequestException("External API request failed") from None
@@ -126,7 +136,8 @@ class PoliteClient:
                 self._retry_at = self._clock() + retry_after
                 raise RateLimited(retry_after)
             if not 200 <= status < 300:
-                raise requests.HTTPError(f"External API returned HTTP {status}")
+                error = RetryableHTTPError if 500 <= status < 600 else requests.HTTPError
+                raise error(f"External API returned HTTP {status}")
             data = response.json() if decode is None else decode(response)
             if cache_path is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)

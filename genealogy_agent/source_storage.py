@@ -76,7 +76,7 @@ class SourceStorage:
         with self._transaction(write=True) as db:
             for search in searches:
                 query = search['query']
-                key = _dump(_normalized(query))
+                key = _dump(_normalized({k: v for k, v in query.items() if k != 'variants'}))
                 args = (search['tree'], search['person_xref'], search['source'], key)
                 task = search.get('task_id')
                 priority = search.get('priority', 0)
@@ -87,10 +87,11 @@ class SourceStorage:
                     priority = MAX(priority, excluded.priority),
                     task_id = COALESCE(task_id, excluded.task_id)''',
                            (*args, _dump(query), task, priority, now, now))
-                if search.get('retry_skipped'):
+                if search.get('retry_terminal'):
                     db.execute('''UPDATE source_searches SET status='queued', not_before=?,
-                                  finished_at=NULL, error=NULL WHERE tree=? AND person_xref=?
-                                  AND source=? AND query_key=? AND status='skipped' ''',
+                                  attempts=0, finished_at=NULL, error=NULL
+                                  WHERE tree=? AND person_xref=? AND source=? AND query_key=?
+                                  AND status IN ('skipped','failed')''',
                                (now, *args))
                 row = db.execute('''SELECT id, status, result_count, deep_link, error
                     FROM source_searches WHERE tree=? AND person_xref=? AND source=?
@@ -144,13 +145,18 @@ class SourceStorage:
                 attempts=attempts+1 WHERE id=?''', (now, row['id']))
             return _decode(row, 'query') | {'started_at': now, 'attempts': row['attempts'] + 1}
 
-    def backoff_source_search(self, search, until):
+    @staticmethod
+    def _source_cooldown(db, source, until):
+        db.execute('''UPDATE source_pacing SET backoff_until=MAX(backoff_until,?)
+            WHERE source=?''', (until, source))
+
+    def retry_source_search(self, search, until, error, *, throttle=False):
         with self._transaction(write=True) as db:
-            db.execute('''UPDATE source_pacing SET backoff_until=MAX(backoff_until,?)
-                WHERE source=?''', (until, search['source']))
+            if throttle:
+                self._source_cooldown(db, search['source'], until)
             db.execute('''UPDATE source_searches SET status='queued', not_before=?,
-                started_at=NULL WHERE id=? AND status='running' AND started_at=?''',
-                       (until, search['id'], search['started_at']))
+                started_at=NULL, error=? WHERE id=? AND status='running' AND started_at=?''',
+                       (until, error, search['id'], search['started_at']))
 
     @staticmethod
     def _source_note(db, task, source, row, now):
@@ -170,8 +176,10 @@ class SourceStorage:
                    (summary, now, now, task))
 
     def finish_source_search(self, search, status, now, *, hits=(), storage='metadata',
-                             error=None, deep_link=None):
+                             error=None, deep_link=None, cooldown_until=None):
         with self._transaction(write=True) as db:
+            if cooldown_until is not None:
+                self._source_cooldown(db, search['source'], cooldown_until)
             search_id = search['id']
             updated = db.execute('''UPDATE source_searches
                 SET status=?, finished_at=?, error=?, deep_link=?

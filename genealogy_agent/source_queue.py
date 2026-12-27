@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from importlib import import_module
 
@@ -13,13 +14,14 @@ from .external.connectors import (
     _US_STATES,
     connectors,
 )
-from .external.http import RateLimited
+from .external.http import RateLimited, RetryableRequestError
 from .external.nara import ATTRIBUTION
 from .gedcom_parser import parse_year
 from .names import given_equivalents
 
 
 log = logging.getLogger(__name__)
+MAX_ATTEMPTS = 5
 
 
 def _optional(module):
@@ -51,9 +53,8 @@ def _name_variants(person, surname_aliases):
     return variants
 
 
-def _fallback_region(place):
-    parts = {p.strip().casefold() for p in place.split(',')}
-    regions = {
+_REGION_LABELS = {
+    label.casefold(): country for country, labels in {
         'NL': (*_DUTCH_PROVINCES, 'Netherlands', 'Nederland', 'Holland'),
         'DE': (*_GERMAN_STATES, 'Germany', 'Deutschland', 'Württemberg', 'Palatinate', 'Hesse'),
         'US': (*_US_STATES, 'United States', 'United States of America', 'USA', 'US'),
@@ -61,9 +62,15 @@ def _fallback_region(place):
         'AU': ('Australia', 'New South Wales', 'NSW'),
         'CH': ('Switzerland', 'Schweiz', 'Basel-Land', 'Bern'),
         'BE': ('Belgium', 'België', 'Belgique'), 'FR': ('France',), 'SR': ('Suriname',),
-    }
-    return next((code for code, labels in regions.items()
-                 if any(label.casefold() in parts for label in labels)), '')
+    }.items() for label in (*labels, country)
+}
+
+
+def _fallback_region(place):
+    for part in reversed(place.split(',')):
+        if region := _REGION_LABELS.get(part.strip().casefold()):
+            return region
+    return ''
 
 
 class SourceQueue:
@@ -138,7 +145,7 @@ class SourceQueue:
                     priority = task['priority'] if task is not None else 0
                     base = dict(tree=self.tree, person_xref=person.xref, task_id=task_id or None,
                                 source=source, priority=priority,
-                                retry_skipped=connector.available())
+                                retry_terminal=connector.available())
                     jobs.append(base | {'query': query})
                     if connector.fetch is not None:
                         jobs.extend(base | {'query': query | {'variant': variant}}
@@ -207,10 +214,12 @@ class SourceQueue:
     def promote(self, hit_id, note=''):
         hit = self.store.source_hit(self.tree, hit_id)
         citation = dict(source_hit_id=hit['id'], search_id=hit['search_id'], note=note)
+        citation.update({key: hit[key] for key in ('place_note', 'precision') if hit[key]})
+        system = 'loc' if hit['source'] == 'loc_newspapers' else hit['source']
         if hit['source'] == 'nara':
             citation['attribution'] = ATTRIBUTION
         return self.store.add_evidence(
-            hit['kind'], hit['title'], url=hit['url'], system=hit['source'],
+            hit['kind'], hit['title'], url=hit['url'], system=system,
             external_id=hit['external_id'], date=hit['date'], place=hit['place'],
             snippet=hit['snippet'], persons=[hit['person_xref']], tree_name=self.tree,
             metadata=citation)
@@ -229,26 +238,50 @@ class SourceWorker:
         self.stale_s = stale_s
 
     async def run(self):
-        await asyncio.to_thread(self.store.recover_source_searches, self.clock() - self.stale_s)
-        # Independent loops ensure a slow provider does not hold up other sources.
-        async with asyncio.TaskGroup() as group:
-            for connector in self.sources.values():
-                group.create_task(self._run_source(connector))
-            group.create_task(self._recover())
+        # Keep network calls out of the bus handler pool. Each source has one active job.
+        network_count = sum(connector.fetch is not None for connector in self.sources.values())
+        pool = ThreadPoolExecutor(max_workers=max(1, network_count),
+                                  thread_name_prefix='source-queue')
+        try:
+            async with asyncio.TaskGroup() as group:
+                for connector in self.sources.values():
+                    group.create_task(self._run_source(connector, pool))
+                group.create_task(self._recover())
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     async def _recover(self):
         while True:
+            try:
+                await asyncio.to_thread(self.store.recover_source_searches,
+                                        self.clock() - self.stale_s)
+            except Exception:
+                log.exception('Source queue stale-search recovery failed')
             await asyncio.sleep(self.stale_s)
-            await asyncio.to_thread(self.store.recover_source_searches,
-                                    self.clock() - self.stale_s)
 
-    async def _run_source(self, connector):
+    async def _run_source(self, connector, pool):
         while True:
-            if not await self.process_one(connector):
-                await asyncio.sleep(self.poll_s)
+            try:
+                if await self.process_one(connector, pool=pool):
+                    continue
+            except Exception:
+                log.exception('Source %s loop error', connector.name)
+            await asyncio.sleep(self.poll_s)
 
-    async def process_one(self, connector):
-        return await asyncio.to_thread(self._process, connector)
+    async def process_one(self, connector, *, pool=None):
+        return await asyncio.get_running_loop().run_in_executor(pool, self._process, connector)
+
+    def _retry(self, connector, search, error, *, retry_after=None):
+        now = self.clock()
+        delay = min(86400, 60 * 2 ** min(11, search['attempts'] - 1))
+        until = now + max(delay, connector.min_interval_s, retry_after or 0)
+        throttle = retry_after is not None
+        if search['attempts'] >= MAX_ATTEMPTS:
+            self.store.finish_source_search(
+                search, 'failed', now, error=f'{error} Attempts exhausted.',
+                cooldown_until=until if throttle else None)
+        else:
+            self.store.retry_source_search(search, until, error, throttle=throttle)
 
     def _process(self, connector):
         network = connector.available()
@@ -266,8 +299,10 @@ class SourceWorker:
             normalize = getattr(self.store, 'normalize_place', None)
             records = [(hit, connector.normalize(hit, normalize_place=normalize)) for hit in hits]
         except RateLimited as exc:
-            self.store.backoff_source_search(search, self.clock() + max(
-                connector.min_interval_s, exc.retry_after))
+            self._retry(connector, search, 'Provider rate limited the search.',
+                        retry_after=exc.retry_after)
+        except RetryableRequestError:
+            self._retry(connector, search, 'Temporary provider request failure.')
         except Exception as exc:
             # Do not persist provider exceptions: they can include queries or credentials.
             self.store.finish_source_search(search, 'failed', self.clock(),

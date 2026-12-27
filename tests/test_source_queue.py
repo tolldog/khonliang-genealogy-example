@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -10,7 +11,7 @@ import requests
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.connectors import connectors
 from genealogy_agent.gedcom_parser import Event, GedcomTree, Person
-from genealogy_agent.source_queue import SourceQueue, SourceWorker
+from genealogy_agent.source_queue import MAX_ATTEMPTS, SourceQueue, SourceWorker, _fallback_region
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -112,6 +113,9 @@ def test_provider_normalization(monkeypatch, payloads, source, fixture, kind, id
         assert calls[0][1]['json']['scroll'] is False
     if source == 'delpher':
         assert calls[0][1]['params']['x-collection'] == 'DDD_artikel'
+    if source == 'trove':
+        assert 'date:[1900 TO 1910]' in calls[0][1]['params']['q']
+        assert 'l-decade' not in calls[0][1]['params']
 
 
 def test_dedup_normalizes_query_and_links_both_tasks(queue):
@@ -121,7 +125,8 @@ def test_dedup_normalizes_query_and_links_both_tasks(queue):
                                      tree_name='tree')
     job = _job('familysearch') | {'task_id': first}
     altered = job | {'task_id': second, 'query': job['query'] | {
-        'names': ['  ADA  EXAMPLE '], 'place': ' richmond, VIRGINIA '}}
+        'names': ['  ADA  EXAMPLE '], 'place': ' richmond, VIRGINIA ',
+        'variants': ['Another Alias']}}
     first_id, second_id = queue.store.enqueue_source_searches([job, altered], now=1000)
     assert first_id == second_id
     assert _work(queue, 'familysearch')
@@ -158,18 +163,61 @@ def test_budget_and_interval_survive_restart(queue, tmp_path, monkeypatch, paylo
 
 
 def test_429_backoff_is_per_source_and_durable(queue, tmp_path, monkeypatch, payloads):
-    responses = iter([Response({}, 429, {'Retry-After': '42'}),
+    responses = iter([Response({}, 429, {'Retry-After': '83'}),
                       Response(payloads['google_books'])])
     monkeypatch.setattr(requests.Session, 'get', lambda *a, **kw: next(responses))
     one, two = queue.store.enqueue_source_searches(
         [_job('google_books', 'One'), _job('google_books', 'Two') | {'priority': 2}], now=1000)
     assert _work(queue, 'google_books')
-    assert queue.hits(search_id=two)[0]['not_before'] == 1042
+    assert queue.hits(search_id=two)[0]['not_before'] == 1083
     assert queue.hits(search_id=one)[0]['attempts'] == 0
     reopened = EvidenceStore(str(tmp_path / 'queue.db'))
-    assert not _work(queue, 'google_books', store=reopened, clock=lambda: 1041)
-    assert _work(queue, 'google_books', store=reopened, clock=lambda: 1042)
+    assert not _work(queue, 'google_books', store=reopened, clock=lambda: 1082)
+    assert _work(queue, 'google_books', store=reopened, clock=lambda: 1083)
     assert queue.hits(search_id=two)[0]['status'] == 'done'
+
+
+def test_429_without_header_exponentially_backs_off_then_caps_attempts(queue, monkeypatch):
+    monkeypatch.setattr(requests.Session, 'get', lambda *args, **kwargs: Response({}, 429))
+    source = 'google_books'
+    [search_id] = queue.store.enqueue_source_searches([_job(source)], now=1000)
+    now = 1000
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        assert _work(queue, source, clock=lambda: now)
+        [row] = queue.hits(search_id=search_id)
+        assert row['attempts'] == attempt
+        if attempt < MAX_ATTEMPTS:
+            next_run = now + 60 * 2 ** (attempt - 1)
+            assert row['status'] == 'queued' and row['not_before'] == next_run
+            assert not _work(queue, source, clock=lambda: next_run - 1)
+            now = next_run
+    assert row['status'] == 'failed' and 'Attempts exhausted' in row['error']
+    [same_id] = queue.store.enqueue_source_searches(
+        [_job(source) | {'retry_terminal': True}], now=now)
+    assert same_id == search_id
+    assert not _work(queue, source, clock=lambda: now)
+    assert queue.hits(search_id=search_id)[0]['attempts'] == 0
+
+
+@pytest.mark.parametrize('failure', [requests.Timeout, requests.ConnectionError, 503])
+def test_transient_http_failure_is_queued_for_later(queue, monkeypatch, payloads, failure):
+    source = 'google_books'
+    [search_id] = queue.store.enqueue_source_searches([_job(source)], now=1000)
+
+    def fail(*args, **kwargs):
+        if isinstance(failure, int):
+            return Response({}, failure)
+        raise failure('private query')
+
+    monkeypatch.setattr(requests.Session, 'get', fail)
+    assert _work(queue, source)
+    [row] = queue.hits(search_id=search_id)
+    assert row['status'] == 'queued' and row['not_before'] == 1060
+    assert 'private query' not in row['error']
+    monkeypatch.setattr(requests.Session, 'get',
+                        lambda *args, **kwargs: Response(payloads[source]))
+    assert _work(queue, source, clock=lambda: 1060)
+    assert queue.hits(search_id=search_id)[0]['status'] == 'done'
 
 
 def test_missing_key_and_nara_storage_and_promotion(queue, monkeypatch, payloads):
@@ -192,6 +240,24 @@ def test_missing_key_and_nara_storage_and_promotion(queue, monkeypatch, payloads
     assert evidence['url'] == 'https://catalog.archives.gov/id/12345'
     assert evidence['metadata']['note'] == 'Check pension file in person'
     assert 'not endorsed' in evidence['metadata']['attribution']
+
+
+def test_promote_loc_reuses_existing_evidence_and_preserves_place_caveat(queue, monkeypatch,
+                                                                         payloads):
+    source = 'loc_newspapers'
+    monkeypatch.setattr(requests.Session, 'get',
+                        lambda *args, **kwargs: Response(payloads[source]))
+    [search_id] = queue.store.enqueue_source_searches([_job(source)], now=1000)
+    assert _work(queue, source)
+    [hit] = queue.hits(search_id=search_id)[0]['hits']
+    evidence_id = queue.promote(hit['id'])
+    evidence = queue.store.get_evidence(evidence_id)
+    assert evidence['system'] == 'loc'
+    assert evidence['metadata']['place_note'] == 'Publication place; event place unknown.'
+    assert evidence['metadata']['precision'] == hit['precision']
+    existing = queue.store.add_evidence(
+        'newspaper', hit['title'], system='loc', external_id=hit['external_id'])
+    assert existing == evidence_id
 
 
 def test_restart_recovers_only_stale_claim(queue):
@@ -229,6 +295,59 @@ def test_workers_run_concurrently_at_source_specific_intervals(queue, monkeypatc
     assert asyncio.run(tick()) == [False, True]
     now += 5
     assert asyncio.run(tick()) == [True, False]
+
+
+def test_worker_survives_claim_failure_and_uses_its_own_pool(queue, monkeypatch, caplog, payloads):
+    loc, books = 'loc_newspapers', 'google_books'
+    sources = {name: queue.sources[name] for name in (loc, books)}
+    [loc_id, books_id] = queue.store.enqueue_source_searches(
+        [_job(loc), _job(books)], now=1000)
+    claim = queue.store.claim_source_search
+    fail_once = True
+
+    def flaky_claim(connector, now, *, network):
+        nonlocal fail_once
+        if connector.name == loc and fail_once:
+            fail_once = False
+            raise sqlite3.OperationalError('test: database is locked')
+        return claim(connector, now, network=network)
+
+    thread_names = []
+
+    def get(self, url, **kwargs):
+        from threading import current_thread
+
+        thread_names.append(current_thread().name)
+        return Response(payloads[loc if 'loc.gov' in url else books])
+
+    monkeypatch.setattr(queue.store, 'claim_source_search', flaky_claim)
+    monkeypatch.setattr(requests.Session, 'get', get)
+
+    async def drain():
+        worker = SourceWorker(queue.store, sources=sources, clock=queue.clock, poll_s=0.01)
+        task = asyncio.create_task(worker.run())
+        try:
+            async with asyncio.timeout(2):
+                while any(queue.hits(search_id=id_)[0]['status'] != 'done'
+                          for id_ in (loc_id, books_id)):
+                    await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(drain())
+    assert 'Source loc_newspapers loop error' in caplog.text
+    assert len(thread_names) == 2 and all(name.startswith('source-queue') for name in thread_names)
+
+
+@pytest.mark.parametrize('place', [
+    'Berlin, Somerset, Pennsylvania, USA',
+    'Hamburg, Erie, New York, United States',
+    'Holland, Ottawa, Michigan, USA',
+    'Zeeland, Ottawa, Michigan',
+])
+def test_region_fallback_uses_country_or_state_before_town(place):
+    assert _fallback_region(place) == 'US'
 
 
 def test_planner_selects_regions_and_eras_and_excludes_living(queue):

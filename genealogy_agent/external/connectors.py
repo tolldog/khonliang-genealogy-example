@@ -136,7 +136,7 @@ class Connector:
         return NORMALIZERS[self.name](raw_hit, normalize_place)
 
 
-def _http(url, *, floor=1, user_agent=DEFAULT_USER_AGENT):
+def _http(url, *, floor=60, user_agent=DEFAULT_USER_AGENT):
     # The durable queue admits exactly one request for a job; never cache the response.
     return PoliteClient(url, 0, cache_ttl_s=0, retry_after_floor_s=floor,
                         retry_after_cap_s=None, user_agent=user_agent)
@@ -193,6 +193,17 @@ def _loc(q):
     return hits
 
 
+def _archive_text_rows(hits):
+    for hit in hits:
+        row = hit.get('_source') or {
+            key: (value[0] if value else None) if isinstance(value, list) else value
+            for key, value in hit.get('fields', {}).items()
+        }
+        identifier = row.get('identifier') or hit.get('_id', '').split('|', 1)[0]
+        if identifier:
+            yield row | {'identifier': identifier}
+
+
 def _archive(q):
     user_agent = f'{DEFAULT_USER_AGENT} (genealogy source queue; no model)'
     if q['record_type'] == 'book_text':
@@ -200,8 +211,7 @@ def _archive(q):
                         user_agent=user_agent).get_json(body={
                             'q': f'!L {_terms(q)}', 'size': str(LIMIT), 'from': '0',
                             'scroll': False})
-        rows = ((r['_source'] | {'identifier': r['_source'].get('identifier') or r['_id']})
-                for r in payload['hits']['hits'])
+        rows = _archive_text_rows(payload['hits']['hits'])
     else:
         payload = _http('https://archive.org/advancedsearch.php',
                         user_agent=user_agent).get_json({
@@ -262,16 +272,16 @@ def _delpher(q):
 
 
 def _trove(q):
-    params = dict(q=_terms(q), category='newspaper', n=LIMIT, encoding='json')
+    terms = _terms(q)
     if start := q.get('year_from'):
         end = q.get('year_to') or start
-        params['l-decade'] = [str(year) for year in range(start // 10 * 10, end + 1, 10)]
+        terms += f' date:[{start} TO {end}]'
+    params = dict(q=terms, category='newspaper', n=LIMIT, encoding='json')
     payload = _http('https://api.trove.nla.gov.au/v3/result').get_json(
         params, headers={'X-API-KEY': os.environ['TROVE_API_KEY'].strip()})
     return [_hit('trove', 'newspaper', row['id'], row.get('heading'),
                  row.get('troveUrl') or f"https://trove.nla.gov.au/newspaper/article/{row['id']}",
-                 row.get('date'), (row.get('title') or {}).get('place'),
-                 {'state': (row.get('title') or {}).get('state')}) for cat in payload['category']
+                 row.get('date')) for cat in payload['category']
             for row in cat.get('records', {}).get('article', [])]
 
 
