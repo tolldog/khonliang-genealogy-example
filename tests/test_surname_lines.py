@@ -32,9 +32,48 @@ def test_paternal_line_across_spelling_change():
     assert line['search_keys'] == {
         'surnames': ['Toll', 'Tolle'], 'places': ['Town A', 'Town B'],
         'decade_window': [1710, 1740], 'recurring_given_names': ['george'],
+        'combined_affinal_keys': [],
     }
     truncated, = surname_lines(tree, root='@C@', generations=1)
     assert not truncated['dead_end'] and truncated['end'] == 'generation_limit'
+
+
+def test_two_marriages_widen_surname_searches(tmp_path):
+    tree = _tree()
+    for person in (
+        Person('@W1@', 'Nora', 'Brier', sex='F'),
+        Person('@W2@', 'Iris', 'Ash', sex='F'),
+        Person('@D@', 'Elijah', 'Briar', sex='M'),
+        Person('@E@', 'Isaac', 'Bryer', sex='M'),
+    ):
+        tree.persons[person.xref] = person
+    tree.families.update({
+        '@F3@': Family('@F3@', '@B@', '@W1@', marriage_date='1766', marriage_place='Town B'),
+        '@F4@': Family('@F4@', '@B@', '@W2@', marriage_date='1782', marriage_place='Town C'),
+        '@F5@': Family('@F5@', '@D@', children=['@W1@']),
+        '@F6@': Family('@F6@', '@E@', children=['@D@']),
+    })
+    line, = surname_lines(tree, root='@B@')
+    older, younger = line['generations']
+    assert not older['affinal_surnames']
+    first, second = younger['affinal_surnames']
+    assert first['maiden_surname'] == 'Brier'
+    paternal, = first['father_lines']
+    assert paternal['generation_xrefs'] == ['@E@', '@D@']
+    assert {row['spelling'] for row in paternal['surname_variants']} == {'Briar', 'Bryer'}
+    assert second['maiden_surname'] == 'Ash' and not second['father_lines']
+    first_group, second_group = line['affinal_groups']
+    assert first_group['affinal_surnames'] == ['Briar', 'Brier', 'Bryer']
+    assert first_group['line_surnames'] == ['Toll', 'Tolle']
+    assert (second_group['marriage_year'], second_group['marriage_place']) == (1782, 'Town C')
+    keys = line['search_keys']['combined_affinal_keys']
+    assert {
+        'line_surname': 'Tolle', 'affinal_surname': 'Ash', 'place': 'Town C',
+        'period': [1782, 1782], 'record_types': ['wills', 'deeds', 'witness records'],
+    } in keys
+    wf = ResearchWorkflow(tree, EvidenceStore(str(tmp_path / 'evidence.db')), 'synthetic')
+    avenue, = wf.research_avenues(xref='@B@', kinds=['surname_line'])['avenues']
+    assert '"Toll" "Briar" Town B 1766 (wills OR deeds OR witnesses)' in avenue['search_queries']
 
 
 def test_supported_assertion_enriches_matching_and_research(tmp_path):

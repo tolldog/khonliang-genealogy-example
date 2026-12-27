@@ -56,29 +56,99 @@ def _generation(person, distance):
     )
 
 
-def _report(tree, path, scope, end, aliases, confirmed):
-    generations = [_generation(tree.persons[xref], i) for i, xref in enumerate(path)]
-    variants = sorted(
-        {value for row in generations
-         for value in (row['surname'], *aliases.get(row['xref'], ())) if value},
-        key=lambda value: (value.casefold(), value),
+def _spellings(tree, xrefs, aliases):
+    return sorted(
+        {value for xref in xrefs for value in (tree.persons[xref].surname, *aliases.get(xref, ()))
+         if value}, key=lambda value: (value.casefold(), value),
     )
+
+
+def _codes(spellings):
+    return [dict(spelling=value, soundex=sorted(soundex_codes(value)),
+                 dm_soundex=sorted(dm_soundex(value))) for value in spellings]
+
+
+def _father_lines(fathers, wife_xref, depth):
+    stack = [(father,) for father in sorted(fathers[wife_xref] - {wife_xref}, reverse=True)]
+    while stack:
+        path = stack.pop()
+        remaining = fathers[path[-1]] - {wife_xref, *path}
+        if remaining and len(path) < depth:
+            stack.extend((*path, father) for father in sorted(remaining, reverse=True))
+        else:
+            yield path
+
+
+def _affinal_surnames(tree, marriages, fathers, aliases, xref, depth):
+    for marriage in marriages.get(xref, ()):
+        wife = tree.persons[marriage.wife]
+        paternal_lines = [
+            dict(generation_xrefs=list(reversed(path)),
+                 surname_variants=_codes(_spellings(tree, path, aliases)))
+            for path in _father_lines(fathers, wife.xref, depth)
+        ] if depth else []
+        spellings = set(_spellings(tree, (wife.xref,), aliases))
+        spellings.update(
+            row['spelling'] for line in paternal_lines for row in line['surname_variants']
+        )
+        yield dict(
+            wife_xref=wife.xref, wife_name=wife.full_name, maiden_surname=wife.surname,
+            father_lines=paternal_lines, surname_variants=_codes(sorted(spellings)),
+            family_xref=marriage.xref, marriage_year=parse_year(marriage.marriage_date),
+            marriage_place=marriage.marriage_place,
+        )
+
+
+def _affinal_search(generations, variants):
+    groups = []
+    combined = {}
+    for generation in generations:
+        for wife in generation['affinal_surnames']:
+            surnames = [row['spelling'] for row in wife['surname_variants']]
+            year = wife['marriage_year']
+            place = wife['marriage_place']
+            groups.append(dict(
+                family_xref=wife['family_xref'], husband_xref=generation['xref'],
+                wife_xref=wife['wife_xref'], marriage_year=year, marriage_place=place,
+                line_surnames=variants, affinal_surnames=surnames,
+            ))
+            place = place or next(iter(generation['places']), '')
+            decades = generation['decades']
+            if year is not None:
+                period = (year, year)
+            else:
+                period = (decades[0], decades[-1] + 9) if decades else ()
+            for line_surname in variants:
+                for affinal in surnames:
+                    combined[(line_surname, affinal, place, period)] = dict(
+                        line_surname=line_surname, affinal_surname=affinal, place=place,
+                        period=list(period), record_types=['wills', 'deeds', 'witness records'],
+                    )
+    return groups, list(combined.values())
+
+
+def _report(tree, path, scope, end, aliases, confirmed, affinal):
+    generations = [_generation(tree.persons[xref], i) for i, xref in enumerate(path)]
+    variants = _spellings(tree, path, aliases)
+    for row in generations:
+        row['affinal_surnames'] = list(affinal(row['xref']))
+    generations.reverse()
+    affinal_groups, combined = _affinal_search(generations, variants)
     given_names = Counter(given_key(row['given_name']) for row in generations if row['given_name'])
     decades = sorted({decade for row in generations for decade in row['decades']})
-    places = list(dict.fromkeys(place for row in reversed(generations) for place in row['places']))
+    places = list(dict.fromkeys(place for row in generations for place in row['places']))
     proven = None
     for distance, (son, father) in enumerate(zip(path, path[1:]), 1):
         if (father, son) not in confirmed:
             break
         proven = distance
     return dict(
-        generations=list(reversed(generations)),
-        surname_variants=[dict(spelling=value, soundex=sorted(soundex_codes(value)),
-                               dm_soundex=sorted(dm_soundex(value))) for value in variants],
+        generations=generations, surname_variants=_codes(variants), affinal_groups=affinal_groups,
         oldest_recorded_generation=len(path) - 1, oldest_proven_generation=proven,
         oldest_xref=path[-1], root_generation=scope[path[-1]], end=end, dead_end=end == 'no_father',
         search_keys=dict(surnames=variants, places=places,
                          decade_window=[decades[0], decades[-1]] if decades else [],
+                         combined_affinal_keys=combined,
                          recurring_given_names=sorted(name for name, n in given_names.items()
                                                       if name and n > 1)),
     )
@@ -113,6 +183,14 @@ def surname_lines(
     men = males & scope.keys()
     upstream = {father for child in men for father in fathers[child] if father in men}
     aliases = overlay.name_variants if overlay else {}
+    marriages = defaultdict(list)
+    for family in tree.families.values():
+        if family.husband in men and family.wife in tree.persons and family.husband != family.wife:
+            marriages[family.husband].append(family)
+
+    def affinal(xref):
+        return _affinal_surnames(tree, marriages, fathers, aliases, xref, generations)
+
     visited = set()
     lines = []
 
@@ -133,7 +211,7 @@ def surname_lines(
                 end = 'cycle'
             else:
                 end = 'generation_limit'
-            lines.append(_report(tree, path, scope, end, aliases, confirmed))
+            lines.append(_report(tree, path, scope, end, aliases, confirmed, affinal))
 
     starts = men - upstream
     covered = set(starts)

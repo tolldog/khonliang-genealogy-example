@@ -18,4 +18,6 @@ Add generally applicable names to an existing group in `genealogy_agent/names_da
 
 Call `surname_lines` in the research workflow, MCP, or bus, optionally with `name` or `xref` and `generations`. It lists paternal lines in the selected ancestry (or whole tree) from oldest to youngest. It returns recorded surname spellings and codes, male given names, places, decades, and search keys for one-name studies, Y-DNA surname projects, and compiled paternal trees. `oldest_proven_generation` counts consecutive explicitly confirmed links from the youngest man; `oldest_recorded_generation` can extend beyond those links. A generation limit or a cycle is not a dead end. Select `surname_line` in `research_avenues` to prioritize actual dead ends.
 
+Each generation also lists recorded wives, their maiden surnames, and known paternal spellings. `affinal_groups` connects the surname groups through dated and located marriages where known. `combined_affinal_keys` pairs both families' surnames with a place and period for searches of wills, deeds, and records that name witnesses.
+
 [nara]: https://www.archives.gov/research/census/soundex

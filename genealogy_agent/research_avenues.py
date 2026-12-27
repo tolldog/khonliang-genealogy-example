@@ -336,6 +336,11 @@ class ResearchPlanner:
                 dates = "–".join(f"{decade}s" for decade in dict.fromkeys(keys["decade_window"]))
                 place = (keys["places"] or [""])[0]
                 repeating = " ".join(keys["recurring_given_names"])
+                for key in keys["combined_affinal_keys"]:
+                    period = "–".join(map(str, dict.fromkeys(key["period"])))
+                    pair = f'"{key["line_surname"]}" "{key["affinal_surname"]}"'
+                    query = " ".join(filter(None, (pair, key["place"], period)))
+                    queries[query + " (wills OR deeds OR witnesses)"] = None
                 for surname in keys["surnames"]:
                     query = " ".join(filter(None, (f'"{surname}"', place, dates, repeating)))
                     queries[query + " surname genealogy"] = None
