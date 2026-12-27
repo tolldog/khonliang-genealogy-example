@@ -170,6 +170,7 @@ def name_blocks(given, surname):
 
 
 _YEAR = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_OPEN_DATE = re.compile(r"^\s*(?:AFT|AFTER|BEF|BEFORE|FROM|TO)\b", re.IGNORECASE)
 _TAGS = {"birt": "birth", "chr": "baptism", "bapm": "baptism", "christening": "baptism",
          "deat": "death", "buri": "burial", "cens": "census", "resi": "residence",
          "marr": "marriage", "emig": "migration", "immi": "migration", "prob": "probate",
@@ -187,6 +188,8 @@ def interval(raw):
     if not isinstance(raw, str):
         return None
     years = [int(y) for y in _YEAR.findall(raw)]
+    if len(years) == 1 and _OPEN_DATE.match(raw):
+        return None
     if not years:
         return None
     qualifier = raw.split()[0].upper()
@@ -262,9 +265,9 @@ def tree_inputs(tree, normalize=normalize_place):
                                   interval(child.birth_date)) for child in
                                  (tree.persons.get(c) for c in family.children) if child)
                 if spouse:
-                    end = min((y for y in (spouse.death_year, person.death_year,
-                                          midpoint(interval(family.divorce_date))) if y),
-                              default=None)
+                    end = min((years[1] for date in (
+                        spouse.death_date, person.death_date, family.divorce_date,
+                    ) if (years := interval(date))), default=None)
                     surnames = person.surname if person.sex == "M" else spouse.surname
                     spouses.append(Spouse(spouse.given_name, surnames, spouse.surname,
                                           interval(spouse.birth_date), marriage, end, children,
@@ -344,7 +347,10 @@ def record_inputs(row, kind, people, normalize=normalize_place):
         metadata = {}
     row = metadata | {k: v for k, v in row.items() if v is not None and v != ""}
     event = _event_type(row.get("event_type") or row.get("kind"))
-    years = interval(row.get("event_year") or row.get("date")) or interval(row.get("year"))
+    date = row.get("event_year") or row.get("date")
+    years = interval(date)
+    if years is None and not (isinstance(date, str) and _OPEN_DATE.match(date)):
+        years = interval(row.get("year"))
     year = midpoint(years)
     place = _record_place(row, year, normalize)
     links = tuple(x for x in row.get("xrefs", ()) if x in people)
@@ -359,15 +365,14 @@ def record_inputs(row, kind, people, normalize=normalize_place):
     others = tuple(n for p in participants
                    if (n := _name(p))[2].casefold() in {"witness", "sponsor"})
     details = {"title": row.get("title", ""), "url": row.get("url", ""), "associates": others}
-    if not participants and kind == "evidence":
+    named = [(i, raw, n) for i, raw in enumerate(participants)
+             if (n := _name(raw))[2].casefold() not in _OTHERS and any(n[:2])]
+    if not named and kind == "evidence":
         # A link is useful attribution; it is not an independent transcription of the name.
         yield Observation(f"{ref}:0", kind, (), event_year=years, place=place,
-                          source=source, ref=ref, event_type=event, xrefs=links, **details)
-    for i, raw in enumerate(participants):
-        given, last, role = _name(raw)
+                          source=source, ref=ref, event_type=event, linked_xrefs=links, **details)
+    for i, raw, (given, last, role) in named:
         role = role.casefold()
-        if role in _OTHERS or not (given or last):
-            continue
         birth = interval(raw.get("implied_birth") or raw.get("birth")) or infer_birth(
             event, years, _age(raw.get("age", row.get("age"))),
             rounded=bool(raw.get("rounded_age")),
@@ -398,12 +403,17 @@ def record_inputs(row, kind, people, normalize=normalize_place):
             elif rel and (rg or rs):
                 relatives.append((rel, rg, rs, b))
         aliases = tuple(_name(alias) for alias in raw.get("aliases", ()))
-        xrefs = (raw["xref"],) if raw.get("xref") in people else links
+        xrefs = (raw["xref"],) if raw.get("xref") in people else ()
+        if not xrefs and len(named) == len(links) == 1:
+            person = people[links[0]]
+            if compare_names((given, last), (person.given_name, person.surname),
+                             _sex(raw.get("sex")), _sex(person.sex)).score >= .7:
+                xrefs = links
         yield Observation(f"{ref}:{i}", kind, ((given, last, role), *aliases),
                           _sex(raw.get("sex")), birth, years, place, tuple(relatives),
                           source, ref,
                           tuple(spouses), years if event == "death" else None, ref, event,
-                          xrefs=xrefs, **details)
+                          xrefs=xrefs, linked_xrefs=links, **details)
 
 
 def lines_for(tree, xref, *, max_generations, overlay):

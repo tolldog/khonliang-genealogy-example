@@ -126,6 +126,39 @@ def test_tasks_rebuild_with_stable_keys_and_refuted_duplicates(tmp_path):
     assert [t["kind"] for t in workflow.task_list()] == ["merged_identity"]
 
 
+def test_household_evidence_link_is_not_participant_attribution(tmp_path):
+    workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
+    workflow.evidence_add(
+        "record", "Synthetic household", persons=("@I1@",), date="1850",
+        place="Riverton, Ohio, USA", metadata={
+            "event_type": "census",
+            "persons": [{"name": "William Toll", "age": 40, "role": "head"},
+                        {"name": "James Toll", "age": 10, "role": "son"}],
+        },
+    )
+    assert workflow.cluster_tasks(sync=False)["tasks"] == []
+
+
+def test_open_ended_death_bound_does_not_exclude_later_census(tmp_path):
+    workflow = _workflow(
+        tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810) + "1 DEAT\n2 DATE AFT 1850\n",
+    )
+    workflow.evidence_add(
+        "record", "Synthetic 1860 census", persons=("@I1@",), date="1860",
+        place="Riverton, Ohio, USA", metadata={
+            "event_type": "census", "persons": [{"name": "William Toll", "age": 50}],
+        },
+    )
+    matches = workflow.observation_matches("@I1@")["matches"]
+    assert [m["observation"]["title"] for m in matches] == ["Synthetic 1860 census"]
+    hit, = inputs.record_inputs(
+        {"id": 4, "date": "AFT 1850", "year": 1850, "event_type": "death",
+         "persons": [{"name": "William Toll"}]},
+        "source_hit", workflow.tree.persons,
+    )
+    assert hit.event_year is None and hit.death is None
+
+
 def test_overlay_records_are_ranked_and_clusters_persist_by_scope(tmp_path):
     workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
     for name, age in (("William Toll", 40), ("William Toll", 15)):

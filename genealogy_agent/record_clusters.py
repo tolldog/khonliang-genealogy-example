@@ -56,6 +56,7 @@ class Observation:
     presence: tuple[tuple[int, inputs.StoredPlace], ...] = ()
     events: tuple["Observation", ...] = ()
     xrefs: tuple[str, ...] = ()
+    linked_xrefs: tuple[str, ...] = ()
     moves: tuple[int, ...] = ()
     title: str = ""
     url: str = ""
@@ -104,7 +105,7 @@ class Observation:
                 "names": self.names, "implied_birth": self.implied_birth,
                 "event_year": self.event_year, "event_type": self.event_type,
                 "place": inputs.place_label(self.place), "xrefs": self.xrefs,
-                "title": self.title, "url": self.url}
+                "linked_xrefs": self.linked_xrefs, "title": self.title, "url": self.url}
 
 
 def midpoint(years):
@@ -463,12 +464,12 @@ class _Communities:
         self.birth_units = defaultdict(set)
         self.partner_units = defaultdict(set)
         self.units = {}
-        self.by_record = defaultdict(list)
+        self.by_record = defaultdict(dict)
         self.associates = defaultdict(set)
         for record in records:
             if record.kind == "evidence" and _in_period(record.event_year, start, end):
-                for xref in record.xrefs:
-                    self.by_record[xref].append(record)
+                for xref in record.linked_xrefs:
+                    self.by_record[xref].setdefault(record.ref, record)
                     self.associates[xref].update(record.associates)
         for f in tree.families.values():
             partners = tuple(x for x in (f.husband, f.wife) if x in profiles)
@@ -636,10 +637,13 @@ class _Communities:
     def fragments(self, people, matching, paths):
         fragments = []
         for member in sorted(people):
-            found = {r.id: {"observation": r.member(), "linked_evidence": True}
-                     for r in self.by_record[member]}
+            found = {}
             for match in (matching or {}).get(member, ()):
-                found.setdefault(match["observation"]["id"], match)
+                found.setdefault(match["observation"]["ref"], match)
+            for ref, record in self.by_record[member].items():
+                if ref not in found:
+                    observation = record.member() | {"names": (), "xrefs": ()}
+                    found[ref] = {"observation": observation, "linked_evidence": True}
             for key in sorted(found):
                 fragments.append(found[key] | {
                     "matched_xref": member, "path": paths.get(member, ()),
