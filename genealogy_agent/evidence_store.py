@@ -5,6 +5,8 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from .overlay import VerificationOverlay
+
 _EVIDENCE_KINDS = frozenset({
     "record", "newspaper", "grave", "tree_profile", "catalog", "document", "note",
 })
@@ -81,6 +83,12 @@ CREATE TABLE IF NOT EXISTS score_runs (
     snapshot_id INTEGER REFERENCES snapshots (id),
     run_label TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS score_run_scope (
+    run_id INTEGER PRIMARY KEY REFERENCES score_runs (id),
+    root_xref TEXT NOT NULL,
+    generations INTEGER NOT NULL,
+    root_is_anchor INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS edge_scores (
     id INTEGER PRIMARY KEY,
@@ -358,11 +366,37 @@ class EvidenceStore:
             """, {"subject": subject, "predicate": predicate, "status": status,
                   "tree_name": tree_name})]
 
-    def record_scores(self, scores: list[dict], snapshot_id=None, run_label="") -> int:
+    def verification_overlay(self, tree_name: str) -> VerificationOverlay:
+        """Read all relationship assertions and open corrections for exactly one tree."""
+        with self._transaction() as db:
+            rows = db.execute("""
+                SELECT a.id, a.subject, a.predicate, a.obj, a.confidence, a.status, a.note,
+                       e.id AS evidence_id, e.title AS evidence_title, e.kind AS evidence_kind
+                FROM assertions AS a
+                LEFT JOIN assertion_evidence AS ae ON ae.assertion_id = a.id
+                LEFT JOIN evidence AS e ON e.id = ae.evidence_id
+                WHERE a.tree_name = ? AND a.predicate IN (
+                    'child_of', 'spouse_of', 'birth_date', 'birth_place',
+                    'death_date', 'death_place'
+                )
+                ORDER BY a.id DESC, e.id
+            """, (tree_name,))
+            corrections = db.execute("""
+                SELECT id, person_xref FROM corrections
+                WHERE tree_name = ? AND status = 'open' ORDER BY id
+            """, (tree_name,))
+            return VerificationOverlay.from_rows(rows, corrections)
+
+    def record_scores(
+        self, scores: list[dict], snapshot_id=None, run_label="", *, confidence_scope=None,
+    ) -> int:
         with self._transaction(write=True) as db:
             run_id = db.execute("""
                 INSERT INTO score_runs (snapshot_id, run_label, created_at) VALUES (?, ?, ?)
             """, (snapshot_id, run_label, _now())).lastrowid
+            if confidence_scope is not None:
+                db.execute("INSERT INTO score_run_scope VALUES (?, ?, ?, ?)",
+                           (run_id, *confidence_scope))
 
             def rows():
                 for score in scores:
@@ -397,6 +431,33 @@ class EvidenceStore:
                   AND (:grade = '' OR e.grade = :grade)
                 ORDER BY e.score, e.id LIMIT :limit
             """, {"grade": grade, "limit": limit})]
+
+    def confidence_history(self, tree_name: str, root_xref: str, generations: int) -> list[dict]:
+        """Compare the latest two runs of this scope at their shared depth."""
+        with self._transaction() as db:
+            return [dict(row) for row in db.execute("""
+                WITH latest AS (
+                    SELECT r.id, c.generations, c.root_is_anchor
+                    FROM score_runs AS r JOIN score_run_scope AS c ON c.run_id = r.id
+                    JOIN snapshots AS s ON s.id = r.snapshot_id
+                    WHERE s.tree_name = :tree_name AND c.root_xref = :root_xref
+                    ORDER BY r.id DESC LIMIT 2
+                ), depth AS (
+                    SELECT MIN(:generations, MIN(generations)) AS compared FROM latest
+                )
+                SELECT l.id AS run_id, depth.compared AS generations,
+                       COUNT(CASE WHEN e.grade IN ('strong', 'moderate') THEN 1 END)
+                           AS strong_or_moderate,
+                       l.root_is_anchor + COUNT(DISTINCT CASE WHEN e.kind = 'parent_child'
+                           AND (e.grade = 'strong'
+                               OR json_extract(e.payload, '$.supporting_assertion_id') IS NOT NULL)
+                           AND NOT (l.root_is_anchor AND e.a_xref = :root_xref)
+                           THEN e.a_xref END) AS anchors
+                FROM latest AS l CROSS JOIN depth LEFT JOIN edge_scores AS e
+                    ON e.run_id = l.id AND (:root_xref = ''
+                        OR json_extract(e.payload, '$.generation') <= depth.compared)
+                GROUP BY l.id ORDER BY l.id DESC
+            """, {"tree_name": tree_name, "root_xref": root_xref, "generations": generations})]
 
     def upsert_task(self, key, kind, person_xref, title, *, priority, details=None, origin="",
                     tree_name="") -> int:
@@ -445,7 +506,12 @@ class EvidenceStore:
                   AND (:person = '' OR person_xref = :person)
                   AND (:kind = '' OR kind = :kind)
                   AND (:origin = '' OR origin = :origin)
-                ORDER BY priority DESC, id LIMIT :limit
+                ORDER BY priority DESC,
+                    COALESCE(json_extract(details, '$.score'),
+                             json_extract(details, '$.metadata.confidence_score'), 0),
+                    json_extract(details, '$.frontier') IS TRUE DESC,
+                    COALESCE(json_extract(details, '$.anchor_distance'), 1e99), id
+                LIMIT :limit
             """, {"status": status, "person": person, "kind": kind, "origin": origin,
                   "limit": limit})]
 

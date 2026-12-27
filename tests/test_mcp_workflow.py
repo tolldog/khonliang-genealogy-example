@@ -13,7 +13,7 @@ from tests.test_genealogy_guide import _FakeApp
 
 
 WORKFLOW_TOOLS = {
-    "verify_tree", "person_support", "tasks_sync", "task_list", "task_update",
+    "verify_tree", "confidence_report", "person_support", "tasks_sync", "task_list", "task_update",
     "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
     "correction_add", "corrections_list", "correction_update", "research_brief",
     "snapshot_register",
@@ -64,6 +64,16 @@ def test_verify_tree_returns_markdown_and_filtered_json(create_tools, workflow):
     assert "| Grade | Edges |" in report
     assert f"{grade} (" in report
     assert "markdown" in verify(format="html")
+
+
+def test_confidence_report_renders_branch_as_json_and_markdown(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    verify = json.loads(tools["verify_tree"](name="William Smith", generations=1, format="json"))
+    report = tools["confidence_report"]
+    result = json.loads(report(xref="@I3@", generations=1, format="json"))
+    assert result["histogram_by_generation"]["1"] == verify["histogram"]
+    assert result["trend"]["latest"]["run_id"] == verify["run_id"]
+    assert "Relationship confidence" in report(xref="@I3@")
 
 
 def test_sync_tasks_and_link_evidence(create_tools, workflow):

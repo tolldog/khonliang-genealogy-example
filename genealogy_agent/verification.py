@@ -27,7 +27,9 @@ Both edge kinds: census_co_residence (1.05; +1 for an identical year and
 normalized place in both residence lists), same_record_page (1.35; +1 for a
 matching nonempty page with the same source or Ancestry database ID, reduced
 to +0.55 when co-residence is also observed; authored sources excluded).
-Tier weights are original 1.0, derivative 0.6, authored 0.15, unknown 0.3.
+Tier weights are original 1.0, scholarly 0.8, derivative 0.6, authored 0.15, unknown 0.3.
+Overlay research adds or subtracts support, and a refutation is a hard conflict.
+The era standard limits high grades when corroboration is insufficient.
 """
 
 import re
@@ -42,6 +44,7 @@ from typing import Iterable, Optional
 
 from .gedcom_parser import Citation, Family, GedcomTree, Person, parse_year
 from .external.links import parse_apid
+from .overlay import SUPPORTED, ResearchAssertion, VerificationOverlay
 from .source_quality import SourceClass, classify_source
 
 
@@ -65,6 +68,8 @@ class EdgeScore:
     grade: str
     signals: list[Signal]
     questions: list[str]
+    generation: int = 0
+    supporting_assertion_id: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -78,7 +83,19 @@ _WEIGHTS = {
     "documentary_support": 1.55, "marriage_recorded": 0.45, "marriage_age": 0.50,
     "spouse_age_gap": 0.40, "shared_children": 0.30, "marriage_citations": 1.55,
     "census_co_residence": 1.05, "same_record_page": 1.35,
+    "overlay_research": 2.50, "era_standard": 0.45,
 }
+
+# Minimum birth year, tier label, documentary points, and minimum premium sources.
+# A distinct original or scholarly source earns two points; a derivative earns one.
+ERA_STANDARDS = (
+    (1850, "1850+", 1, 0),
+    (1750, "1750–1849", 2, 0),
+    (1600, "1600–1749", 3, 1),
+    (None, "before 1600", 4, 2),
+)
+_PREMIUM_TIERS = frozenset({"scholarly", "original"})
+_DOCUMENT_POINTS = {"original": 2, "scholarly": 2, "derivative": 1}
 _STATES = dict(part.split(":") for part in (
     "al:alabama|ak:alaska|az:arizona|ar:arkansas|ca:california|co:colorado|ct:connecticut|"
     "de:delaware|dc:district of columbia|fl:florida|ga:georgia|hi:hawaii|id:idaho|"
@@ -139,6 +156,7 @@ class _Evidence:
         self.signals: list[Signal] = []
         self.questions: list[str] = []
         self.conflicted = False
+        self.documents: dict[tuple[str, str | int], str] = {}
 
     def add(self, name: str, value: float, detail: str, question: str = "") -> None:
         self.signals.append(Signal(name, value, _WEIGHTS[name], detail))
@@ -154,8 +172,12 @@ class _Evidence:
 class TreeVerifier:
     """Verify recorded parent-child and spouse edges in a parsed GEDCOM tree."""
 
-    def __init__(self, tree: GedcomTree, current_year: Optional[int] = None):
+    def __init__(
+        self, tree: GedcomTree, current_year: Optional[int] = None,
+        overlay: VerificationOverlay | None = None,
+    ):
         self.tree = tree
+        self.overlay = overlay
         self.current_year = current_year if current_year is not None else date.today().year
         self._source_classes = {
             xref: classify_source(source.title) for xref, source in tree.sources.items()
@@ -228,7 +250,8 @@ class TreeVerifier:
         else:
             families = self.tree.families.values()
             if kind == "spouse":
-                candidates = (f for f in families if (f.husband, f.wife) == (a_xref, b_xref))
+                candidates = (f for f in families if (f.husband, f.wife)
+                              in ((a_xref, b_xref), (b_xref, a_xref)))
             else:
                 candidates = (f for f in families if a_xref in (f.husband, f.wife)
                               and b_xref in self._children[f.xref])
@@ -238,19 +261,115 @@ class TreeVerifier:
         evidence = _Evidence()
         if kind == "parent_child":
             self._parent_child(a, b, family, evidence)
+            year = b.birth_year
         else:
             self._spouses(a, b, family, evidence)
+            year = min((y for y in (a.birth_year, b.birth_year) if y is not None), default=None)
         self._shared_records(a, b, evidence)
+        assertion_id = self._overlay_research(kind, a_xref, b_xref, evidence)
+        maximum = self._era_standard(year, evidence)
         evidence.questions = list(dict.fromkeys(evidence.questions))
         logit = log(_PRIOR / (1 - _PRIOR))
         logit += sum(signal.value * signal.weight for signal in evidence.signals)
-        score = 1 / (1 + exp(-logit))
+        score = min(1 / (1 + exp(-logit)), maximum)
         if evidence.conflicted:
             score, grade = min(score, 0.15), "conflicted"
         else:
             grade = next(grade for threshold, grade in _GRADES if score >= threshold)
         return EdgeScore(kind, a_xref, b_xref, a.full_name, b.full_name, family_xref,
-                         score, grade, evidence.signals, evidence.questions)
+                         score, grade, evidence.signals, evidence.questions,
+                         supporting_assertion_id=None if evidence.conflicted else assertion_id)
+
+    def _overlay_research(self, kind: str, a: str, b: str, evidence: _Evidence) -> int | None:
+        if self.overlay is None:
+            return None
+        assertions = self.overlay.relationships.get(self.overlay.edge_key(kind, a, b), ())
+        corrections = dict.fromkeys(chain(self.overlay.corrections.get(a, ()),
+                                          self.overlay.corrections.get(b, ())))
+        if not assertions and not corrections:
+            return None
+        detail = []
+        value = 0.0
+        support_id = None
+        refuted = False
+        for assertion in assertions:
+            confidence = max(0.0, min(1.0, assertion.confidence))
+            description = f"Assertion {assertion.id} ({assertion.status})"
+            if assertion.evidence_ids:
+                description += f", evidence {', '.join(map(str, assertion.evidence_ids))}"
+            if assertion.note:
+                description += f": {assertion.note}"
+            detail.append(description)
+            if assertion.status == "refuted":
+                refuted = True
+            elif assertion.status in SUPPORTED:
+                value += confidence
+                self._overlay_documents(evidence, assertion)
+                if support_id is None or assertion.id > support_id:
+                    support_id = assertion.id
+            elif confidence >= 0.5:
+                value += 0.15 * confidence
+            elif confidence < 0.3:
+                value -= 0.15 * (1 - confidence)
+        detail.extend(f"Open correction {correction}" for correction in corrections)
+        if refuted:
+            evidence.conflict("overlay_research", "; ".join(detail),
+                              "Resolve the refuted assertion before relying on this link.")
+        else:
+            value = min(1.0, value) - 0.25 * len(corrections)
+            evidence.add("overlay_research", max(-1.0, value), "; ".join(detail))
+        return support_id
+
+    def _overlay_documents(self, evidence: _Evidence, assertion: ResearchAssertion) -> None:
+        for evidence_id in assertion.evidence_ids:
+            tier = self.overlay.evidence_tiers[evidence_id]
+            evidence.documents[("overlay", evidence_id)] = (
+                "derivative" if tier == "unknown" else tier
+            )
+        # An adjudicated assertion counts once even without an attached source, but
+        # it cannot substitute for original or scholarly material.
+        if not assertion.evidence_ids:
+            evidence.documents[("adjudication", "")] = "derivative"
+
+    @staticmethod
+    def _era_standard(year: int | None, evidence: _Evidence) -> float:
+        if year is None:
+            evidence.add("era_standard", 0, "Unknown birth year: no era standard applied.")
+            return 1.0
+        minimum, label, required, required_premium = next(
+            rule for rule in ERA_STANDARDS if rule[0] is None or year >= rule[0]
+        )
+        counts = Counter(evidence.documents.values())
+        premium = sum(counts[tier] for tier in _PREMIUM_TIERS)
+        points = 2 * premium + counts["derivative"]
+        met = points >= required and premium >= required_premium
+        detail = (f"{label}: standard {'met' if met else 'not met'} "
+                  f"({points}/{required} documentary points, "
+                  f"{premium} original or scholarly source(s), {required_premium} required).")
+        evidence.add("era_standard", 0 if met else -1, detail)
+        if minimum is None and not premium:
+            return 0.59
+        return 1.0 if met else 0.79
+
+    def root_is_anchor(self, xref: str) -> bool:
+        """Evaluate the root's vital evidence instead of a link from a descendant."""
+        person = self.tree.persons[xref]
+        assertions = self.overlay.vitals.get(xref, ()) if self.overlay else ()
+        if any(assertion.status == "refuted" for assertion in assertions):
+            return False
+        if any(assertion.status in SUPPORTED for assertion in assertions):
+            return True
+        evidence = _Evidence()
+        dated_vitals = set()
+        if person.birth_year is not None:
+            dated_vitals.add("BIRT")
+        if person.death_year is not None:
+            dated_vitals.add("DEAT")
+        for citation in person.citation_details:
+            if citation.tag in dated_vitals:
+                self._document_class(evidence, citation)
+        return (any(tier in _PREMIUM_TIERS for tier in evidence.documents.values())
+                and self._era_standard(person.birth_year, evidence) >= 0.8)
 
     def _parent_child(self, parent: Person, child: Person, family: Optional[Family],
                       evidence: _Evidence) -> None:
@@ -315,6 +434,8 @@ class TreeVerifier:
                        if c.tag == "INDI"]
             if general and all(self._citation_class(c).category == "user_tree" for c in general):
                 citations = general
+            else:
+                citations = [c for c in general if self._citation_class(c).tier == "scholarly"]
         self._documents(evidence, "documentary_support", citations,
                         f"Which birth, baptism, or household record identifies {pname} as "
                         f"{cname}'s {role}?")
@@ -396,10 +517,19 @@ class TreeVerifier:
         citations = [c for c in family.citation_details if c.tag == "MARR"] if family else []
         self._documents(evidence, "marriage_citations", citations, question)
 
+    def _document_class(self, evidence: _Evidence, citation: Citation) -> SourceClass:
+        source = self._citation_class(citation)
+        ids = parse_apid(citation.apid)
+        key = ("database", ids[0]) if ids else ("gedcom", citation.source_xref)
+        if ((points := _DOCUMENT_POINTS.get(source.tier, 0)) and key[1]
+                and points > _DOCUMENT_POINTS.get(evidence.documents.get(key), 0)):
+            evidence.documents[key] = source.tier
+        return source
+
     def _documents(self, evidence: _Evidence, signal: str, citations: list[Citation],
                    question: str) -> None:
         if citations:
-            classes = [self._citation_class(c) for c in citations]
+            classes = [self._document_class(evidence, citation) for citation in citations]
             if all(source.category == "user_tree" for source in classes):
                 evidence.add(signal, -1, "Only user-tree citations support this claim.",
                              question + " Only user-tree citations support this claim.")
@@ -457,14 +587,15 @@ class TreeVerifier:
         depths = self._edge_depths(root_name, root_xref, generations)
         selected = {grades} if isinstance(grades, str) else None if grades is None else set(grades)
         scores = []
-        for edge in depths:
+        for edge, depth in depths.items():
             score = self.score_edge(*edge)
+            score.generation = depth
             if ((min_score is None or score.score >= min_score)
                     and (max_score is None or score.score <= max_score)
                     and (selected is None or score.grade in selected)):
                 scores.append(score)
-        scores.sort(key=lambda s: (s.score, depths[(s.kind, s.a_xref, s.b_xref, s.family_xref)],
-                                   s.kind, s.a_xref, s.b_xref, s.family_xref))
+        scores.sort(key=lambda s: (s.score, s.generation, s.kind, s.a_xref, s.b_xref,
+                                   s.family_xref))
         return scores if limit is None else scores[:max(0, limit)]
 
     def person_support(self, xref: str) -> dict:

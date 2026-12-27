@@ -25,8 +25,9 @@ def test_workflow_skill_schemas(harness):
     person = {"name", "xref"}
     expected = {
         "verify_tree": person | {"generations", "grades", "limit", "record"},
+        "confidence_report": person | {"generations"},
         "person_support": person,
-        "tasks_sync": person | {"generations", "limit", "include_verifier"},
+        "tasks_sync": person | {"generations", "limit", "include_verifier", "grades"},
         "task_list": {"status", "person", "kind", "origin", "limit"},
         "task_update": {"task_id", "status", "note", "evidence_ids"},
         "evidence_add": {
@@ -45,8 +46,8 @@ def test_workflow_skill_schemas(harness):
         "snapshot_register": set(),
     }
     read_only = {"person_support", "task_list", "evidence_search", "corrections_list",
-                 "research_brief"}
-    long_running = {"verify_tree", "tasks_sync", "external_lookup"}
+                 "research_brief", "confidence_report"}
+    long_running = {"verify_tree", "tasks_sync", "external_lookup", "confidence_report"}
     for name, fields in expected.items():
         skill = harness.assert_skill_exists(name)
         assert set(skill.input_schema) == fields | {"tree"}
@@ -58,6 +59,7 @@ def test_workflow_skill_schemas(harness):
     assert verify.metadata["read_only_when"] == {"record": False}
     for skill_name, field, item_type in (
         ("verify_tree", "grades", "string"),
+        ("tasks_sync", "grades", "string"),
         ("evidence_add", "persons", "string"),
         ("task_update", "evidence_ids", "integer"),
         ("assertion_add", "evidence_ids", "integer"),
@@ -81,6 +83,16 @@ async def test_verify_tree_reports_histogram_without_recording_when_requested(ha
     assert isinstance(filtered["run_id"], int)
     assert filtered["histogram"] == result["histogram"]
     assert [item["grade"] for item in filtered["edges"]] == [edge["grade"]]
+
+
+@pytest.mark.asyncio
+async def test_confidence_report_reports_recorded_run_without_creating_one(harness):
+    run = await harness.call("verify_tree", {"xref": "@I5@", "generations": 1})
+    report = await harness.call("confidence_report", {"xref": "@I5@", "generations": 1})
+    assert report["histogram_by_generation"][1] == run["histogram"]
+    assert report["trend"]["latest"]["run_id"] == run["run_id"]
+    assert report["trend"]["previous"] is None
+    assert "Relationship confidence" in report["markdown"]
 
 
 @pytest.mark.asyncio

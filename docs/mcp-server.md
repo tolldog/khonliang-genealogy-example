@@ -51,8 +51,9 @@ Use `genealogy_guide` with `topic="workflow"` for the research loop or `topic="i
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `verify_tree` | `name = "", generations = 12, grades = "", limit = 30, format = "markdown"` | Save relationship scores and review the weakest edges first. Also supports `format = "json"`. |
+| `confidence_report` | `name = "", xref = "", generations = 30, format = "markdown"` | Show grades by generation, anchors, frontier, and trends from saved runs. Also supports `format = "json"`. |
 | `person_support` | `name = "", xref = "", format = "json"` | Inspect the citations, scored relationships, evidence, claims, tasks, and links for a person. Use `format = "markdown"` for a research brief. |
-| `tasks_sync` | `name = "", generations = 12, limit = 200` | Create or refresh research tasks from record leads and weak, doubtful, or conflicted relationships. |
+| `tasks_sync` | `name = "", generations = 12, limit = 200, grades = ""` | Create or refresh tasks from record leads and relationship checks, least confident first. An empty grade filter includes every grade. |
 | `task_list` | `status = "open", person = "", kind = "", origin = "", limit = 30` | Filter research tasks. |
 | `task_update` | `task_id, status, note = "", evidence_ids = ""` | Record progress and link evidence to a task. |
 | `evidence_add` | `kind, title, persons = "", url = "", system = "manual", external_id = "", date = "", place = "", text = "", snippet = ""` | Save evidence and link it to one or more GEDCOM person xrefs. |

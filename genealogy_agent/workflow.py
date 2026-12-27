@@ -1,27 +1,56 @@
 """Coordinate repeatable research without modifying the master tree."""
 
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from itertools import chain, islice
 from pathlib import Path
 
 from requests.exceptions import RequestException
 
+from .confidence import (
+    GRADE_ORDER, ConfidenceMap, confidence_order, location_order, verification_priority,
+)
 from .evidence_store import EvidenceStore
 from .external import links, loc_newspapers, nara, wikitree
 from .external.http import PoliteClient, RateLimited
 from .gedcom_parser import GedcomTree, Person
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
-from .verification import TreeVerifier
+from .verification import EdgeScore, TreeVerifier
 
 
 def _limit(limit):
     return None if limit is None else max(0, limit)
 
 
-_REVIEW_GRADES = {"conflicted", "doubtful", "weak"}
-_GRADES = _REVIEW_GRADES | {"moderate", "strong"}
+_GRADES = frozenset(GRADE_ORDER)
+_CONFIDENT_GRADES = frozenset({"moderate", "strong"})
+_CONFIDENT_TASKS = frozenset(f"verify_{grade}" for grade in _CONFIDENT_GRADES)
+_FINISHED_TASKS = frozenset({"done", "wontfix"})
+
+
+def _selected_grades(grades):
+    selected = {grades} if isinstance(grades, str) else _GRADES if grades is None else set(grades)
+    if unknown := selected - _GRADES:
+        raise ValueError(f"Unknown verification grade(s): {', '.join(sorted(unknown))}")
+    return selected
+
+
+@dataclass
+class _TaskCandidate:
+    kind: str
+    person_xref: str
+    title: str
+    priority: float
+    details: dict
+    origin: str
+
+    def order(self) -> tuple:
+        score = self.details.get("score", self.details.get("metadata", {}).get(
+            "confidence_score", 0,
+        ))
+        return (-self.priority, score, *location_order(self.details["frontier"],
+                                                        self.details["anchor_distance"]))
 
 
 class _WikiTreeTransport(PoliteClient):
@@ -44,7 +73,6 @@ class ResearchWorkflow:
         self.tree = tree
         self.store = store
         self.tree_name = tree_name
-        self.verifier = TreeVerifier(tree, current_year)
         self.planner = ResearchPlanner(tree, current_year)
         self._external = dict(external or {})
         self._clients = dict(clients or {})
@@ -61,7 +89,7 @@ class ResearchWorkflow:
         """Same store and external settings, bound to another parsed tree."""
         return ResearchWorkflow(
             tree, self.store, tree_name, external=self._external,
-            current_year=self.verifier.current_year, clients=self._clients,
+            current_year=self.planner.current_year, clients=self._clients,
         )
 
     def _optional_person(self, name, xref):
@@ -82,17 +110,27 @@ class ResearchWorkflow:
             len(self.tree.families), self.tree.source_sha256,
         )
 
+    def _verifier(self) -> TreeVerifier:
+        return TreeVerifier(
+            self.tree, self.planner.current_year, self.store.verification_overlay(self.tree_name),
+        )
+
+    def _confidence(
+        self, root_xref: str, generations: int,
+    ) -> tuple[list[EdgeScore], ConfidenceMap]:
+        verifier = self._verifier()
+        scores = verifier.verify(root_xref=root_xref, generations=generations)
+        root_anchor = root_xref if root_xref and verifier.root_is_anchor(root_xref) else ""
+        return scores, ConfidenceMap.build(scores, root_anchor)
+
     def verify_tree(
         self, name="", xref="", generations=12, grades=None, limit=50, record=True,
     ) -> dict:
         root = self._optional_person(name, xref)
-        if isinstance(grades, str):
-            selected = {grades}
-        else:
-            selected = set(grades) if grades is not None else _GRADES
-        if unknown := selected - _GRADES:
-            raise ValueError(f"Unknown verification grade(s): {', '.join(sorted(unknown))}")
-        scores = self.verifier.verify(root_xref=root.xref if root else "", generations=generations)
+        root_xref = root.xref if root else ""
+        selected = _selected_grades(grades)
+        verifier = self._verifier()
+        scores = verifier.verify(root_xref=root_xref, generations=generations)
         counts = dict(Counter(score.grade for score in scores))
         indices = list(islice(
             (i for i, score in enumerate(scores) if score.grade in selected), max(0, limit),
@@ -102,11 +140,15 @@ class ResearchWorkflow:
         if record:
             snapshot = self.register_snapshot()
             payloads = [score.to_dict() for score in scores]
-            run_id = self.store.record_scores(payloads, snapshot_id=snapshot["id"])
+            run_id = self.store.record_scores(
+                payloads, snapshot_id=snapshot["id"],
+                confidence_scope=(root_xref, max(0, generations),
+                                  bool(root_xref and verifier.root_is_anchor(root_xref))),
+            )
             edges = [payloads[i] for i in indices]
         else:
             edges = [score.to_dict() for score in shown]
-        markdown = self.verifier.report(shown, title="Selected relationships")
+        markdown = verifier.report(shown, title="Selected relationships")
         if len(shown) != len(scores):
             summary = ", ".join(f"{grade}: {count}" for grade, count in counts.items())
             markdown = f"All {len(scores)} scored relationships: {summary}.\n\n{markdown}"
@@ -119,16 +161,87 @@ class ResearchWorkflow:
             "markdown": markdown,
         }
 
+    def confidence_report(self, name="", xref="", generations=30) -> dict:
+        root = self._optional_person(name, xref)
+        root_xref = root.xref if root else ""
+        _, confidence = self._confidence(root_xref, generations)
+        history = self.store.confidence_history(self.tree_name, root_xref, max(0, generations))
+        latest = history[0] if history else None
+        previous = history[1] if len(history) > 1 else None
+        delta = ({metric: latest[metric] - previous[metric]
+                  for metric in ("strong_or_moderate", "anchors")} if previous else None)
+        frontier = [
+            edge.to_dict() | {"frontier": True,
+                              "anchor_distance": confidence.anchor_distances[edge.a_xref]}
+            for edge in confidence.frontier[:50]
+        ]
+        anchors = sorted(confidence.anchors)
+        histogram = confidence.histogram_by_generation
+        lines = ["# Relationship confidence", "",
+                 "| Generation | " + " | ".join(GRADE_ORDER) + " |",
+                 "| ---: |" + " ---: |" * len(GRADE_ORDER)]
+        for generation, counts in histogram.items():
+            values = " | ".join(str(counts.get(grade, 0)) for grade in GRADE_ORDER)
+            lines.append(f"| {generation} | {values} |")
+        lines.extend(["", f"**Anchors:** {len(anchors)}"])
+        if anchors:
+            shown = ", ".join(f"`{xref}`" for xref in anchors[:50])
+            remaining = f" and {len(anchors) - 50} more" if len(anchors) > 50 else ""
+            lines.append(shown + remaining)
+        lines.extend(["", "## Frontier"])
+        for edge in frontier:
+            lines.append(f"- Generation {edge['generation']}: {edge['a_name']} → "
+                         f"{edge['b_name']} ({edge['grade']}, {edge['score']:.2f})")
+        if not frontier:
+            lines.append("No frontier relationships.")
+        lines.extend(["", "## Trend"])
+        if delta is None:
+            lines.append("Record two verification runs for this scope to see a trend.")
+        else:
+            lines.append(
+                f"Run {previous['run_id']} → {latest['run_id']}: "
+                f"{delta['strong_or_moderate']:+d} strong or moderate links, "
+                f"{delta['anchors']:+d} anchors."
+            )
+        return {
+            "histogram_by_generation": histogram, "anchors": anchors, "frontier": frontier,
+            "trend": {"latest": latest, "previous": previous, "delta": delta},
+            "markdown": "\n".join(lines) + "\n",
+        }
+
+    def research_avenues(
+        self, name="", xref="", generations=12, kinds=None, limit=25, format="json",
+    ) -> dict:
+        if format not in ("json", "markdown"):
+            raise ValueError("format must be 'json' or 'markdown'.")
+        root = self._optional_person(name, xref)
+        root_xref = root.xref if root else ""
+        confidence = self._confidence(root_xref, generations)[1] if limit else None
+        avenues = self.planner.avenues(
+            root_xref=root_xref, generations=generations, kinds=kinds, limit=limit,
+            confidence=confidence,
+        )
+        result = {
+            "root": root.full_name if root else None, "count": len(avenues),
+            "avenues": [avenue.to_dict() for avenue in avenues],
+        }
+        if format == "markdown":
+            result["markdown"] = self.planner.report(
+                avenues, title=f"Research avenues: {root.full_name}" if root else "",
+            )
+        return result
+
     def person_support(self, name="", xref="") -> dict:
         person = resolve_person(self.tree, name, xref)
         xref = person.xref
-        edges = [self.verifier.score_edge(*edge) for edge in self.verifier.edges()
+        verifier = self._verifier()
+        edges = [verifier.score_edge(*edge) for edge in verifier.edges()
                  if xref == edge[1] or xref == edge[2]]
         edges.sort(key=lambda edge: edge.score)
         assertions = self.store.assertions_for(subject=xref, tree_name=self.tree_name)
         return {
             "person": person_card(self.tree, person),
-            "support": self.verifier.person_support(xref),
+            "support": verifier.person_support(xref),
             "edges": [edge.to_dict() for edge in edges],
             "links": links.citation_links(person, self.tree),
             "evidence": self.evidence_search(person=xref, limit=None),
@@ -138,53 +251,75 @@ class ResearchWorkflow:
         }
 
     def sync_tasks(
-        self, name="", xref="", generations=12, limit=200, include_verifier=True,
+        self, name="", xref="", generations=12, limit=200, include_verifier=True, grades=None,
     ) -> dict:
         root = self._optional_person(name, xref)
         root_xref = root.xref if root else ""
-        avenues = self.planner.avenues(root_xref=root_xref, generations=generations, limit=limit)
+        selected = _selected_grades(grades)
+        scores, confidence = self._confidence(root_xref, generations) if limit else ((), None)
+        avenues = self.planner.avenues(
+            root_xref=root_xref, generations=generations,
+            limit=None if limit > 0 else limit, confidence=confidence,
+        )
+        existing = {task["key"]: task for task in self.task_list(status="", limit=None)}
+        finished = {key for key, task in existing.items() if task["status"] in _FINISHED_TASKS}
         candidates = {
-            f"avenue:{avenue.kind}:{avenue.person_xref}": (
-                avenue.kind, avenue.person_xref, avenue.title, avenue.priority, avenue.to_dict(),
+            key: _TaskCandidate(
+                avenue.kind, avenue.person_xref, avenue.title, avenue.priority,
+                avenue.to_dict() | {key: avenue.metadata[key]
+                                    for key in ("frontier", "anchor_distance")},
                 "avenue",
             )
             for avenue in avenues
+            if (key := f"avenue:{avenue.kind}:{avenue.person_xref}") not in finished
         }
+        closed = set()
         if include_verifier and limit:
-            for edge in self.verifier.verify(
-                root_xref=root_xref, generations=generations, grades=_REVIEW_GRADES,
-            ):
+            by_key = {}
+            for edge in scores:
                 key = f"verify:{edge.kind}:{edge.a_xref}>{edge.b_xref}"
-                priority = 1 - edge.score
-                if edge.grade == "conflicted":
-                    priority = max(priority, 0.9)
-                if key in candidates and candidates[key][3] >= priority:
-                    continue  # Keep the most urgent score for a repeated relationship.
+                if key not in by_key or confidence_order(edge) < confidence_order(by_key[key]):
+                    by_key[key] = edge  # One task for a relationship listed in multiple families.
+            for key, edge in by_key.items():
+                task = existing.get(key)
+                assertion_id = edge.supporting_assertion_id
+                if (task and task["kind"] in _CONFIDENT_TASKS and edge.grade in _CONFIDENT_GRADES
+                        and key not in finished and assertion_id is not None
+                        and assertion_id != task["details"].get("supporting_assertion_id")):
+                    existing[key] = self.task_update(
+                        task["id"], "done", f"confirmed by assertion {assertion_id}",
+                    )
+                    closed.add(key)
+                    finished.add(key)
+                if edge.grade not in selected or (key in finished and key not in closed):
+                    continue
                 relation = "parent of" if edge.kind == "parent_child" else "spouse of"
                 title = f"Verify {edge.a_name} as {relation} {edge.b_name}"
                 person_xref = edge.b_xref if edge.kind == "parent_child" else edge.a_xref
-                candidates[key] = (
-                    f"verify_{edge.grade}", person_xref, title, priority, edge.to_dict(),
+                frontier, distance = confidence.edge_location(edge)
+                candidates[key] = _TaskCandidate(
+                    f"verify_{edge.grade}", person_xref, title, verification_priority(edge),
+                    edge.to_dict() | {"frontier": frontier, "anchor_distance": distance},
                     "verifier",
                 )
 
-        existing = {task["key"]: task["status"] for task in self.task_list(status="", limit=None)}
-        created = updated = 0
-        keys = sorted(candidates, key=lambda key: -candidates[key][3])[:limit]
-        for key in keys:
-            kind, person_xref, title, priority, details, origin = candidates[key]
+        created = 0
+        updated = len(closed)
+        keys = sorted(candidates, key=lambda key: candidates[key].order())
+        queued = islice((key for key in keys if key not in finished), limit)
+        for key in chain((key for key in closed if key in candidates), queued):
+            task = candidates[key]
             self.store.upsert_task(
-                key, kind, person_xref, title, priority=priority, details=details, origin=origin,
-                tree_name=self.tree_name,
+                key, task.kind, task.person_xref, task.title, priority=task.priority,
+                details=task.details, origin=task.origin, tree_name=self.tree_name,
             )
-            if key in existing:
-                updated += 1
-            else:
-                existing[key] = "open"
+            if key not in existing:
                 created += 1
+            elif key not in closed:
+                updated += 1
         return {
             "created": created, "updated": updated,
-            "total_open": sum(status == "open" for status in existing.values()),
+            "total_open": created + sum(task["status"] == "open" for task in existing.values()),
         }
 
     def task_list(self, status="open", person="", kind="", origin="", limit=50) -> list[dict]:

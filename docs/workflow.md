@@ -11,10 +11,17 @@ proof and do not change the GEDCOM or the Ancestry tree.
    the export is renamed.
 2. **Verify.** Run `verify_tree` for the whole export or for an ancestor branch. Use `grades`
    and `limit` to focus the review on weaker edges. The histogram and saved run still cover
-   every scored edge in the selected branch. Use `record=false` for a preview.
+   every scored edge in the selected branch. Supported relationship assertions raise confidence;
+   refutations and open corrections can lower it. Older links require stronger corroboration, and
+   links before 1600 cannot exceed weak without original or scholarly support. Use `record=false`
+   for a preview.
 3. **Prioritize.** Run `tasks_sync`, then `task_list` for the open worklist. Use
    `person_support` for the context behind a task, or `research_brief` to resume a session.
-   Resync after a new export; matching task keys preserve status, notes, and evidence links.
+   Verification tasks cover every grade, least confident first. Use `grades` to focus a pass;
+   frontier links break ties between equally confident leads. Resync after reviewing assertions:
+   newly supported or confirmed moderate and strong verification tasks can close automatically.
+   Weaker tasks require manual closure. Resync preserves task IDs, notes, and evidence links.
+   Finished tasks do not fill the next sync's limit.
 4. **Look up leads.** Use `external_lookup` for local citation links or public API searches.
    Supply a person to use that person's name and available dates and places. Use `attach=true`
    with a person to save WikiTree or Chronicling America leads. Review the sources before
@@ -30,7 +37,8 @@ proof and do not change the GEDCOM or the Ancestry tree.
    Ancestry, then mark them `applied_in_ancestry` using `correction_update`. Mark unwanted changes
    `rejected` instead.
 8. **Re-export.** After editing the Ancestry master, export a new GEDCOM, load it, and register
-   it using the same logical tree name. Verify again and compare findings against the previous run.
+   it using the same logical tree name. Verify again and use `confidence_report` to compare the
+   last two runs for that tree and root at their common depth.
 
 ## Methods and tools
 
@@ -48,8 +56,9 @@ updates use their returned overlay IDs; those IDs are unique across the shared d
 | — | `from_config` | Create the workflow for a loaded GEDCOM. `app.evidence_db` defaults to `data/evidence.db`; relative paths are relative to the process working directory. |
 | `snapshot_register` | `register_snapshot` | Return the snapshot ID, path, logical tree name, person and family counts, and SHA-256. |
 | `verify_tree` | `verify_tree` | Optional name or xref, generation depth, grades, display limit, and recording flag. Return the total and grade histogram, weakest selected edges first, and the run ID if recorded. |
+| `confidence_report` | `confidence_report` | Show grades by generation, anchored people, the first 50 parent links just beyond anchors, and changes in anchor and strong-or-moderate counts. Defaults to 30 generations for a branch; whole-tree results use generation 0. |
 | `person_support` | `person_support` | Return the person's card, citation support, touching relationship scores, citation links, linked evidence, assertions, external IDs, and open tasks. |
-| `tasks_sync` | `sync_tasks` | Generate work for a branch or the whole tree. Set `include_verifier=false` for research avenues only. Return counts for tasks created, updated, and open. |
+| `tasks_sync` | `sync_tasks` | Generate work for a branch or the whole tree. Filter verification tasks with `grades`; set `include_verifier=false` for research avenues only. Return counts for tasks created, updated, and open. |
 | `task_list` | `task_list` | Filter by status, person, kind, and origin. Tasks are ordered by priority. The default status is `open`; use an empty status for all. |
 | `task_update` | `task_update` | Update a task by ID with a status and optionally a note and evidence IDs. |
 | `evidence_add` | `evidence_add` | Save a kind and title with optional source details and linked people. Return the stored record, including its ID. |

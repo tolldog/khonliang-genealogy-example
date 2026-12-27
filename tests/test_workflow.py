@@ -10,6 +10,7 @@ from genealogy_agent.external import ExternalHit
 from genealogy_agent.external.http import PoliteClient, RateLimited
 from genealogy_agent.external.nara import MissingCredentials
 from genealogy_agent.gedcom_parser import Citation, Source
+from genealogy_agent.verification import TreeVerifier
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -42,14 +43,14 @@ def test_register_snapshot_is_idempotent(workflow):
 
 def test_verify_counts_and_records_every_edge_before_filtering(workflow, monkeypatch):
     scored = []
-    score_edge = workflow.verifier.score_edge
+    score_edge = TreeVerifier.score_edge
 
-    def track_edge(*edge):
-        score = score_edge(*edge)
+    def track_edge(verifier, *edge):
+        score = score_edge(verifier, *edge)
         scored.append(score)
         return score
 
-    monkeypatch.setattr(workflow.verifier, "score_edge", track_edge)
+    monkeypatch.setattr(TreeVerifier, "score_edge", track_edge)
     result = workflow.verify_tree(name="William Smith", limit=1)
     assert result["root"]["xref"] == "@I3@"
     assert result["total_edges"] == len(scored) == 3  # Two parents and their spouse edge.
@@ -94,12 +95,14 @@ def test_sync_tasks_upserts_priorities_and_preserves_work(workflow):
     first = workflow.sync_tasks(xref="@I3@")
     tasks = {task["key"]: task for task in workflow.task_list(status="", limit=None)}
     assert first == {"created": len(tasks), "updated": 0, "total_open": len(tasks)}
-    for avenue in workflow.planner.avenues(root_xref="@I3@"):
-        assert tasks[f"avenue:{avenue.kind}:{avenue.person_xref}"]["priority"] == avenue.priority
+    for avenue in workflow.research_avenues(xref="@I3@")["avenues"]:
+        avenue_task = tasks[f"avenue:{avenue['kind']}:{avenue['person_xref']}"]
+        assert avenue_task["priority"] == avenue["priority"]
+        assert avenue_task["details"]["frontier"] is avenue["metadata"]["frontier"]
     key = "verify:parent_child:@I1@>@I3@"
     task = tasks[key]
     assert task["kind"] == "verify_conflicted"
-    assert task["priority"] == max(0.9, 1 - task["details"]["score"])
+    assert task["priority"] == max(row["priority"] for row in tasks.values())
     assert task["details"]["signals"] and task["details"]["questions"]
     evidence = workflow.evidence_add("note", "Check the birth date", persons=["@I3@"])
     changed = workflow.task_update(task["id"], "in_progress", "Checking sources", [evidence["id"]])
@@ -118,6 +121,150 @@ def test_sync_tasks_upserts_priorities_and_preserves_work(workflow):
     assert after[key]["evidence_ids"] == changed["evidence_ids"]
     with pytest.raises(ValueError, match="status"):
         workflow.task_update(task["id"], "invalid")
+
+
+def _assertion(workflow, subject, predicate, obj, status="supported"):
+    return workflow.store.add_assertion(
+        subject, predicate, obj, confidence=0.95, status=status, tree_name=workflow.tree_name,
+    )
+
+
+def test_sync_queues_confident_grades_after_conflicted_regardless_of_distance(workflow):
+    source = Source("@S1@", "County birth register")
+    workflow.tree.sources[source.xref] = source
+    workflow.tree.persons["@I3@"].citation_details.append(Citation("NAME", source.xref))
+    _assertion(workflow, "@I5@", "birth_date", "1905")
+    _assertion(workflow, "@I4@", "child_of", "@I7@", status="refuted")
+
+    workflow.sync_tasks(xref="@I5@", grades=["strong"])
+    selected = workflow.task_list(origin="verifier", limit=None)
+    assert selected and all(row["kind"] == "verify_strong" for row in selected)
+
+    workflow.sync_tasks(xref="@I5@")
+    rows = workflow.task_list(origin="verifier", limit=None)
+    assert rows[0]["key"] == "verify:parent_child:@I7@>@I4@"
+    assert rows[0]["kind"] == "verify_conflicted"
+    expected = ["verify_conflicted", "verify_doubtful", "verify_weak", "verify_moderate",
+                "verify_strong"]
+    assert rows == sorted(rows, key=lambda row: (expected.index(row["kind"]),
+                                               row["details"]["score"]))
+    by_key = {row["key"]: row for row in rows}
+    near = by_key["verify:parent_child:@I3@>@I5@"]
+    assert near["details"]["anchor_distance"] == 0 < rows[0]["details"]["anchor_distance"]
+    assert rows[0]["details"]["frontier"] is False
+    assert near["id"] in {row["id"] for row in selected}
+    assert any(row["kind"] == "verify_moderate" for row in rows)
+
+
+def test_completed_tasks_do_not_block_later_strong_verification_passes(workflow):
+    source = Source("@S1@", "County birth register")
+    workflow.tree.sources[source.xref] = source
+    workflow.tree.persons["@I3@"].citation_details.append(Citation("BIRT", source.xref))
+
+    for _ in range(10):
+        result = workflow.sync_tasks(xref="@I3@", limit=1, grades=["strong"])
+        assert result == {"created": 1, "updated": 0, "total_open": 1}
+        task, = workflow.task_list()
+        if task["kind"] == "verify_strong":
+            break
+        workflow.task_update(task["id"], "done")
+    else:
+        pytest.fail("Completed record leads blocked the strong verification pass.")
+
+
+def test_frontier_breaks_equal_confidence_task_ties(workflow):
+    for person in workflow.tree.persons.values():
+        person.birth_date = ""
+        person.death_date = ""
+    near_key = "verify:parent_child:@I3@>@I5@"
+    far_key = "verify:parent_child:@I7@>@I4@"
+    workflow.sync_tasks(xref="@I4@")
+    workflow.sync_tasks(xref="@I5@")
+    before = workflow.task_list(origin="verifier", limit=None)
+    assert [row["key"] for row in before if row["key"] in (near_key, far_key)] == [
+        far_key, near_key,
+    ]
+
+    _assertion(workflow, "@I5@", "birth_date", "1905")
+    workflow.sync_tasks(xref="@I5@")
+    near, far = (row for row in workflow.task_list(origin="verifier", limit=None)
+                 if row["key"] in (near_key, far_key))
+    assert (near["key"], far["key"]) == (near_key, far_key)
+    assert near["details"]["score"] == far["details"]["score"]
+    assert near["details"]["frontier"] is True and far["details"]["frontier"] is False
+    assert (near["details"]["anchor_distance"], far["details"]["anchor_distance"]) == (1, 2)
+
+
+@pytest.mark.parametrize("initial_grade", ["strong", "moderate", "weak"])
+def test_only_initially_confident_tasks_auto_close_when_supported(workflow, initial_grade):
+    if initial_grade == "strong":
+        source = Source("@S1@", "County birth register")
+        workflow.tree.sources[source.xref] = source
+        workflow.tree.persons["@I3@"].citation_details.append(Citation("BIRT", source.xref))
+    elif initial_grade == "weak":
+        workflow.store.add_correction(
+            "@I1@", "birth_date", "1850", "1851", "Check the register",
+            tree_name=workflow.tree_name,
+        )
+    assertion_id = _assertion(workflow, "@I3@", "child_of", "@I1@", status="proposed")
+    key = "verify:parent_child:@I1@>@I3@"
+
+    def get_task():
+        return next(row for row in workflow.task_list(status="", origin="verifier") if
+                    row["key"] == key)
+
+    workflow.sync_tasks(xref="@I3@")
+    before = get_task()
+    assert before["kind"] == f"verify_{initial_grade}"
+    assert before["status"] == "open"
+    workflow.assertion_update(assertion_id, "supported")
+    for _ in range(2):
+        workflow.sync_tasks(xref="@I3@")
+        after = get_task()
+        assert after["id"] == before["id"]
+        assert after["kind"] == "verify_strong"
+        if initial_grade == "weak":
+            assert after["status"] == "open" and not after["notes"]
+        else:
+            assert after["status"] == "done"
+            assert [note["note"] for note in after["notes"]] == [
+                f"confirmed by assertion {assertion_id}",
+            ]
+
+
+def test_confidence_report_compares_runs_and_moves_the_frontier(workflow):
+    first = workflow.verify_tree(xref="@I5@", generations=2)
+    before = workflow.confidence_report(xref="@I5@")
+    assert before["anchors"] == []
+    assert before["frontier"] == []
+    assert before["trend"]["delta"] is None
+
+    _assertion(workflow, "@I5@", "birth_date", "1905")
+    rooted = workflow.confidence_report(xref="@I5@")
+    assert rooted["anchors"] == ["@I5@"]
+    assert {(e["a_xref"], e["b_xref"]) for e in rooted["frontier"]} == {
+        ("@I3@", "@I5@"), ("@I4@", "@I5@"),
+    }
+
+    _assertion(workflow, "@I5@", "child_of", "@I3@")
+    _assertion(workflow, "@I8@", "spouse_of", "@I7@")
+    second = workflow.verify_tree(xref="@I5@", generations=3)
+    workflow.verify_tree(xref="@I4@")
+    workflow.for_tree(workflow.tree, "other").verify_tree(xref="@I5@")
+    report = workflow.confidence_report(xref="@I5@")
+    assert report["anchors"] == ["@I3@", "@I5@"]
+    frontier = report["frontier"]
+    assert [(e["a_xref"], e["b_xref"]) for e in frontier] == [
+        ("@I4@", "@I5@"), ("@I2@", "@I3@"), ("@I1@", "@I3@"),
+    ]
+    assert all(e["frontier"] and e["anchor_distance"] == 1 for e in frontier)
+    assert report["histogram_by_generation"][1]["strong"] == 1
+    trend = report["trend"]
+    assert trend["latest"]["run_id"] == second["run_id"]
+    assert trend["previous"]["run_id"] == first["run_id"]
+    assert trend["latest"]["generations"] == 2
+    assert trend["delta"] == {"strong_or_moderate": 1, "anchors": 2}
+    assert "+1 strong or moderate links, +2 anchors" in report["markdown"]
 
 
 def test_avenue_only_sync_starts_a_research_brief(workflow):
@@ -240,7 +387,8 @@ def test_assertion_and_correction_lifecycle(workflow):
 
 
 @pytest.mark.parametrize(
-    "method", ["person_support", "verify_tree", "sync_tasks", "research_brief"],
+    "method",
+    ["person_support", "verify_tree", "confidence_report", "sync_tasks", "research_brief"],
 )
 def test_unknown_person_reports_lookup_error(workflow, method):
     with pytest.raises(LookupError, match="Candidates:.*John Smith"):

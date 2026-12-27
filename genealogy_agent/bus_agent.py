@@ -142,6 +142,7 @@ class GenealogyAgent(BaseAgent):
         entry_points=(
             WelcomeEntryPoint("research_brief", "Start a research session for a person."),
             WelcomeEntryPoint("verify_tree", "Assess which relationships need stronger evidence."),
+            WelcomeEntryPoint("confidence_report", "See confidence, anchors, and progress."),
             WelcomeEntryPoint("task_list", "Find open research tasks to pick up."),
             WelcomeEntryPoint("research_avenues", "Find evidence gaps and records to search next."),
         ),
@@ -199,13 +200,18 @@ class GenealogyAgent(BaseAgent):
                 limit=_LIMIT,
                 record=_boolean(True, "Save the verification run to the overlay."),
             )),
+            ("confidence_report", "Show confidence, anchors, and recorded trends.", dict(
+                **_PERSON,
+                generations=_integer(30, "Maximum generations back when a root is specified."),
+            )),
             ("person_support", "Show evidence, relationship scores, and tasks for a person.",
              _PERSON),
             ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
                 **_PERSON,
                 generations=_GENERATIONS,
                 limit=_integer(200, "Maximum research leads to process."),
-                include_verifier=_boolean(True, "Include weak or conflicting relationships."),
+                include_verifier=_boolean(True, "Include relationship verification tasks."),
+                grades=_list("Verification grades to queue; omit to include all grades."),
             )),
             ("task_list", "List research tasks by status, person, kind, or origin.", dict(
                 **_TREE,
@@ -295,7 +301,9 @@ class GenealogyAgent(BaseAgent):
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register",
         }
-        long_running = {"verify_tree", "tasks_sync", "external_lookup"}
+        long_running = {
+            "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
+        }
         skills = []
         for name, description, parameters in specs:
             metadata: dict = {"read_only": name not in mutating}
@@ -471,32 +479,17 @@ class GenealogyAgent(BaseAgent):
         return {"summary": "\n".join(lines), **counts}
 
     @handler("research_avenues")
-    @_threaded
-    def research_avenues(self, args: dict) -> dict:
-        from genealogy_agent.research_avenues import ResearchPlanner
-
-        name = _get_text(args, "name")
-        xref = _get_text(args, "xref")
-        generations = _get_integer(args, "generations", 12)
-        limit = _get_integer(args, "limit", 25)
-        output_format = _get_text(args, "format", "json")
-        if output_format not in ("json", "markdown"):
-            raise ValueError("format must be 'json' or 'markdown'.")
-        kinds = _get_list(args, "kinds")
-        tree = self._select_tree(_get_text(args, "tree"))
-        root = resolve_person(tree, name, xref) if (name or xref) else None
-        planner = ResearchPlanner(tree)
-        avenues = planner.avenues(
-            root_xref=root.xref if root else "", generations=generations, kinds=kinds, limit=limit,
+    async def research_avenues(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.research_avenues,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 12),
+            limit=_get_integer(args, "limit", 25),
+            kinds=_get_list(args, "kinds"),
+            format=_get_text(args, "format", "json"),
         )
-        result = {
-            "root": root.full_name if root else None,
-            "count": len(avenues),
-            "avenues": [avenue.to_dict() for avenue in avenues],
-        }
-        if output_format == "markdown":
-            result["markdown"] = planner.report(avenues)
-        return result
 
     @handler("forest_list")
     @_threaded
@@ -534,6 +527,16 @@ class GenealogyAgent(BaseAgent):
             record=_get_boolean(args, "record", True),
         )
 
+    @handler("confidence_report")
+    async def confidence_report(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.confidence_report,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 30),
+        )
+
     @handler("person_support")
     async def person_support(self, args: dict) -> dict:
         workflow = await self._workflow(args)
@@ -551,6 +554,7 @@ class GenealogyAgent(BaseAgent):
             generations=_get_integer(args, "generations", 12),
             limit=_get_integer(args, "limit", 200),
             include_verifier=_get_boolean(args, "include_verifier", True),
+            grades=_get_list(args, "grades"),
         )
 
     @handler("task_list")

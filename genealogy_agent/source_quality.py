@@ -20,6 +20,11 @@ _RULES = tuple(
          r"\b(?:ancestry family trees?|(?:public |private )?member trees?|genealogie\s*online|"
          r"wikitree|geni(?:\.com)?|familysearch(?:\.org)?(?:'s)? family tree|"
          r"oneworldtree|family tree (?:index|collection))\b"),
+        ("scholarly_genealogy", "Scholarly genealogical publication", "scholarly",
+         r"\b(?:the american genealogist|tag|nehgr|"
+         r"new england historical and genealogical register|the genealogist|"
+         r"royal ancestry|plantagenet ancestry|magna carta ancestry|"
+         r"foundations? for medieval genealogy|medieval lands)\b"),
         ("cemetery_index", "Cemetery or memorial collection", "derivative",
          r"\b(?:find[ -]a[ -]grave|billion\s*graves|cemeter(?:y|ies)|funeral home|"
          r"grave(?:stone|yard)s?|burial index)\b"),
@@ -56,7 +61,7 @@ _RULES = tuple(
     )
 )
 _INDEX = re.compile(r"\b(?:index(?:es|ed)?|indices|transcriptions?|abstracts?|extracts?)\b", re.I)
-_WEIGHTS = {"original": 1.0, "derivative": 0.6, "authored": 0.15, "unknown": 0.3}
+_WEIGHTS = {"original": 1.0, "scholarly": 0.8, "derivative": 0.6, "authored": 0.15, "unknown": 0.3}
 _UNKNOWN = SourceClass("unknown", "unknown", _WEIGHTS["unknown"], "Unclassified source")
 
 

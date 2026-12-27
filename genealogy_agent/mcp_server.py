@@ -41,7 +41,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
         importer=None, *, workflow: ResearchWorkflow | None = None, **kwargs
     ):
         super().__init__(**kwargs)
-        self.add_guide("genealogy_guide", "genealogy research workflow, evidence standards, and tree tools")
+        self.add_guide(
+            "genealogy_guide", "genealogy research workflow, evidence standards, and tree tools",
+        )
         self.tree = tree
         self.feedback_store = feedback_store
         self.heuristic_pool = heuristic_pool
@@ -119,8 +121,8 @@ class GenealogyMCPServer(KhonliangMCPServer):
         if has_workflow:
             wf.extend([
                 "5. Start a session: `research_brief` or `person_support`; run `verify_tree` "
-                "to prioritize weak or conflicting relationships. Use `snapshot_register` "
-                "to record the source GEDCOM.",
+                "to prioritize weak or conflicting relationships. Use `confidence_report` to see "
+                "anchors, frontier links, and trends. Use `snapshot_register` to save the export.",
                 "6. Plan work: `tasks_sync` turns research leads into tasks, `task_list` "
                 "shows open work, and `task_update` records progress.",
                 "7. Gather and review: `external_lookup` finds leads (see topic=integrations); "
@@ -157,8 +159,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
             tools.append(forest_line + ".")
         if has_workflow:
             tools.append(
-                "RESEARCH WORKFLOW: verify_tree, person_support, tasks_sync, task_list, "
-                "task_update, evidence_add, evidence_search, external_lookup, assertion_add, "
+                "RESEARCH WORKFLOW: verify_tree, confidence_report, person_support, tasks_sync, "
+                "task_list, task_update, evidence_add, evidence_search, external_lookup, "
+                "assertion_add, "
                 "assertion_update, correction_add, corrections_list, correction_update, "
                 "research_brief, snapshot_register."
             )
@@ -337,8 +340,16 @@ class GenealogyMCPServer(KhonliangMCPServer):
             from genealogy_agent.research_avenues import render_avenues
 
             try:
-                return render_avenues(tree, name, generations, kinds, limit, format)
-            except ValueError as exc:
+                if self.workflow is None:
+                    return render_avenues(tree, name, generations, kinds, limit, format)
+                selected = [kind.strip() for kind in kinds.split(",") if kind.strip()]
+                result = self.workflow.research_avenues(
+                    name=name, generations=generations, kinds=selected or None, limit=limit,
+                    format=format,
+                )
+                return (result["markdown"] if format == "markdown" else
+                        json.dumps(result["avenues"], indent=2, ensure_ascii=False))
+            except (LookupError, ValueError) as exc:
                 return str(exc)
 
         @app.resource("tree://summary")
@@ -354,7 +365,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         if feedback_store:
             @app.tool()
             def feedback_stats() -> str:
-                """Get interaction and feedback statistics (total interactions, ratings breakdown)."""
+                """Get total interactions and a breakdown of feedback ratings."""
                 stats = feedback_store.get_stats()
                 return json.dumps(stats, indent=2, default=str)
 
@@ -439,6 +450,15 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return scores["markdown"] if format == "markdown" else json_result(scores)
 
         @workflow_tool
+        def confidence_report(
+            name: str = "", xref: str = "", generations: int = 30, format: str = "markdown",
+        ) -> str:
+            """Review grade counts by generation, anchors, frontier links, and recent trends."""
+            validate_format(format)
+            report = self.workflow.confidence_report(name=name, xref=xref, generations=generations)
+            return report["markdown"] if format == "markdown" else json_result(report)
+
+        @workflow_tool
         def person_support(name: str = "", xref: str = "", format: str = "json") -> str:
             """Review a person's support, relationships, and overlay as JSON or a Markdown brief."""
             validate_format(format)
@@ -447,11 +467,16 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return json_result(self.workflow.person_support(name=name, xref=xref))
 
         @workflow_tool
-        def tasks_sync(name: str = "", generations: int = 12, limit: int = 200) -> str:
-            """Create or refresh research tasks from research avenues and low-scoring edges."""
-            return json_result(
-                self.workflow.sync_tasks(name=name, generations=generations, limit=limit)
-            )
+        def tasks_sync(
+            name: str = "", generations: int = 12, limit: int = 200, grades: str = "",
+        ) -> str:
+            """Queue research avenues and relationship checks, least confident first.
+
+            grades: comma-separated conflicted, doubtful, weak, moderate, strong (empty for all).
+            """
+            return json_result(self.workflow.sync_tasks(
+                name=name, generations=generations, limit=limit, grades=csv(grades) or None,
+            ))
 
         @workflow_tool
         def task_list(
@@ -574,10 +599,11 @@ class GenealogyMCPServer(KhonliangMCPServer):
         if cross_matcher and forest:
             @app.tool()
             def match_scan(tree_a: str, tree_b: str, min_score: float = 0.6) -> str:
-                """Run heuristic cross-matching between two trees to find potential person matches."""
+                """Use heuristics to find potential person matches between two trees."""
                 candidates = cross_matcher.scan(tree_a, tree_b, min_score=min_score)
                 if not candidates:
-                    return f"No matches found between '{tree_a}' and '{tree_b}' above {min_score:.0%}."
+                    return (f"No matches found between '{tree_a}' and '{tree_b}' "
+                            f"above {min_score:.0%}.")
                 lines = [f"Found {len(candidates)} match candidates:"]
                 for c in candidates[:20]:
                     lines.append(f"  {c.display}")
@@ -585,7 +611,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
 
             @app.tool()
             def match_confirm(xref_a: str, xref_b: str) -> str:
-                """Confirm a match between two qualified xrefs (e.g., 'toll:@I1@'), storing as same_as triple."""
+                """Confirm a match between qualified xrefs as a same_as triple."""
                 ts = self.triple_store
                 if not ts:
                     return "Triple store not configured."
@@ -599,7 +625,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         if importer and forest:
             @app.tool()
             def import_gedcom(path: str, name: str = "") -> str:
-                """Import a GEDCOM file with sanity checking. Returns import status and any issues found."""
+                """Check and import a GEDCOM file, returning the status and any issues."""
                 result = importer.import_file(path, name=name or None)
                 if self.workflow is not None and result.status != "rejected":
                     imported = self.workflow.for_tree(
