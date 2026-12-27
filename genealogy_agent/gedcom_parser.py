@@ -32,6 +32,12 @@ def parse_year(date_str: str) -> Optional[int]:
     return int(match.group()) if match else None
 
 
+_NON_EVENT_TAGS = frozenset({
+    "NAME", "NICK", "SEX", "SOUR", "NOTE", "OBJE", "FAMS", "FAMC", "CHAN",
+    "RIN", "REFN", "_UID", "RFN", "AFN", "SUBM", "ALIA",
+})
+
+
 @dataclass
 class Event:
     """The direct fields of a dated or placed individual event or fact."""
@@ -528,9 +534,7 @@ class GedcomTree:
                 name = None
                 if event is not None and (event.date or event.place):
                     person.events.append(event)
-                event = (
-                    None if tag in {"NAME", "SOUR", "NOTE", "OBJE", "FAMS", "FAMC"} else Event(tag)
-                )
+                event = None if tag in _NON_EVENT_TAGS else Event(tag)
                 note_open = False
                 if tag == "NAME":
                     # Parse name: "Given /Surname/"

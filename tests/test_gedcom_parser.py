@@ -23,6 +23,8 @@ def test_event_history_and_aliases_preserve_existing_profile_fields(tmp_path):
         "1 DEAT\n2 DATE 1880\n2 PLAC Indiana\n"
         "1 BURI\n2 DATE 1881\n2 PLAC Green Cemetery\n"
         "1 SOUR @S1@\n2 DATE 1890\n"
+        "1 CHAN\n2 DATE 14 MAR 2019\n"
+        "1 _MILT\n2 DATE 1861\n2 PLAC Ohio\n"
         "0 TRLR\n",
         encoding="utf-8",
     )
@@ -46,6 +48,7 @@ def test_event_history_and_aliases_preserve_existing_profile_fields(tmp_path):
         Event("OCCU", place="Indiana"),
         Event("DEAT", date="1880", place="Indiana"),
         Event("BURI", date="1881", place="Green Cemetery"),
+        Event("_MILT", date="1861", place="Ohio"),
     ]
 
 
