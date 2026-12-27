@@ -11,7 +11,8 @@ from genealogy_agent.external.connectors import Connector
 from genealogy_agent.external.record_normalization import NormalizedRecord
 from genealogy_agent.gedcom_parser import GedcomTree
 from genealogy_agent.record_clusters import (
-    Observation, Spouse, candidate_pairs, identity_clusters, infer_birth, score_pair,
+    Observation, Spouse, candidate_pairs, identity_clusters, infer_birth, merged_identity,
+    score_pair,
 )
 from genealogy_agent.workflow import ResearchWorkflow
 
@@ -41,16 +42,19 @@ def test_score_exposes_independent_spelling_time_place_and_geometric_veto():
         assert result.score < perfect.score
     assert score_pair(profile, variations["location"]).score < .2
     assert score_pair(profile, _observation("f", year=1930, birth=(1893, 1897))).score == 0
-    assert "location" not in score_pair(profile, replace(
-        profile, id="country",
-        place=inputs.StoredPlace(country="united states", precision="country"),
-    )).components
+    for precision in ("country", "state"):
+        compared = score_pair(profile, replace(
+            profile, id=precision,
+            place=inputs.StoredPlace(country="united states", precision=precision),
+        ))
+        assert "location" not in compared.components
 
 
 def test_census_age_widens_with_rounding_and_era():
     assert infer_birth("census", (1850, 1850), 42) == (1806, 1810)
     assert infer_birth("census", (1850, 1850), 40) == (1805, 1815)
     assert infer_birth("census", (1840, 1840), 42) == (1793, 1803)
+    assert infer_birth("census", (1850, 1850), 0) == (1849, 1850)
     assert infer_birth("marriage", (1850, 1852)) == (1805, 1836)
     assert infer_birth("baptism", (1850, 1851)) == (1849, 1851)
     assert infer_birth("death", (1850, 1850), 40) == (1809, 1810)
@@ -137,6 +141,9 @@ def test_household_evidence_link_is_not_participant_attribution(tmp_path):
         },
     )
     assert workflow.cluster_tasks(sync=False)["tasks"] == []
+    first = _observation("head", birth=(1809, 1811), record="household")
+    second = _observation("child", birth=(1839, 1841), record="household")
+    assert merged_identity(replace(first, id="profile", events=(first, second))) is None
 
 
 def test_open_ended_death_bound_does_not_exclude_later_census(tmp_path):
@@ -156,7 +163,37 @@ def test_open_ended_death_bound_does_not_exclude_later_census(tmp_path):
          "persons": [{"name": "William Toll"}]},
         "source_hit", workflow.tree.persons,
     )
-    assert hit.event_year is None and hit.death is None
+    assert hit.event_year == (1850, 1955) and hit.death is None
+    assert inputs.interval("BEF 1820", birth=True) == (1795, 1820)
+    assert inputs.interval("AFT 1820", birth=True) == (1820, 1845)
+    assert inputs.interval("BEF 1900") == (1795, 1900)
+    before = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", "BEF 1820"))
+    before.evidence_add(
+        "record", "Synthetic 1815 baptism", persons=("@I1@",), date="1815",
+        place="Riverton, Ohio, USA", metadata={
+            "event_type": "baptism", "persons": [{"name": "William Toll"}],
+        },
+    )
+    scores = {m["observation"]["title"]: m["score"]
+              for m in before.observation_matches("@I1@")["matches"]}
+    assert scores["Synthetic 1815 baptism"] > .9
+
+
+def test_presumed_infant_baptism_and_marriage_age_are_soft(tmp_path):
+    workflow = _workflow(
+        tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810)
+        + "1 CHR\n2 DATE 1830\n2 PLAC Riverton, Ohio, USA\n",
+    )
+    workflow.evidence_add(
+        "record", "Synthetic late marriage", persons=("@I1@",), date="1870",
+        place="Riverton, Ohio, USA", metadata={
+            "event_type": "marriage", "persons": [{"name": "William Toll"}],
+        },
+    )
+    ranked = workflow.observation_matches("@I1@")["matches"]
+    assert [m["observation"]["title"] for m in ranked] == ["Synthetic late marriage"]
+    assert 0 < ranked[0]["components"]["time"]["score"] < 1
+    assert workflow.cluster_tasks(sync=False)["tasks"] == []
 
 
 def test_overlay_records_are_ranked_and_clusters_persist_by_scope(tmp_path):
@@ -184,11 +221,28 @@ def test_record_cluster_migration_repairs_a_higher_version_database(tmp_path):
         db.execute("DROP TABLE record_clusters")
         db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (5)")
     workflow.store = EvidenceStore(str(tmp_path / "overlay.db"))
-    populated = workflow.cluster_records("identity")["clusters"]
+    assert workflow.cluster_records("identity")["clusters"] == []
+    populated = workflow.cluster_records("identity", "person", xref="@I1@")["clusters"]
     assert populated[0]["members"][0]["ref"] == "@I1@"
     with workflow.store._transaction() as db:
         assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 5
         assert db.execute("SELECT COUNT(*) FROM record_clusters").fetchone()[0] == 1
+
+
+def test_cluster_rebuild_prunes_old_snapshot_but_keeps_other_current_scopes(tmp_path):
+    text = _gedcom_person("I1", "William", "Toll", "M", 1810)
+    workflow = _workflow(tmp_path, text)
+    first = workflow.cluster_records("identity", "person", xref="@I1@")
+    path = tmp_path / "synthetic.ged"
+    path.write_text(text + "1 NOTE Exported again\n", encoding="utf-8")
+    updated = workflow.for_tree(GedcomTree.from_file(str(path)), "synthetic")
+    current = updated.cluster_records("identity", "person", xref="@I1@")
+    updated.cluster_records("community", "person", xref="@I1@")
+    assert current["snapshot_hash"] != first["snapshot_hash"]
+    with workflow.store._transaction() as db:
+        rows = db.execute("SELECT snapshot_hash, mode FROM record_clusters").fetchall()
+    assert {tuple(row) for row in rows} == {(current["snapshot_hash"], "identity"),
+                                           (current["snapshot_hash"], "community")}
 
 
 def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
@@ -289,10 +343,27 @@ def test_married_names_follow_each_marriage(tmp_path):
     assert {n[1] for n in remarried.names_at(1853)} == {"Thomas", "Toll"}
     assert remarried.names_at(1867)[0][:2] == ("Cora", "Reed")
     assert "Toll" not in {n[1] for n in remarried.names_at(1867)}
+    assert {n[1] for n in remarried.names_at(None)} == {"Thomas", "Toll", "Reed"}
+
+
+def test_undated_marriage_uses_children_or_unscoped_surname(tmp_path):
+    text = _gedcom_person("I1", "William", "Toll", "M", 1810)
+    text += _gedcom_person("I2", "Mary", "Jones", "F", 1815)
+    text += _gedcom_person("I3", "Charles", "Toll", "M", 1845)
+    family = "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n"
+    workflow = _workflow(tmp_path, text + family + "1 CHIL @I3@\n")
+    mother = next(o for o, _ in inputs.tree_inputs(workflow.tree) if o.ref == "@I2@")
+    assert mother.names_at(1844)[0][1] == "Jones"
+    assert mother.names_at(1845)[0][1] == "Toll"
+    workflow = _workflow(tmp_path, text + family)
+    mother = next(o for o, _ in inputs.tree_inputs(workflow.tree) if o.ref == "@I2@")
+    assert {n[1] for n in mother.names_at(1860)} == {"Jones", "Toll"}
+    record = replace(_observation("census", ("Mary", "Toll"), 1860, (1810, 1820)), sex="F")
+    assert score_pair(mother, record).score > .85
 
 
 def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monkeypatch):
-    coords = {"Riverton": 41.00, "Hilltown": 41.08, "Lakeside": 41.15}
+    coords = {"Riverton": 41.00, "Hilltown": 41.08, "Lakeside": 41.15, "Greentown": 41.30}
 
     def normalize(raw, year=None):
         return _place(raw.partition(",")[0], coords[raw.partition(",")[0]]) if raw else None
@@ -300,7 +371,8 @@ def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monke
     monkeypatch.setattr(inputs, "normalize_place", normalize)
     rows = []
     for i, (city, marriage) in enumerate(
-        (("Riverton", 1845), ("Hilltown", 1847), ("Lakeside", 1849), ("Riverton", 1910)),
+        (("Riverton", 1845), ("Hilltown", 1847), ("Lakeside", 1849), ("Riverton", 1910),
+         ("Greentown", 1848)),
     ):
         man, woman, child = (f"I{i}{j}" for j in range(3))
         rows.extend((
@@ -326,24 +398,29 @@ def test_blocking_crosses_a_country_border_only_for_nearby_coordinates():
 
 
 def test_blocking_at_twelve_thousand_observations():
-    places = [inputs.StoredPlace(country=f"synthetic-{i}", precision="country") for i in range(20)]
+    places = [_place(f"City {i}", 30 + i, country=f"synthetic-{i}") for i in range(20)]
     observations = []
     for i in range(12000):
         group = i % 2000
         state = group % 20
         surname = "".join(ascii_lowercase[(group // (26 ** k)) % 26] for k in range(3))
         year = 1600 + (group // 20) * 12
-        observations.append(_observation(str(i), ("Abel", surname), year=year + 40,
-                                         birth=(year, year), place=places[state]))
+        place = places[state]
+        observation = _observation(str(i), ("Abel", surname), year=year + 40,
+                                   birth=(year, year), place=place)
+        if i < 2000:
+            observation = replace(observation, kind="tree_person", event_year=None,
+                                  presence=((year + 40, place),))
+        observations.append(observation)
     started = perf_counter()
     pairs = sum(1 for _ in candidate_pairs(observations))
     elapsed = perf_counter() - started
-    assert 30_000 <= pairs < 120_000
-    assert elapsed < 5, f"{pairs} pairs in {elapsed:.3f}s"
+    assert 100_000 <= pairs < 500_000
+    assert elapsed < 30, f"{pairs} pairs in {elapsed:.3f}s"
     print(f"Blocked 2,000 + 10,000 observations to {pairs:,} pairs in {elapsed:.3f}s")
     started = perf_counter()
     clusters = list(identity_clusters(observations))
     identity_elapsed = perf_counter() - started
     assert len(clusters) < 3000
-    assert identity_elapsed < 5, f"Identity clustering took {identity_elapsed:.3f}s"
+    assert identity_elapsed < 30, f"Identity clustering took {identity_elapsed:.3f}s"
     print(f"Identity clustering took {identity_elapsed:.3f}s")

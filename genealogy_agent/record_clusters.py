@@ -61,27 +61,37 @@ class Observation:
     title: str = ""
     url: str = ""
     associates: tuple[Name, ...] = ()
+    birth_is_hard: bool = True
 
     @property
     def year(self):
-        return midpoint(self.event_year)
+        if self.event_year and self.event_year[1] - self.event_year[0] <= 20:
+            return midpoint(self.event_year)
+        return None
 
     def names_at(self, year):
-        if not self.names or self.sex != "F" or year is None:
+        if not self.names or self.sex != "F" or not self.spouses:
             return self.names
-        dated = [s for s in self.spouses if s.marriage_years and s.married_surname]
-        if not dated:
-            return self.names
+        given, maiden, role = self.names[0]
+        spouses = [s for s in self.spouses if s.married_surname]
+        if year is None:
+            return tuple(dict.fromkeys((*self.names, *((given, s.married_surname, role)
+                                                      for s in spouses))))
+        dated = [s for s in spouses if s.marriage_years]
         current = max((s for s in dated if s.marriage_years[0] <= year),
                       key=lambda s: s.marriage_years[0], default=None)
-        given, maiden, role = self.names[0]
-        other_married_names = {s.married_surname.casefold() for s in dated if s is not current}
-        aliases = tuple(n for n in self.names[1:] if n[1].casefold() not in other_married_names)
+        unscoped = {s.married_surname for s in spouses if not s.marriage_years}
+        excluded = {s.married_surname.casefold() for s in dated}
+        excluded.difference_update(s.casefold() for s in unscoped)
+        if current:
+            excluded.discard(current.married_surname.casefold())
+        aliases = tuple(n for n in self.names[1:] if n[1].casefold() not in excluded)
+        forms = (self.names[0], *aliases, *((given, s, role) for s in sorted(unscoped)))
         if current is None:
-            return self.names[:1] + aliases
+            return tuple(dict.fromkeys(forms))
         # Maiden names can also be written explicitly after marriage; retain as a variant.
         surname = current.married_surname
-        return tuple(dict.fromkeys(((given, surname, role), self.names[0], *aliases,
+        return tuple(dict.fromkeys(((given, surname, role), *forms,
                                    *((g, surname, r) for g, s, r in aliases if s == maiden))))
 
     def near(self, year):
@@ -124,7 +134,7 @@ def infer_birth(event_type, years, age=None, *, rounded=False):
         return years
     if age is not None:
         if event_type == "census":
-            slack = 5 if lo < 1850 or rounded or age % 5 == 0 else 2
+            slack = 1 if age == 0 else 5 if lo < 1850 or rounded or age % 5 == 0 else 2
             return lo - age - slack, hi - max(0, age - slack)
         return lo - age - 1, hi - age
     if event_type == "marriage":
@@ -146,7 +156,7 @@ def cannot_link(a, b, excluded=frozenset()):
     for event, person in ((a, b), (b, a)):
         if not event.event_year:
             continue
-        if (person.implied_birth and event.event_type != "birth"
+        if (person.birth_is_hard and person.implied_birth and event.event_type != "birth"
                 and event.event_year[1] < person.implied_birth[0]):
             return "event before the possible birth"
         if (person.death and event.event_year[0] > person.death[1]
@@ -154,7 +164,8 @@ def cannot_link(a, b, excluded=frozenset()):
             return "event after the known death"
     # Aggregate profiles do not have a single event date; use lifespan extrema.
     for event, person in ((a, b), (b, a)):
-        if event.implied_birth and person.death and event.implied_birth[0] > person.death[1]:
+        if (event.birth_is_hard and event.implied_birth and person.death
+                and event.implied_birth[0] > person.death[1]):
             return "birth after the known death"
         if person.death and any(
             row.event_year and row.event_year[0] > person.death[1]
@@ -162,7 +173,7 @@ def cannot_link(a, b, excluded=frozenset()):
             for row in event.events
         ):
             return "profile event after the known death"
-        if person.implied_birth and any(
+        if person.birth_is_hard and person.implied_birth and any(
             row.event_year and row.event_type != "birth"
             and row.event_year[1] < person.implied_birth[0]
             for row in event.events
@@ -408,24 +419,32 @@ def _split_profile(events, a, b, edge, reason, threshold):
             "reason": reason}
 
 
+def _precise_birth(observation):
+    years = observation.implied_birth
+    return observation.birth_is_hard and years and years[1] - years[0] <= 12
+
+
 def merged_identity(profile, *, threshold=DEFAULT_THRESHOLD):
     """Evidence partitions require two informative events, not merely two places."""
-    informative = [e for e in profile.events if e.implied_birth and e.year is not None
-                   and e.implied_birth[1] - e.implied_birth[0] <= 12]
+    informative = [e for e in profile.events if e.year is not None and (
+        _precise_birth(e) or (e.event_type in {"census", "residence"} and _coords(e.place))
+    )]
     for i, a in enumerate(informative):
         for b in informative[i + 1:]:
-            edge = score_pair(a, b)
-            gap = interval_gap(a.implied_birth, b.implied_birth)
-            if gap >= 12 and (edge.blocked or edge.score < threshold):
-                return _split_profile(profile.events, a, b, edge,
-                                      "incompatible implied birth ranges", threshold)
-            if (a.place and b.place and _coords(a.place) and _coords(b.place)
-                    and abs(a.year - b.year) <= 1 and inputs.km(a.place, b.place) > 500
+            if a.record and a.record == b.record:
+                continue
+            if (_precise_birth(a) and _precise_birth(b)
+                    and interval_gap(a.implied_birth, b.implied_birth) >= 12):
+                edge = score_pair(a, b)
+                if edge.blocked or edge.score < threshold:
+                    return _split_profile(profile.events, a, b, edge,
+                                          "incompatible implied birth ranges", threshold)
+            if (a.event_type in {"census", "residence"} and b.event_type == a.event_type
+                    and _coords(a.place) and _coords(b.place) and abs(a.year - b.year) <= 1
+                    and inputs.km(a.place, b.place) > 500
                     and not any(min(a.year, b.year) <= m <= max(a.year, b.year)
-                                for m in profile.moves)
-                    and a.event_type in {"census", "residence"}
-                    and b.event_type == a.event_type):
-                return _split_profile(profile.events, a, b, edge,
+                                for m in profile.moves)):
+                return _split_profile(profile.events, a, b, score_pair(a, b),
                                       "conflicting dated residences", threshold)
     return None
 
@@ -559,17 +578,23 @@ class _Communities:
                                                            max(year, other_year))})
 
     def walk(self, root, max_hops):
-        costs = {}
-        pending = [(0, root)]
+        seen = set()
+        reached = set()
+        pending = [(0, False, root)]
         while pending:
-            cost, ref = heappop(pending)
-            if ref in costs:
+            hops, used_radius, ref = heappop(pending)
+            state = ref, used_radius
+            if state in seen:
                 continue
-            costs[ref] = cost
-            for other, (hops, _) in self.edges[ref].items():
-                if other not in costs and cost + hops <= max_hops:
-                    heappush(pending, (cost + hops, other))
-        return costs
+            seen.add(state)
+            reached.add(ref)
+            for other, (cost, edge) in self.edges[ref].items():
+                nearby = edge["kind"] == "neighborhood"
+                if hops + cost <= max_hops and not (used_radius and nearby):
+                    next_state = other, used_radius or nearby
+                    if next_state not in seen:
+                        heappush(pending, (hops + cost, next_state[1], other))
+        return reached
 
     def seeds(self, xref):
         return self.partner_units[xref] or self.birth_units[xref]
@@ -730,12 +755,9 @@ class RecordClustering:
         )
         focus = graph.seeds(xref) if xref else set(graph.units)
         seen = set()
-        same_neighborhood = set()
         desired = inputs.name_blocks("", surname) if surname else None
         selected = []
         for root in sorted(focus):
-            if root in same_neighborhood:
-                continue
             unit = graph.units[root]
             if desired is not None and not any(
                 desired & inputs.name_blocks("", self.tree.persons[p].surname)
@@ -746,7 +768,6 @@ class RecordClustering:
                                  for _, p in unit.presence):
                 continue
             paths = graph.walk(root, affinal_hops)
-            same_neighborhood.update(ref for ref, cost in paths.items() if not cost)
             identity = frozenset(paths)
             if identity not in seen:
                 seen.add(identity)
@@ -764,6 +785,7 @@ class RecordClustering:
                              self.workflow.task_list(limit=None), radius=0, start=None, end=None)
         related = graph.people_paths(xref, graph.units)
         groups = []
+        line_members = []
         for line in lines:
             junction = line["junction"]
             person = junction["ancestor_xref"]
@@ -774,14 +796,18 @@ class RecordClustering:
             refs = {ref for x in lineage for ref in graph.seeds(x) | graph.birth_units[x]}
             members = {member for ref in refs for member in graph.units[ref].persons
                        if self.tree.persons[member].surname.casefold() in variants} | lineage
-            group = graph.payload(dict.fromkeys(refs), xref=xref)
+            line_members.append((line, person, surname, refs, members))
+        matching = self._observation_scores(
+            {member for _, _, _, _, members in line_members for member in members},
+            minimum=DEFAULT_THRESHOLD,
+        )
+        for line, person, surname, refs, members in line_members:
+            group = graph.payload(refs, xref=xref)
             group["surnames"] = sorted({self.tree.persons[m].surname for m in members})
             group["surname_variants"] = graph._variants(set(group["surnames"]), members)
             group["open_tasks"] = [t for t in graph.tasks if t["person_xref"] in members]
-            group["fragments"] = graph.fragments(
-                members, self._observation_scores(members, minimum=DEFAULT_THRESHOLD), related,
-            )
-            groups.append({"surname": surname, "junction": junction,
+            group["fragments"] = graph.fragments(members, matching, related)
+            groups.append({"surname": surname, "junction": line["junction"],
                            "oldest_proven_generation": line["oldest_proven_generation"],
                            "line_search_keys": line["search_keys"], "group": group,
                            "path": related.get(person, ())})
@@ -804,7 +830,8 @@ class RecordClustering:
                 continue
             select.add(o.id)
         return [c for c in identity_clusters(obs, threshold=threshold, excluded=self.excluded)
-                if any(member["id"] in select for member in c["members"])]
+                if (xref or len(c["members"]) > 1)
+                and any(member["id"] in select for member in c["members"])]
 
     def cluster_records(self, mode, scope, *, xref, surname, place, start, end, threshold,
                         radius_km):

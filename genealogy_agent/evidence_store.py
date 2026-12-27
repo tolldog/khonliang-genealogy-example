@@ -302,7 +302,7 @@ class EvidenceStore(SourceStorage):
         with self._transaction(write=True) as db:
             db.execute("""
                 DELETE FROM record_clusters
-                WHERE tree = ? AND snapshot_hash = ? AND mode = ? AND scope_key = ?
+                WHERE tree = ? AND (snapshot_hash <> ? OR (mode = ? AND scope_key = ?))
             """, (tree, snapshot_hash, mode, scope_key))
             for cluster in clusters:
                 cluster["id"] = db.execute("""
