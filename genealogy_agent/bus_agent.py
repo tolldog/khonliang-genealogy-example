@@ -1,6 +1,7 @@
 """Expose local GEDCOM queries and research planning on the khonliang bus."""
 
 import asyncio
+import functools
 import os
 from pathlib import Path
 
@@ -35,6 +36,19 @@ def _required_id(description: str) -> dict:
 
 def _boolean(default: bool, description: str) -> dict:
     return {"type": "boolean", "description": description, "default": default}
+
+
+def _threaded(fn):
+    """Run a synchronous handler body in a worker thread.
+
+    Tree and planner work can take seconds on large trees; running it on the event loop
+    starves the bus websocket keepalive and the agent gets disconnected under load.
+    """
+    @functools.wraps(fn)
+    async def wrapper(self, args: dict) -> dict:
+        return await asyncio.to_thread(fn, self, args)
+
+    return wrapper
 
 
 def _get_text(args: dict, key: str, default: str = "") -> str:
@@ -359,12 +373,14 @@ class GenealogyAgent(BaseAgent):
         ]
 
     @handler("tree_summary")
-    async def tree_summary(self, args: dict) -> dict:
+    @_threaded
+    def tree_summary(self, args: dict) -> dict:
         tree = self._select_tree(_get_text(args, "tree"))
         return {"summary": tree.get_summary(), **_counts(tree)}
 
     @handler("tree_search")
-    async def tree_search(self, args: dict) -> dict:
+    @_threaded
+    def tree_search(self, args: dict) -> dict:
         query = _get_text(args, "query")
         if not query:
             raise ValueError("Provide a non-empty search query.")
@@ -374,12 +390,14 @@ class GenealogyAgent(BaseAgent):
         return {"count": len(people), "people": people}
 
     @handler("tree_person")
-    async def tree_person(self, args: dict) -> dict:
+    @_threaded
+    def tree_person(self, args: dict) -> dict:
         tree, person = self._select_person(args)
         return person_card(tree, person)
 
     @handler("tree_ancestors")
-    async def tree_ancestors(self, args: dict) -> dict:
+    @_threaded
+    def tree_ancestors(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 4)
         tree, person = self._select_person(args)
         if hasattr(tree, "get_ancestor_generations"):
@@ -392,21 +410,24 @@ class GenealogyAgent(BaseAgent):
         return {"root": person.full_name, "ancestors": ancestors}
 
     @handler("tree_descendants")
-    async def tree_descendants(self, args: dict) -> dict:
+    @_threaded
+    def tree_descendants(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 3)
         tree, person = self._select_person(args)
         descendants = tree.get_descendants(person.xref, generations)
         return {"root": person.full_name, "descendants": [p.to_dict() for p in descendants]}
 
     @handler("tree_migration")
-    async def tree_migration(self, args: dict) -> dict:
+    @_threaded
+    def tree_migration(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 10)
         tree, person = self._select_person(args)
         timeline = migration_timeline(tree, person, generations)
         return {"root": person.full_name, "timeline": timeline}
 
     @handler("tree_gaps")
-    async def tree_gaps(self, args: dict) -> dict:
+    @_threaded
+    def tree_gaps(self, args: dict) -> dict:
         name = _get_text(args, "name")
         tree = self._select_tree(_get_text(args, "tree"))
         analyzer = TreeAnalyzer(tree)
@@ -439,7 +460,8 @@ class GenealogyAgent(BaseAgent):
         return {"summary": "\n".join(lines), **counts}
 
     @handler("research_avenues")
-    async def research_avenues(self, args: dict) -> dict:
+    @_threaded
+    def research_avenues(self, args: dict) -> dict:
         from genealogy_agent.research_avenues import ResearchPlanner
 
         name = _get_text(args, "name")
@@ -466,7 +488,8 @@ class GenealogyAgent(BaseAgent):
         return result
 
     @handler("forest_list")
-    async def forest_list(self, args: dict) -> dict:
+    @_threaded
+    def forest_list(self, args: dict) -> dict:
         trees = self._list_trees(_get_text(args, "tree"))
         return {"count": len(trees), "trees": trees}
 
