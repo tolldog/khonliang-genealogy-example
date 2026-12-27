@@ -1,0 +1,397 @@
+"""Translate GEDCOM and overlay records into the clustering input vocabulary."""
+
+import json
+import re
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib import import_module
+from math import asin, cos, radians, sin, sqrt
+
+from .names import dm_soundex, given_equivalents, name_match, soundex_codes, usable_name_part
+from .surname_lines import lines_for as _lines_for
+from .verification import _jurisdiction, _place_parts
+
+
+def _optional(module):
+    name = f"{__package__}.{module}"
+    try:
+        return import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            raise
+        return None
+
+
+_places = _optional("places")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredPlace:
+    place_id: str = ""
+    country: str = ""
+    state: str = ""
+    county: str = ""
+    city: str = ""
+    precision: str = ""
+    lat: float | None = None
+    lon: float | None = None
+    radius_km: float | None = None
+    match_confidence: float | None = None
+    coord_basis: str = ""
+
+
+def _country(country):
+    key = country.strip().casefold()
+    return {"usa": "united states", "us": "united states", "gb": "united kingdom",
+            "uk": "united kingdom", "ca": "canada"}.get(key, key)
+
+
+def place_label(place):
+    if place is None:
+        return ""
+    return ", ".join(filter(None, (place.city, place.county, place.state, place.country)))
+
+
+@contextmanager
+def place_reader(store):
+    """Use the place index's gazetteer without changing overlay state."""
+    gazetteer = _optional("gazetteer") if _places is not None else None
+    if gazetteer is None or not getattr(store, "gazetteer", None):
+        yield normalize_place
+        return
+    with gazetteer.Gazetteer(store.gazetteer) as geo:
+        @lru_cache(32768)
+        def normalized(raw, *, year=None):
+            if not raw:
+                return None
+            key = _places.place_with_hints(raw)
+            result = geo.resolve(key)
+            return StoredPlace(
+                country=_country(key.country or result.country),
+                state=key.admin1 or result.admin1, county=key.admin2 or result.admin2,
+                city=key.locality, precision=_places.precision(key), lat=result.lat,
+                lon=result.lon, radius_km=result.radius_km,
+                match_confidence=result.match_confidence, coord_basis=result.coord_basis,
+            )
+
+        yield normalized
+
+
+@lru_cache(32768)
+def normalize_place(raw, hint_country=None, hint_state=None, year=None):
+    if not raw:
+        return None
+    if _places is not None:
+        key = _places.place_with_hints(raw, hint_country, hint_state)
+        return StoredPlace(country=_country(key.country), state=key.admin1, county=key.admin2,
+                           city=key.locality, precision=_places.precision(key))
+    parts = _place_parts(raw)
+    if not parts:
+        return None
+    country, state = _jurisdiction(parts)
+    country = _country(country or hint_country or "")
+    if not country and parts[-1] in {"canada", "england", "scotland", "united kingdom",
+                                     "ireland", "germany", "france", "australia"}:
+        country = parts[-1]
+    rest = parts[:-1] if country and _country(parts[-1]) == country else parts
+    if state and rest and rest[-1] == state:
+        rest = rest[:-1]
+    locality = rest[-2:]
+    if not country and not state:
+        # Unresolved text can be displayed but cannot satisfy geographic blocking by itself.
+        return StoredPlace(city=", ".join(parts), precision="unknown")
+    if not state and len(rest) >= 2:
+        state = rest[-1]
+        locality = rest[:-1][-2:]
+    state = state or hint_state or ""
+    city = locality[0] if locality else ""
+    county = locality[1] if len(locality) == 2 else ""
+    precision = "city" if city else "state" if state else "country"
+    return StoredPlace(raw.casefold(), country, state, county, city, precision)
+
+
+def locatable(place):
+    return place is not None and place.precision not in {"country", "unknown", ""}
+
+
+def km(a, b):
+    dlat, dlon = radians(b.lat - a.lat), radians(b.lon - a.lon)
+    chord = sin(dlat / 2) ** 2 + cos(radians(a.lat)) * cos(radians(b.lat)) * sin(dlon / 2) ** 2
+    return 12742 * asin(sqrt(min(1, chord)))
+
+
+def place_proximity(a, b, years_apart):
+    if _places is not None:
+        def convert(p):
+            return _places.StoredPlace(
+                country=p.country, admin1=p.state, admin2=p.county, locality=p.city,
+                precision=p.precision, lat=p.lat, lon=p.lon, radius_km=p.radius_km or 0,
+                coord_basis=p.coord_basis,
+            )
+        return _places.place_proximity(convert(a), convert(b), years_apart=years_apart)
+    if a.lat is not None and b.lat is not None and a.lon is not None and b.lon is not None:
+        gap = max(0, km(a, b) - (a.radius_km or 0) - (b.radius_km or 0))
+        return (1 + gap / (30 + min(years_apart, 30) * 3)) ** -1.5
+    for name, miss in (("country", .03), ("state", .13), ("county", .38), ("city", .67)):
+        x, y = getattr(a, name), getattr(b, name)
+        if x and y and x.casefold() != y.casefold():
+            return miss
+    return 1.0
+
+
+@lru_cache(65536)
+def compare_names(a, b, sex_a, sex_b):
+    return name_match(*a, *b, a_sex=sex_a or None, b_sex=sex_b or None)
+
+
+@lru_cache(65536)
+def name_blocks(given, surname):
+    stripped = re.sub(r"[^\w]", "", usable_name_part(surname))
+    if not stripped:
+        return frozenset()
+    phonetic = {f"s:{code}" for code in soundex_codes(surname)} | {
+        f"d:{code}" for code in dm_soundex(surname)
+    }
+    given_keys = given_equivalents(given)
+    typos = {stripped, *(stripped[:i] + stripped[i+1:] for i in range(len(stripped)))} - {""}
+    return frozenset(phonetic | {f"t:{g}:{s}" for g in given_keys for s in typos})
+
+
+_YEAR = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_TAGS = {"birt": "birth", "chr": "baptism", "bapm": "baptism", "christening": "baptism",
+         "deat": "death", "buri": "burial", "cens": "census", "resi": "residence",
+         "marr": "marriage", "emig": "migration", "immi": "migration", "prob": "probate",
+         "immigration": "migration", "emigration": "migration", "relocation": "migration"}
+_RELATIONS = {"wife": "spouse", "husband": "spouse", "son": "child", "daughter": "child",
+              "father": "parent", "mother": "parent"}
+_OTHERS = {"witness", "sponsor", "officiant", "author", "creator", "publisher"}
+
+
+def interval(raw):
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw, raw
+    if isinstance(raw, (list, tuple)) and len(raw) == 2 and all(type(y) is int for y in raw):
+        return min(raw), max(raw)
+    if not isinstance(raw, str):
+        return None
+    years = [int(y) for y in _YEAR.findall(raw)]
+    if not years:
+        return None
+    qualifier = raw.split()[0].upper()
+    if len(years) == 1 and qualifier in {"ABT", "CAL", "EST", "CIRCA", "CA"}:
+        return years[0] - 2, years[0] + 2
+    return min(years), max(years)
+
+
+def _age(raw):
+    if type(raw) is int:
+        return raw if 0 <= raw <= 120 else None
+    match = re.match(r"\s*[<>~]?\s*(\d{1,3})(?!\d)\s*(y|m|d)?", str(raw or ""), re.I)
+    if match is None:
+        return None
+    value = int(match[1])
+    if value > 120:
+        return None
+    return 0 if (match[2] or "").lower() in {"m", "d"} else value
+
+
+def _sex(raw):
+    return {"f": "F", "female": "F", "m": "M", "male": "M"}.get(str(raw).lower(), "")
+
+
+def _event_type(tag):
+    tag = str(tag or "").strip().casefold()
+    return _TAGS.get(tag, tag)
+
+
+def _name(raw):
+    if isinstance(raw, str):
+        raw = {"name": raw}
+    given, surname = raw.get("given", ""), raw.get("surname", "")
+    text = str(raw.get("name") or "").strip()
+    if text and not (given or surname):
+        if "/" in text:
+            given, surname, *_ = text.split("/")
+        elif "," in text:
+            surname, given = text.split(",", 1)
+        else:
+            parts = text.rsplit(None, 1)
+            given, surname = ("", parts[0]) if len(parts) == 1 else parts
+    return str(given or "").strip(), str(surname or "").strip(), str(raw.get("role") or "subject")
+
+
+def _family_people(family):
+    return tuple(x for x in (family.husband, family.wife, *family.children) if x)
+
+
+def tree_inputs(tree, normalize=normalize_place):
+    from .record_clusters import Observation, Spouse, infer_birth, midpoint
+
+    rows = defaultdict(list)
+    for family in tree.families.values():
+        for xref in _family_people(family):
+            rows[xref].append(family)
+    excluded = set()
+    for person in tree.persons.values():
+        xref = person.xref
+        names = ((person.given_name, person.surname, "subject"),
+                 *((g, s, "alias") for g, s in person.aliases))
+        relatives = []
+        spouses = []
+        marital_events = []
+        for family in rows[xref]:
+            if xref in (family.husband, family.wife):
+                other = family.wife if xref == family.husband else family.husband
+                spouse = tree.persons.get(other)
+                marriage = interval(family.marriage_date)
+                if marriage or family.marriage_place:
+                    marital_events.append(("marriage", marriage, family.marriage_place, None))
+                children = tuple(("child", child.given_name, child.surname,
+                                  interval(child.birth_date)) for child in
+                                 (tree.persons.get(c) for c in family.children) if child)
+                if spouse:
+                    end = min((y for y in (spouse.death_year, person.death_year,
+                                          midpoint(interval(family.divorce_date))) if y),
+                              default=None)
+                    surnames = person.surname if person.sex == "M" else spouse.surname
+                    spouses.append(Spouse(spouse.given_name, surnames, spouse.surname,
+                                          interval(spouse.birth_date), marriage, end, children,
+                                          spouse.surname if person.sex == "F" else ""))
+                else:
+                    relatives.extend(children)
+            else:
+                for other in (family.husband, family.wife):
+                    parent = tree.persons.get(other)
+                    if parent:
+                        relatives.append(
+                            ("parent", parent.given_name, parent.surname,
+                             interval(parent.birth_date)),
+                        )
+            excluded.update((xref, other) for other in _family_people(family) if other != xref)
+        base = dict(kind="tree_person", names=names, sex=_sex(person.sex), ref=xref,
+                    source="GEDCOM", relatives=tuple(relatives), spouses=tuple(spouses),
+                    xrefs=(xref,))
+        tagged = [(_event_type(e.type or e.tag), interval(e.date), e.place, _age(e.age))
+                  for e in person.events]
+        if not tagged:
+            tagged = [(kind, interval(date), place, None) for kind, date, place in (
+                ("birth", person.birth_date, person.birth_place),
+                ("death", person.death_date, person.death_place),
+                ("burial", "", person.burial_place),
+                *(("residence", r.date or r.year, r.place) for r in person.residences),
+            ) if date or place]
+        tagged += marital_events
+        death = interval(person.death_date)
+        birth = interval(person.birth_date)
+        events = []
+        presence = []
+        moves = []
+        for i, (kind, years, raw, age) in enumerate(tagged):
+            year = midpoint(years)
+            place = normalize(raw, year=year)
+            events.append(Observation(f"{xref}:{i}", **base, event_type=kind,
+                                      implied_birth=infer_birth(kind, years, age),
+                                      event_year=years, place=place))
+            if place and year:
+                presence.append((year, place))
+            if year and kind == "migration":
+                moves.append(year)
+        if not birth:
+            estimates = [e.implied_birth for e in events if e.implied_birth]
+            birth = min(estimates, key=lambda pair: pair[1] - pair[0], default=None)
+        place = next((e.place for e in events if e.event_type == "birth" and e.place), None)
+        if place is None and presence:
+            place = min(presence, key=lambda pair: pair[0])[1]
+        yield Observation(xref, **base, implied_birth=birth, death=death, place=place,
+                          presence=tuple(sorted(presence, key=lambda pair: pair[0])),
+                          events=tuple(events), moves=tuple(sorted(set(moves)))), excluded
+
+
+def _json(raw, empty):
+    return json.loads(raw) if isinstance(raw, str) and raw else raw or empty
+
+
+def _record_place(row, year, normalize):
+    if not row.get("country") and row.get("lat") is None:
+        return normalize(row.get("place"), year=year)
+    defaults = StoredPlace()
+    return StoredPlace(**{k: row.get(k) if row.get(k) is not None else getattr(defaults, k)
+                         for k in StoredPlace.__dataclass_fields__} | {
+        "country": _country(row.get("country") or ""),
+    })
+
+
+def record_inputs(row, kind, people, normalize=normalize_place):
+    from .record_clusters import Observation, Spouse, infer_birth, midpoint
+
+    metadata = _json(row.get("metadata") or row.get("raw"), {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    row = metadata | {k: v for k, v in row.items() if v is not None and v != ""}
+    event = _event_type(row.get("event_type") or row.get("kind"))
+    years = interval(row.get("event_year") or row.get("date")) or interval(row.get("year"))
+    year = midpoint(years)
+    place = _record_place(row, year, normalize)
+    links = tuple(x for x in row.get("xrefs", ()) if x in people)
+    participants = _json(row.get("persons") or row.get("names"), [])
+    if not isinstance(participants, list):
+        participants = []
+    participants = [p if isinstance(p, dict) else {"name": p} for p in participants]
+    if not participants and any(row.get(key) for key in ("name", "given", "surname")):
+        participants = [row]
+    ref = f"{kind}:{row['id']}"
+    source = row.get("source") or row.get("system") or "overlay"
+    others = tuple(n for p in participants
+                   if (n := _name(p))[2].casefold() in {"witness", "sponsor"})
+    details = {"title": row.get("title", ""), "url": row.get("url", ""), "associates": others}
+    if not participants and kind == "evidence":
+        # A link is useful attribution; it is not an independent transcription of the name.
+        yield Observation(f"{ref}:0", kind, (), event_year=years, place=place,
+                          source=source, ref=ref, event_type=event, xrefs=links, **details)
+    for i, raw in enumerate(participants):
+        given, last, role = _name(raw)
+        role = role.casefold()
+        if role in _OTHERS or not (given or last):
+            continue
+        birth = interval(raw.get("implied_birth") or raw.get("birth")) or infer_birth(
+            event, years, _age(raw.get("age", row.get("age"))),
+            rounded=bool(raw.get("rounded_age")),
+        )
+        if birth is None and years:
+            birth = years[0] - 105, years[1]
+        relative_rows = [*_json(row.get("relatives"), []), *_json(raw.get("relatives"), [])]
+        if role in {"subject", "head", "principal"}:
+            relative_rows.extend(p for p in participants if p is not raw
+                                 and str(p.get("role", "")).casefold() in _RELATIONS)
+        if role in {"wife", "husband", "spouse"}:
+            relative_rows.extend(
+                p | {"role": "spouse"} for p in participants
+                if p is not raw and p.get("role") in {"subject", "head", "principal"}
+            )
+        relatives = []
+        spouses = []
+        for relative in relative_rows:
+            rg, rs, rel = _name(relative)
+            rel = _RELATIONS.get(rel.casefold(), rel.casefold())
+            b = interval(relative.get("implied_birth") or relative.get("birth")) or infer_birth(
+                event, years, _age(relative.get("age")),
+            )
+            if rel == "spouse":
+                spouses.append(Spouse(rg, rs, relative.get("maiden_surname", ""), b,
+                                      interval(relative.get("marriage_years")),
+                                      midpoint(interval(relative.get("end_year")))))
+            elif rel and (rg or rs):
+                relatives.append((rel, rg, rs, b))
+        aliases = tuple(_name(alias) for alias in raw.get("aliases", ()))
+        xrefs = (raw["xref"],) if raw.get("xref") in people else links
+        yield Observation(f"{ref}:{i}", kind, ((given, last, role), *aliases),
+                          _sex(raw.get("sex")), birth, years, place, tuple(relatives),
+                          source, ref,
+                          tuple(spouses), years if event == "death" else None, ref, event,
+                          xrefs=xrefs, **details)
+
+
+def lines_for(tree, xref, *, max_generations, overlay):
+    return _lines_for(tree, xref, max_generations=max_generations, overlay=overlay)

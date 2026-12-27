@@ -664,6 +664,42 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return json_result(self.workflow.person_support(name=name, xref=xref))
 
         @workflow_tool
+        def cluster_records(
+            mode: str, scope: str = "all", xref: str = "", surname: str = "", place: str = "",
+            start: int | None = None, end: int | None = None, threshold: float | None = None,
+            radius_km: float = 25,
+        ) -> str:
+            """Build identity or community research clusters for a tree snapshot."""
+            return json_result(self.workflow.cluster_records(
+                mode, scope, xref, surname, place, start, end, threshold, radius_km=radius_km,
+            ))
+
+        @workflow_tool
+        def observation_matches(xref: str, limit: int = 25) -> str:
+            """Rank source and overlay observations against this person's profile."""
+            return json_result(self.workflow.observation_matches(xref, limit))
+
+        @workflow_tool
+        def cluster_tasks(sync: bool = True) -> str:
+            """Find duplicate profiles and possible merged identities; optionally queue tasks."""
+            return json_result(self.workflow.cluster_tasks(sync))
+
+        @workflow_tool
+        def family_groups(
+            xref: str = "", surname: str = "", affinal_hops: int = 2,
+            start: int | None = None, end: int | None = None, radius_km: float = 25,
+        ) -> str:
+            """Find local and marriage-linked families, candidate records and FAN search keys."""
+            return json_result(self.workflow.family_groups(
+                xref, surname, affinal_hops, start, end, radius_km=radius_km,
+            ))
+
+        @workflow_tool
+        def ancestral_groups(xref: str, max_generations: int = 12) -> str:
+            """Show ancestral surname groups, junctions, and candidate extensions for a person."""
+            return json_result(self.workflow.ancestral_groups(xref, max_generations))
+
+        @workflow_tool
         def tasks_sync(
             name: str = "", generations: int = 12, limit: int = 200, grades: str = "",
             kin_place_gap_limit: int = 150,
