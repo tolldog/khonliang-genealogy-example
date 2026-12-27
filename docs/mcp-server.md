@@ -43,6 +43,8 @@ python -m genealogy_agent.mcp_server --transport http --port 8080
 | `tree_context` | `name: str` | Raw LLM context (what the agent sees for this person) |
 | `tree_gaps` | `name: str = ""` | Gap analysis and research opportunities |
 | `research_avenues` | `name = "", generations = 12, kinds = "", limit = 25, format = "markdown"` | Prioritized [research leads](research-avenues.md) with record sets and search queries |
+| `surname_lines` | `name = "", xref = "", generations = 12` | [Paternal lines](name-matching.md) with observed surnames, locations, decades, and search keys |
+| `lines_for` | `xref`, `max_generations = 12` | Paternal lines feeding a person's ancestry, with junction generation, ahnentafel number, and side |
 
 ## Research workflow tools
 
@@ -61,7 +63,7 @@ Use `genealogy_guide` with `topic="workflow"` for the research loop or `topic="i
 | `evidence_add` | `kind, title, persons = "", url = "", system = "manual", external_id = "", date = "", place = "", text = "", snippet = ""` | Save evidence and link it to one or more GEDCOM person xrefs. |
 | `evidence_search` | `query = "", person = "", system = "", kind = "", limit = 30` | Search or filter saved evidence. |
 | `external_lookup` | `system, name = "", xref = "", query = "", limit = 10, attach = false` | Find manual `links`, WikiTree profiles (`wikitree`), Library of Congress newspapers (`loc`), or National Archives catalog entries (`nara`, when configured). |
-| `assertion_add` | `subject, predicate, obj, confidence, evidence_ids = "", note = ""` | Record a research claim and its supporting evidence. |
+| `assertion_add` | `subject, predicate, obj, confidence, evidence_ids = "", note = ""` | Record a claim; `name_variant` takes a recorded surname and requires source evidence IDs. |
 | `assertion_update` | `assertion_id, status, note = ""` | Update a claim's review status. |
 | `correction_add` | `person_xref, field, current, proposed, rationale, evidence_ids = ""` | Add a proposed correction to the Ancestry worklist. |
 | `corrections_list` | `status = "open"` | Review the correction worklist. |

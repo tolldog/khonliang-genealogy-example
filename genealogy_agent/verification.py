@@ -33,7 +33,6 @@ The era standard limits high grades when corroboration is insufficient.
 """
 
 import re
-import unicodedata
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -44,6 +43,7 @@ from typing import Iterable, Optional
 
 from .gedcom_parser import Citation, Family, GedcomTree, Person, parse_year
 from .external.links import parse_apid
+from .names import fold, name_part, surname_match
 from .overlay import SUPPORTED, ResearchAssertion, VerificationOverlay
 from .source_quality import SourceClass, classify_source
 
@@ -112,14 +112,9 @@ _US = "united states"
 _US_ALIASES = frozenset({"us", "u s", "usa", "u s a", _US, "united states of america"})
 
 
-def _fold(text: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKD", text.casefold())
-                   if not unicodedata.combining(c))
-
-
 def _place_parts(place: str) -> tuple[str, ...]:
     parts = [part for raw in place.split(",")
-             if (part := " ".join(re.sub(r"\bcounty\b|[^\w\s]", " ", _fold(raw)).split()))]
+             if (part := " ".join(re.sub(r"\bcounty\b|[^\w\s]", " ", fold(raw)).split()))]
     if not parts:
         return ()
     if parts[-1] in _US_ALIASES:
@@ -138,17 +133,6 @@ def _jurisdiction(parts: tuple[str, ...]) -> tuple[str, str]:
     country = parts[-1] if len(parts) > 1 or parts[-1] == _US else ""
     region = parts[-2] if country == _US and len(parts) > 1 else ""
     return country, region if region in _STATE_NAMES else ""
-
-
-def _one_edit(a: str, b: str) -> bool:
-    if len(a) > len(b):
-        a, b = b, a
-    if len(a) == len(b):
-        return sum(x != y for x, y in zip(a, b)) == 1
-    if len(b) - len(a) > 1:
-        return False
-    mismatch = next((i for i, x in enumerate(a) if x != b[i]), len(a))
-    return a[mismatch:] == b[mismatch + 1:]
 
 
 class _Evidence:
@@ -424,15 +408,17 @@ class TreeVerifier:
                               f"{cname} confirm these dates, or do they name a different {role}?")
 
         self._place_evidence(evidence, parent, child, born, died, birth)
-        if father:
-            ps, cs = ("".join(c for c in _fold(s) if c.isalnum())
-                      for s in (parent.surname, child.surname))
-            if ps and cs:
-                value = 1.0 if ps == cs else 0.45 if _one_edit(ps, cs) else -0.55
-                detail = f"Recorded surnames: {parent.surname}, {child.surname}."
-                evidence.add("surname", value, detail,
-                             f"Does a birth, baptism, or adoption record explain the surname "
-                             f"difference between {pname} and {cname}?" if value < 1 else "")
+        if father and name_part(parent.surname) and name_part(child.surname):
+            variants = self.overlay.name_variants if self.overlay else {}
+            match = surname_match(
+                parent.surname, child.surname, a_variants=variants.get(parent.xref, ()),
+                b_variants=variants.get(child.xref, ()),
+            )
+            value = 1.0 if match.kind == "exact" else 0.45 if match.score >= .7 else -0.55
+            detail = f"Recorded surnames: {parent.surname}, {child.surname}."
+            evidence.add("surname", value, detail,
+                         f"Does a birth, baptism, or adoption record explain the surname "
+                         f"difference between {pname} and {cname}?" if value < 1 else "")
         if family and birth is not None:
             sibling_years = [year for xref in self._children[family.xref] if xref != child.xref
                              and (year := self.tree.persons[xref].birth_year) is not None]

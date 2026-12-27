@@ -9,6 +9,7 @@ from threading import Lock
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
 from genealogy_agent.config import load_config
+from genealogy_agent.evidence_store import _PREDICATES
 from genealogy_agent.forest import TreeForest, load_forest_from_config
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.queries import migration_timeline, person_card, resolve_person
@@ -39,14 +40,20 @@ def _boolean(default: bool, description: str) -> dict:
     return {"type": "boolean", "description": description, "default": default}
 
 
-def _threaded(fn):
+def _threaded(fn=None, *, workflow=False):
     """Run a synchronous handler body in a worker thread.
 
     Tree and planner work can take seconds on large trees; running it on the event loop
     starves the bus websocket keepalive and the agent gets disconnected under load.
     """
+    if fn is None:
+        return functools.partial(_threaded, workflow=workflow)
+
     @functools.wraps(fn)
     async def wrapper(self, args: dict) -> dict:
+        if workflow:
+            context = await self._workflow(args)
+            return await asyncio.to_thread(fn, self, args, context)
         return await asyncio.to_thread(fn, self, args)
 
     return wrapper
@@ -145,6 +152,7 @@ class GenealogyAgent(BaseAgent):
             WelcomeEntryPoint("confidence_report", "See confidence, anchors, and progress."),
             WelcomeEntryPoint("task_list", "Find open research tasks to pick up."),
             WelcomeEntryPoint("research_avenues", "Find evidence gaps and records to search next."),
+            WelcomeEntryPoint("surname_lines", "Find paternal surname lines and search keys."),
         ),
     )
 
@@ -185,11 +193,18 @@ class GenealogyAgent(BaseAgent):
                 generations=_integer(12, "Maximum generations back when a root is specified."),
                 kinds=_list(
                     "Filter by kind: conflict, immigrant, dead_end, census_gap, "
-                    "unsourced_vital, or missing_vital. Omit to include all kinds."
+                    "unsourced_vital, missing_vital, or surname_line. Omit to include all kinds."
                 ),
                 limit=_integer(25, "Maximum avenues to return."),
                 format=_text("Also include a Markdown report if requested.",
                              default="json", enum=["json", "markdown"]),
+            )),
+            ("surname_lines", "Trace paternal surname spellings and dead ends.", dict(
+                **_PERSON, generations=_GENERATIONS,
+            )),
+            ("lines_for", "Find paternal surname lines feeding one person's ancestry.", dict(
+                **_TREE, xref=_text("Person's GEDCOM xref.", required=True),
+                max_generations=_GENERATIONS,
             )),
             ("forest_list", "List configured trees and their record counts.", _TREE),
             ("reload", "Re-read GEDCOM files and register their snapshots.", _TREE),
@@ -274,7 +289,7 @@ class GenealogyAgent(BaseAgent):
             ("assertion_add", "Add a proposed claim about a person to the overlay.", dict(
                 **_TREE,
                 subject=_text("Subject's name or GEDCOM xref.", required=True),
-                predicate=_text("Assertion predicate.", required=True),
+                predicate=_text("Assertion predicate.", required=True, enum=sorted(_PREDICATES)),
                 obj=_text("Value of the claim.", required=True),
                 confidence={"type": "number", "description": "Confidence in the claim.",
                             "required": True},
@@ -317,7 +332,7 @@ class GenealogyAgent(BaseAgent):
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
-            "graph_clusters", "graph_anomalies",
+            "graph_clusters", "graph_anomalies", "surname_lines", "lines_for",
         }
         skills = []
         for name, description, parameters in specs:
@@ -504,6 +519,21 @@ class GenealogyAgent(BaseAgent):
             limit=_get_integer(args, "limit", 25),
             kinds=_get_list(args, "kinds"),
             format=_get_text(args, "format", "json"),
+        )
+
+    @handler("surname_lines")
+    @_threaded(workflow=True)
+    def surname_lines(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.surname_lines(
+            name=_get_text(args, "name"), xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 12),
+        )
+
+    @handler("lines_for")
+    @_threaded(workflow=True)
+    def lines_for(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.lines_for(
+            _get_text(args, "xref"), max_generations=_get_integer(args, "max_generations", 12),
         )
 
     @handler("forest_list")

@@ -79,6 +79,7 @@ def test_planner_ranks_and_explains_each_avenue(avenue_tree):
         ("conflict", "@Lydia@"), ("immigrant", "@Martin@"), ("dead_end", "@Miles@"),
         ("dead_end", "@Martin@"), ("census_gap", "@Lydia@"), ("census_gap", "@Martin@"),
         ("unsourced_vital", "@Lydia@"), ("missing_vital", "@Miles@"),
+        ("surname_line", "@Miles@"), ("surname_line", "@Martin@"),
     }
     assert {a.kind for a in results} == set(AVENUE_KINDS)
     assert len(keys) == len(set(keys))
@@ -102,7 +103,8 @@ def test_planner_ranks_and_explains_each_avenue(avenue_tree):
     assert {a.generation for a in planner.avenues()} == {None}
     report = planner.report(results, "Avenues for Ada")
     assert report.startswith("# Avenues for Ada\n\n| Kind | Count |")
-    assert "| Total | 8 |" in report and "## Census Gap" in report
+    assert "| Total | 10 |" in report
+    assert "## Census Gap" in report and "## Surname Line" in report
 
 
 def test_clean_scoped_ancestor_has_no_avenues():

@@ -12,7 +12,7 @@ _EVIDENCE_KINDS = frozenset({
 })
 _PREDICATES = frozenset({
     "child_of", "spouse_of", "birth_date", "birth_place", "death_date", "death_place",
-    "residence", "same_as", "external_id",
+    "residence", "same_as", "external_id", "name_variant",
 })
 _ASSERTION_STATUSES = frozenset({"proposed", "supported", "refuted", "confirmed", "needs_review"})
 _TASK_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "wontfix"})
@@ -326,6 +326,11 @@ class EvidenceStore:
                       evidence_ids=(), source="", note="", tree_name="") -> int:
         _validate(predicate, _PREDICATES, "assertion predicate")
         _validate(status, _ASSERTION_STATUSES, "assertion status")
+        if predicate == "name_variant":
+            obj = obj.strip()
+            evidence_ids = tuple(evidence_ids)
+            if not obj or not evidence_ids:
+                raise ValueError("name_variant requires a recorded surname and source evidence.")
         now = _now()
         with self._transaction(write=True) as db:
             assertion_id = db.execute("""
@@ -389,7 +394,7 @@ class EvidenceStore:
                 LEFT JOIN evidence AS e ON e.id = ae.evidence_id
                 WHERE a.tree_name = ? AND a.predicate IN (
                     'child_of', 'spouse_of', 'same_as', 'birth_date', 'birth_place',
-                    'death_date', 'death_place'
+                    'death_date', 'death_place', 'name_variant'
                 )
                 ORDER BY a.id DESC, e.id
             """, (tree_name,))

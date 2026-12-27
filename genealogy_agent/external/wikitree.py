@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from ..gedcom_parser import Person, parse_year
+from ..names import name_match
 from . import ExternalHit
 from .http import PoliteClient
 from .links import wikitree_url
@@ -11,7 +12,7 @@ from .links import wikitree_url
 WIKITREE_API = "https://api.wikitree.com/api.php"
 DEFAULT_FIELDS = (
     "Id,Name,FirstName,MiddleName,RealName,LastNameAtBirth,LastNameCurrent,"
-    "BirthDate,DeathDate,BirthLocation,DeathLocation,Father,Mother"
+    "BirthDate,DeathDate,BirthLocation,DeathLocation,Father,Mother,Gender"
 )
 
 
@@ -43,39 +44,37 @@ class WikiTreeClient:
         return self._request("searchPerson", **params).get("matches", [])
 
     @staticmethod
-    def compare_with_person(profile: dict, person: Person) -> dict:
-        return compare_with_person(profile, person)
+    def compare_with_person(profile: dict, person: Person, *, surname_variants=()) -> dict:
+        return compare_with_person(profile, person, surname_variants=surname_variants)
 
     @staticmethod
     def to_hits(profiles: Iterable[dict]) -> list[ExternalHit]:
         return to_hits(profiles)
 
 
-def _normalize(name: str) -> str:
-    return " ".join(name.casefold().split())
-
-
-def compare_with_person(profile: dict, person: Person) -> dict:
+def compare_with_person(profile: dict, person: Person, *, surname_variants=()) -> dict:
     """Flag visible agreements or conflicts, leaving unavailable comparisons unknown."""
     first = profile.get("FirstName") or ""
     middle = profile.get("MiddleName") or ""
     given_names = {
-        _normalize(name)
+        name
         for name in (first, f"{first} {middle}".strip(), profile.get("RealName"))
         if name
     }
     surnames = {
-        _normalize(name)
+        name
         for name in (profile.get("LastNameAtBirth"), profile.get("LastNameCurrent"))
         if name
     }
-    name_match = None
+    agreement = None
     if person.given_name and person.surname and given_names and surnames:
-        name_match = (
-            _normalize(person.given_name) in given_names and _normalize(person.surname) in surnames
+        agreement = any(
+            name_match(person.given_name, person.surname, given, surname, a_sex=person.sex,
+                       b_sex=profile.get("Gender"), a_variants=surname_variants).score >= .76
+            for given in given_names for surname in surnames
         )
 
-    result = {"name_match": name_match}
+    result = {"name_match": agreement}
     for event, local_year in (("Birth", person.birth_year), ("Death", person.death_year)):
         external_year = parse_year(profile.get(f"{event}Date") or "")
         result[f"{event.lower()}_year_match"] = (

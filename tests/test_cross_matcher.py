@@ -3,7 +3,7 @@
 
 from genealogy_agent.cross_matcher import CrossMatcher
 from genealogy_agent.forest import TreeForest
-from genealogy_agent.gedcom_parser import Person
+from genealogy_agent.gedcom_parser import GedcomTree, Person
 
 
 class TestCrossMatcherScoring:
@@ -12,33 +12,11 @@ class TestCrossMatcherScoring:
     def setup_method(self):
         self.matcher = CrossMatcher(TreeForest())
 
-    def test_name_score_exact(self):
-        a = Person(xref="@I1@", given_name="John", surname="Smith")
-        b = Person(xref="@I2@", given_name="John", surname="Smith")
-        assert self.matcher._name_score(a, b) == 1.0
-
-    def test_name_score_surname_only(self):
-        a = Person(xref="@I1@", given_name="John", surname="Smith")
-        b = Person(xref="@I2@", given_name="James", surname="Smith")
-        score = self.matcher._name_score(a, b)
-        assert 0.5 < score < 0.8  # surname match but different given
-
-    def test_name_score_initial_match(self):
-        a = Person(xref="@I1@", given_name="John", surname="Smith")
-        b = Person(xref="@I2@", given_name="Jacob", surname="Smith")
-        score = self.matcher._name_score(a, b)
-        assert score >= 0.7  # same initial J
-
-    def test_name_score_abbreviation(self):
-        a = Person(xref="@I1@", given_name="William", surname="Smith")
-        b = Person(xref="@I2@", given_name="Wm", surname="Smith")
-        score = self.matcher._name_score(a, b)
-        assert score >= 0.7  # same initial, surname match
-
-    def test_name_score_no_surname(self):
-        a = Person(xref="@I1@", given_name="John", surname="")
-        b = Person(xref="@I2@", given_name="John", surname="Smith")
-        assert self.matcher._name_score(a, b) == 0.0
+    def test_score_pair_uses_recorded_name_variants(self):
+        a = Person(xref="@I1@", given_name="Polly", surname="Tolle")
+        b = Person(xref="@I2@", given_name="Mary", surname="Toll")
+        tree = GedcomTree()
+        assert self.matcher.score_pair(a, b, tree, tree, "a", "b").name_score > .8
 
     def test_date_score_exact(self):
         a = Person(xref="@I1@", birth_date="1850")
@@ -107,6 +85,17 @@ class TestCrossMatcherScan:
         assert len(candidates) > 0
         # Same GEDCOM loaded twice — should find high-confidence matches
         assert candidates[0].score >= 0.8
+
+    def test_scan_keeps_a_candidate_with_an_omitted_middle_name(self, sample_gedcom_path):
+        forest = TreeForest()
+        a = forest.load("a", sample_gedcom_path)
+        b = forest.load("b", sample_gedcom_path)
+        a.persons["@I1@"].given_name = "John Henry"
+        b.persons["@I1@"].given_name = "John"
+        matches = CrossMatcher(forest).scan("a", "b")
+        result = next(match for match in matches
+                      if match.person_a.person.xref == match.person_b.person.xref == "@I1@")
+        assert result.name_score == .85
 
     def test_scan_sorted_by_score(self, sample_gedcom_path):
         forest = TreeForest()

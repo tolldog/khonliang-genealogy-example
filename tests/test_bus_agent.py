@@ -113,6 +113,16 @@ async def test_research_avenues_supports_filters_and_markdown(harness):
 
 
 @pytest.mark.asyncio
+async def test_surname_lines_stop_at_the_scoped_generation(harness):
+    result = await harness.call("surname_lines", {"xref": "@I5@", "generations": 1})
+    line = next(row for row in result["lines"] if row["oldest_xref"] == "@I3@")
+    assert [row["xref"] for row in line["generations"]] == ["@I3@", "@I5@"]
+    assert line["end"] == "generation_limit"
+    ancestry = await harness.call("lines_for", {"xref": "@I5@", "max_generations": 1})
+    assert [row["junction"]["side"] for row in ancestry["lines"]] == ["paternal", "maternal"]
+
+
+@pytest.mark.asyncio
 async def test_reloads_changed_gedcom(harness, sample_gedcom_path):
     initial = await harness.call("tree_summary")
     assert (initial["persons"], initial["families"], initial["sources"]) == (8, 3, 0)

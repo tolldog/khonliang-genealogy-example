@@ -356,6 +356,8 @@ def test_surname_distinguishes_exact_one_edit_and_different_names(verifier):
     assert signal(exact, "surname") == 1
     assert signal(variant, "surname") == 0.45
     assert exact.score > variant.score > different.score
+    assert signal(different, "surname") == -0.55
+    assert all(item.name != "surname" for item in score("?").signals)
 
 
 @pytest.mark.parametrize("birth,expected", [(1845, 1), (1847, -0.45), (1863, -1)])

@@ -118,11 +118,11 @@ def cmd_search(query: str) -> str:
 
 def cmd_list(surname: str) -> str:
     """List all persons with a surname, one per line."""
+    from genealogy_agent.names import fold
+
     tree = _get_tree()
-    results = [
-        p for p in tree.persons.values()
-        if surname.lower() in p.surname.lower()
-    ]
+    query = fold(surname)
+    results = [p for p in tree.persons.values() if query in fold(p.surname)]
     results.sort(key=lambda p: p.birth_date or "9999")
     return "\n".join(p.display for p in results)
 

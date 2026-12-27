@@ -145,6 +145,21 @@ def test_assertion_status_and_external_id_export(store):
     assert store.assertions_for(subject="@I1@", status="confirmed") == [confirmed]
 
 
+def test_name_variant_requires_a_spelling_and_linked_evidence(store):
+    with pytest.raises(ValueError, match="requires a recorded surname and source evidence"):
+        store.add_assertion("@I1@", "name_variant", "Smithe", confidence=.9)
+
+    proof = store.add_evidence("record", "Synthetic baptism")
+    with pytest.raises(ValueError, match="requires a recorded surname and source evidence"):
+        store.add_assertion("@I1@", "name_variant", "   ", confidence=.9, evidence_ids=[proof])
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_assertion(
+            "@I1@", "name_variant", "Smithe", confidence=.9, evidence_ids=[proof + 1],
+        )
+    assert store.assertions_for(subject="@I1@", predicate="name_variant") == []
+
+
 def test_bulk_task_sync_rolls_back_all_changes_if_any_task_cannot_be_written(store):
     old_id = store.upsert_task(
         "graph:old", "kin_place_gap", "@I1@", "Old lead", priority=0.4, tree_name="sample",

@@ -18,6 +18,7 @@ from .gedcom_parser import GedcomTree, Person
 from .graph_clusters import TreeGraph
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
+from .surname_lines import lines_for, surname_lines
 from .verification import EdgeScore, TreeVerifier
 
 
@@ -232,10 +233,11 @@ class ResearchWorkflow:
             raise ValueError("format must be 'json' or 'markdown'.")
         root = self._optional_person(name, xref)
         root_xref = root.xref if root else ""
-        confidence = self._confidence(root_xref, generations)[1] if limit else None
+        verifier = self._verifier() if limit else None
+        confidence = self._confidence(root_xref, generations, verifier)[1] if limit else None
         avenues = self.planner.avenues(
             root_xref=root_xref, generations=generations, kinds=kinds, limit=limit,
-            confidence=confidence,
+            confidence=confidence, overlay=verifier.overlay if verifier else None,
         )
         result = {
             "root": root.full_name if root else None, "count": len(avenues),
@@ -246,6 +248,21 @@ class ResearchWorkflow:
                 avenues, title=f"Research avenues: {root.full_name}" if root else "",
             )
         return result
+
+    def surname_lines(self, name="", xref="", generations=12) -> dict:
+        root = self._optional_person(name, xref)
+        lines = surname_lines(
+            self.tree, root=root, generations=generations,
+            overlay=self.store.verification_overlay(self.tree_name),
+        )
+        return {"root": root.full_name if root else None, "count": len(lines), "lines": lines}
+
+    def lines_for(self, xref: str, max_generations: int = 12) -> dict:
+        lines = lines_for(
+            self.tree, xref, max_generations=max_generations,
+            overlay=self.store.verification_overlay(self.tree_name),
+        )
+        return {"xref": xref, "count": len(lines), "lines": lines}
 
     def _graph(self) -> TreeGraph:
         return TreeGraph(self.tree, self.store.verification_overlay(self.tree_name))
@@ -364,6 +381,7 @@ class ResearchWorkflow:
         scores, confidence = self._confidence(root_xref, generations, verifier)
         avenues = self.planner.avenues(
             root_xref=root_xref, generations=generations, limit=None, confidence=confidence,
+            overlay=verifier.overlay,
         )
         candidates = {
             key: _TaskCandidate(
@@ -569,6 +587,14 @@ class ResearchWorkflow:
                         first, last = person.given_name, person.surname
                     profiles = client.search_person(first, last, birth, death)
                     hits = wikitree.to_hits(profiles)[:limit]
+                    if person and hits:
+                        variants = self.store.verification_overlay(self.tree_name).name_variants
+                        aliases = variants.get(person.xref, ())
+                        for hit in hits:
+                            match = wikitree.compare_with_person(
+                                hit.metadata, person, surname_variants=aliases,
+                            )
+                            hit.metadata = {**hit.metadata, "comparison": match}
                 elif system == "loc":
                     if birth is not None and death is not None and birth > death:
                         birth, death = death, birth

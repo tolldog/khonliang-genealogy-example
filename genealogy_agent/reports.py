@@ -17,6 +17,7 @@ from typing import Optional
 from khonliang.knowledge.store import KnowledgeStore, Tier
 
 from genealogy_agent.gedcom_parser import GedcomTree
+from genealogy_agent.names import fold
 
 logger = logging.getLogger(__name__)
 
@@ -278,7 +279,7 @@ class ReportBuilder:
             for entry in self.store.get_by_tier(Tier.DERIVED):
                 # Extract names from entry titles
                 for person in self.tree.persons.values():
-                    if person.full_name.lower() in entry.title.lower():
+                    if fold(person.full_name) in fold(entry.title):
                         researched.add(person.xref)
 
             coverage = len(researched) / total_persons * 100 if total_persons else 0

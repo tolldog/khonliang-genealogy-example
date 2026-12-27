@@ -21,7 +21,7 @@ writes, and an empty optional filter means no restriction.
 | `evidence` | Source material such as records, articles, catalog entries, or notes, including links, excerpts, and metadata. |
 | `evidence_persons` | Links evidence to one or more tree-qualified person keys, each with a role. |
 | `evidence_fts` | Optional full-text index over evidence titles, snippets, and text. |
-| `assertions` | Claims about a person, including sourced relationships, life events, and external IDs. |
+| `assertions` | Claims about a person, including relationships, life events, external IDs, and sourced `name_variant` spellings. |
 | `assertion_evidence` | Evidence supporting the review of an assertion. |
 | `score_runs` | Verification run label, time, and optional export snapshot. |
 | `edge_scores` | Relationship scores with their signals and research questions for each run. |

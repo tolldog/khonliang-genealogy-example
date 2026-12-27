@@ -17,16 +17,19 @@ ancestor, then GEDCOM xref and kind order. Conflicts outrank every other kind.
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional
 
 from genealogy_agent.confidence import ConfidenceMap, location_order, verification_priority
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.overlay import VerificationOverlay
+from genealogy_agent.surname_lines import surname_lines
 
 AVENUE_KINDS = (
     "conflict", "immigrant", "dead_end", "census_gap", "unsourced_vital", "missing_vital",
+    "surname_line",
 )
 
 _US_STATES = (
@@ -280,7 +283,7 @@ class ResearchPlanner:
     def avenues(
         self, root_name: str = "", root_xref: str = "", generations: int = 12,
         kinds: Optional[Iterable[str]] = None, limit: int | None = 50, *,
-        confidence: ConfidenceMap | None = None,
+        confidence: ConfidenceMap | None = None, overlay: VerificationOverlay | None = None,
     ) -> List[Avenue]:
         """Plan work for direct ancestors of a root, or for the whole tree."""
         chosen = set(AVENUE_KINDS if kinds is None else kinds)
@@ -315,8 +318,39 @@ class ResearchPlanner:
                 avenue = check(evidence, generation)
                 if avenue:
                     result.append(avenue)
+        if "surname_line" in chosen:
+            result.extend(self._surname_avenues(root, generations, overlay))
         result.sort(key=lambda avenue: self._order(avenue, confidence))
         return result if limit is None else result[:limit]
+
+    def _surname_avenues(self, root, generations, overlay):
+        dead_ends = defaultdict(list)
+        for line in surname_lines(self.tree, root=root, generations=generations, overlay=overlay):
+            if line["dead_end"]:
+                dead_ends[line["oldest_xref"]].append(line)
+        for xref, lines in dead_ends.items():
+            person = self.tree.persons[xref]
+            queries = {}
+            for line in lines:
+                keys = line["search_keys"]
+                dates = "–".join(f"{decade}s" for decade in dict.fromkeys(keys["decade_window"]))
+                place = (keys["places"] or [""])[0]
+                repeating = " ".join(keys["recurring_given_names"])
+                for key in keys["combined_affinal_keys"]:
+                    period = "–".join(map(str, dict.fromkeys(key["period"])))
+                    pair = f'"{key["line_surname"]}" "{key["affinal_surname"]}"'
+                    query = " ".join(filter(None, (pair, key["place"], period)))
+                    queries[query + " (wills OR deeds OR witnesses)"] = None
+                for surname in keys["surnames"]:
+                    query = " ".join(filter(None, (f'"{surname}"', place, dates, repeating)))
+                    queries[query + " surname genealogy"] = None
+            yield self._avenue(
+                _Evidence.from_person(person), lines[0]["root_generation"] if root else None,
+                "surname_line", .70, f"Trace the paternal line of {person.full_name}",
+                "No father is recorded. Search surname collections using observed spellings.",
+                ["One-name studies", "Y-DNA surname projects", "Compiled paternal lineages"],
+                list(queries), surname_lines=lines,
+            )
 
     @staticmethod
     def _order(avenue: Avenue, confidence: ConfidenceMap | None) -> tuple:

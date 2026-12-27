@@ -89,6 +89,22 @@ def test_graph_tools_filter_clusters_and_anomalies(create_tools, workflow):
     assert anomaly["kind"] == "kin_place_gap"
 
 
+def test_surname_lines_reads_reviewed_overlay(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    evidence = workflow.store.add_evidence("record", "Synthetic marriage record")
+    claim = json.loads(tools["assertion_add"](
+        subject="@I3@", predicate="name_variant", obj="Smithe", confidence=.9,
+        evidence_ids=str(evidence),
+    ))
+    tools["assertion_update"](assertion_id=claim["id"], status="confirmed")
+    result = json.loads(tools["surname_lines"](xref="@I5@"))
+    line = next(row for row in result["lines"] if row["oldest_xref"] == "@I1@")
+    assert {"Smith", "Smithe"} <= set(line["search_keys"]["surnames"])
+    ancestry = json.loads(tools["lines_for"](xref="@I5@"))
+    assert ancestry["lines"][0]["junction"]["ancestor_xref"] == "@I3@"
+    assert {"Smith", "Smithe"} <= set(ancestry["lines"][0]["search_keys"]["surnames"])
+
+
 def test_sync_tasks_and_link_evidence(create_tools, workflow):
     tools = create_tools(workflow=workflow)
     summary = json.loads(tools["tasks_sync"](name="William Smith"))
