@@ -242,7 +242,10 @@ class GenealogyAgent(BaseAgent):
                 def current_workflow():
                     return asyncio.run_coroutine_threadsafe(self._workflow({}), loop).result()
 
-                visualizer = start_visualizer(current_workflow, self._config)
+                try:
+                    visualizer = start_visualizer(current_workflow, self._config)
+                except OSError:
+                    log.exception("Space-time visualizer failed to start; continuing without it")
 
             await super().start()
         finally:

@@ -1,6 +1,8 @@
+import asyncio
 import gzip
 import json
 from http.client import HTTPConnection
+from socket import socket
 from types import SimpleNamespace
 
 import pytest
@@ -19,12 +21,30 @@ def visualizer(monkeypatch, tmp_path):
     (web_root / "symlink.html").symlink_to(tmp_path / "outside.html")
     monkeypatch.setattr(spacetime_server, "_WEB_ROOT", web_root)
 
-    def layers(workflow, *, root, start, end, include_inferred, min_confidence, include_private):
+    def layers(
+        workflow,
+        *,
+        root,
+        start,
+        end,
+        include_inferred,
+        min_confidence,
+        include_private,
+        group_mode,
+    ):
         if root not in {None, "@I1@"}:
             raise KeyError(root)
         return {
             "tree": workflow.tree_name,
-            "args": [root, start, end, include_inferred, min_confidence, include_private],
+            "args": [
+                root,
+                start,
+                end,
+                include_inferred,
+                min_confidence,
+                include_private,
+                group_mode,
+            ],
         }
 
     def person(workflow, xref, *, include_private=False):
@@ -32,9 +52,9 @@ def visualizer(monkeypatch, tmp_path):
             raise KeyError(xref)
         return {"xref": xref, "name": "Ada Hawthorn", "private": include_private}
 
-    def search(workflow, query, limit=20):
+    def search(workflow, query, limit=20, *, include_private=False):
         matches = [
-            {"name": name}
+            {"name": name, "private": include_private}
             for name in ("Ada Hawthorn", "Owen Hawthorn")
             if query.casefold() in name.casefold()
         ]
@@ -77,6 +97,7 @@ def test_redirect_and_static_assets(visualizer):
         b"<title>Hawthorn atlas</title>",
     )
     status, headers, body = request(server, "/spacetime/app.css")
+    assert headers["Cache-Control"] == "no-cache"
     assert (status, headers.get_content_type(), body) == (
         200,
         "text/css",
@@ -90,14 +111,19 @@ def test_layers_defaults_and_query_parameters(visualizer):
     assert status == 200
     assert headers.get_content_type() == "application/json"
     assert headers["Cache-Control"] == "no-store"
-    assert json.loads(body) == {"tree": "hawthorn", "args": [None, None, None, True, 0.0, False]}
+    assert json.loads(body) == {
+        "tree": "hawthorn",
+        "args": [None, None, None, True, 0.0, False, "lines"],
+    }
     status, _, body = request(
         server,
         "/api/spacetime/layers?root=%40I1%40&start=1740&end=1790"
-        "&inferred=0&min_confidence=0.6&private=1",
+        "&inferred=0&min_confidence=0.6&private=1&groups=community",
     )
     assert status == 200
-    assert json.loads(body)["args"] == ["@I1@", 1740, 1790, False, 0.6, True]
+    assert json.loads(body)["args"] == ["@I1@", 1740, 1790, False, 0.6, True, "community"]
+    status, _, _ = request(server, "/api/spacetime/layers?groups=everyone")
+    assert status == 400
 
 
 def test_person_and_search(visualizer):
@@ -107,7 +133,12 @@ def test_person_and_search(visualizer):
     assert json.loads(body) == {"xref": "@I1@", "name": "Ada Hawthorn", "private": False}
     status, _, body = request(server, "/api/spacetime/search?q=Hawthorn&limit=1")
     assert status == 200
-    assert json.loads(body) == [{"name": "Ada Hawthorn"}]
+    assert json.loads(body) == [{"name": "Ada Hawthorn", "private": False}]
+    # Loopback client of a loopback server may request private people on every route.
+    status, _, body = request(server, "/api/spacetime/person?xref=%40I1%40&private=1")
+    assert json.loads(body)["private"] is True
+    status, _, body = request(server, "/api/spacetime/search?q=Hawthorn&limit=1&private=1")
+    assert json.loads(body) == [{"name": "Ada Hawthorn", "private": True}]
 
 
 def test_health_sees_current_workflow(visualizer):
@@ -199,3 +230,24 @@ def test_ephemeral_server_stops():
     assert server.socket.fileno() == -1
     with pytest.raises(ConnectionRefusedError):
         request(server, "/api/spacetime/health")
+
+
+def test_agent_starts_when_visualizer_port_is_occupied(monkeypatch, caplog):
+    from genealogy_agent import bus_agent
+
+    started = []
+
+    async def start_bus(agent):
+        started.append(agent)
+
+    monkeypatch.setattr(bus_agent.BaseAgent, "start", start_bus)
+    agent = bus_agent.GenealogyAgent.__new__(bus_agent.GenealogyAgent)
+    with socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        host, port = listener.getsockname()
+        agent._config = {"visualizer": {"enabled": True, "host": host, "port": port}}
+        asyncio.run(agent.start())
+
+    assert started == [agent]
+    assert "Space-time visualizer failed to start; continuing without it" in caplog.text

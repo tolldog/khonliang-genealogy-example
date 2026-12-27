@@ -140,6 +140,34 @@ def test_geojson_coordinates_and_unlocated_presence(workflow):
     json.dumps(layers, allow_nan=False)
 
 
+def test_supported_birth_place_invalidates_cached_layers(workflow):
+    def father_births(layers):
+        return [
+            feature["properties"]
+            for feature in layers["people"]["features"]
+            if feature["properties"]["xref"] == "@FATHER@"
+            and feature["properties"]["event_type"] == "birth"
+        ]
+
+    first = build_layers(workflow, include_inferred=False)
+    assert not father_births(first)
+
+    workflow.store.add_assertion(
+        "@FATHER@",
+        "birth_place",
+        HOME,
+        confidence=1,
+        status="supported",
+        tree_name=workflow.tree_name,
+    )
+
+    second = build_layers(workflow, include_inferred=False)
+    [birth] = father_births(second)
+    assert birth["year_from"] == 1774
+    assert birth["basis"] == "direct"
+    assert second["meta"]["generated_at"] > first["meta"]["generated_at"]
+
+
 def test_time_window_filters_by_overlap(workflow):
     layers = build_layers(workflow, start=1810, end=1810, include_inferred=False)
     assert layers["people"]["features"] == []
@@ -227,6 +255,50 @@ def test_private_root_scopes_public_ancestor_groups(workflow):
         for key in ("people", "ranges", "moves")
         for feature in layers[key]["features"]
     )
+
+
+def test_private_junctions_keep_public_line_and_merge_duplicates(workflow):
+    tree = GedcomTree()
+    for person in (
+        Person("@ROOT@", "Wren", "Stitchvale", "M", birth_date="2003", family_child=["@K@"]),
+        Person("@DAD@", "Finch", "Stitchvale", "M", birth_date="1974", family_spouse=["@K@"]),
+        Person("@MOM@", "Lark", "Stitchvale", "F", birth_date="1976", family_spouse=["@K@"]),
+        Person(
+            "@KIN@",
+            "Robin",
+            "Stitchvale",
+            "M",
+            birth_date="2001",
+            birth_place=HOME,
+            death_date="2010",
+            family_child=["@K@"],
+        ),
+    ):
+        tree.persons[person.xref] = person
+    tree.families["@K@"] = Family("@K@", "@DAD@", "@MOM@", ["@ROOT@", "@KIN@"])
+    work = ResearchWorkflow(tree, workflow.store, "private-junctions", current_year=2026)
+    layers = build_layers(work, root="@ROOT@")
+
+    [group] = layers["groups"]
+    assert group["members"] == ["@KIN@"]
+    assert group["label"] == "Stitchvale"
+    assert (group["generation"], group["side"], group["ahnentafel"]) == (1, "paternal", 2)
+    assert layers["persons"]["@KIN@"]["groups"] == [group["id"]]
+    assert layers["meta"]["private_excluded"] == 3
+    assert "@DAD@" not in json.dumps(layers)
+    assert "@MOM@" not in json.dumps(layers)
+
+
+def test_whole_tree_defaults_to_surname_lines_and_allows_community(workflow):
+    [line] = build_layers(workflow)["groups"]
+    assert line["kind"] == "surname_line"
+    assert line["members"] == ["@FATHER@", "@R@", "@S@"]
+    assert line["surnames"] == ["Quillmere"]
+
+    [community] = build_layers(workflow, group_mode="community")["groups"]
+    assert community["kind"] == "affinal"
+    assert community["members"] == ["@FATHER@", "@MOTHER@", "@R@", "@S@"]
+    assert community["surnames"] == ["Purlgrove", "Quillmere"]
 
 
 def test_person_detail_unknown_xref(workflow):

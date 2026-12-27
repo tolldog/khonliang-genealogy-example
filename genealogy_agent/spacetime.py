@@ -9,6 +9,7 @@ from itertools import chain
 
 from . import place_queries, place_spatial, privacy
 from .record_clusters import RecordClustering, _Communities
+from .surname_lines import _relationships
 
 _NEIGHBOURHOOD_RADIUS = 25
 _EVENT_TYPES = frozenset(
@@ -69,8 +70,29 @@ def _surnames(tree, members):
     return sorted({tree.persons[xref].surname for xref in members if tree.persons[xref].surname})
 
 
+def _store_revision(workflow):
+    # Assertion and jurisdiction triggers advance place_revisions. The presence
+    # build version also records changes to the gazetteer and index settings.
+    with workflow.store._transaction() as db:
+        row = db.execute(
+            """
+            WITH clusters AS (
+                SELECT count(*) AS total, max(id) AS newest, max(created_at) AS updated
+                FROM record_clusters WHERE (tree, snapshot_hash) = (?1, ?2)
+            )
+            SELECT
+                (SELECT sum(revision) FROM place_revisions WHERE tree IN (?1, '', '*')),
+                (SELECT input_version FROM presence_builds WHERE (tree, snapshot_hash) = (?1, ?2)),
+                total, newest, updated
+            FROM clusters
+        """,
+            workflow._presence.scope,
+        ).fetchone()
+        return tuple(row)
+
+
 @lru_cache(maxsize=4)
-def _community_groups(workflow):
+def _community_groups(workflow, revision):
     """Project the family-group graph without research fragments or name matching."""
     clustering = RecordClustering(workflow)
     graph = _Communities(
@@ -103,12 +125,12 @@ def _community_groups(workflow):
             )
             else "affinal"
         )
-        groups.append((families, members, period, kind, None, None))
+        groups.append((families, members, period, kind, None))
     return groups
 
 
 @lru_cache(maxsize=4)
-def _ancestral_groups(workflow, root):
+def _ancestral_groups(workflow, root, revision):
     groups = []
     for row in workflow.ancestral_groups(root)["groups"]:
         payload, junction = row["group"], row["junction"]
@@ -128,17 +150,49 @@ def _ancestral_groups(workflow, root):
                 payload["period"],
                 "surname_line",
                 junction,
-                row["surname"],
             )
         )
     return groups
 
 
-def _group_rows(workflow, root, private, *, member=None):
+@lru_cache(maxsize=4)
+def _whole_tree_lines(workflow, revision):
+    """Merge the engine's paternal paths at their shared line head."""
     tree = workflow.tree
-    rows = _community_groups(workflow) if root is None else _ancestral_groups(workflow, root)
+    overlay = workflow.store.verification_overlay(workflow.tree_name)
+    males, _, fathers, _ = _relationships(tree, overlay)
+    daughters = defaultdict(set)
+    for xref in tree.persons.keys() - males:
+        for father in fathers[xref]:
+            daughters[father].add(xref)
+    lines = defaultdict(set)
+    for line in workflow.surname_lines(generations=len(tree.persons))["lines"]:
+        members = lines[line["oldest_xref"]]
+        for generation in line["generations"]:
+            xref = generation["xref"]
+            members.add(xref)
+            members.update(daughters.get(xref, ()))
+    return [
+        ((head,), frozenset(members), None, "surname_line", None)
+        for head, members in sorted(lines.items())
+    ]
+
+
+def _group_rows(workflow, root, private, revision, group_mode="lines", *, member=None):
+    tree = workflow.tree
+    if root is not None:
+        rows = _ancestral_groups(workflow, root, revision)
+    elif group_mode == "community":
+        rows = _community_groups(workflow, revision)
+    else:
+        rows = _whole_tree_lines(workflow, revision)
+    aliases = (
+        workflow.store.verification_overlay(workflow.tree_name).name_variants
+        if root is not None or group_mode == "lines"
+        else {}
+    )
     vital_years = {}
-    for families, members, period, kind, junction, surname in rows:
+    for families, members, period, kind, junction in rows:
         if member is not None and member not in members:
             continue
         generation = side = ahnentafel = None
@@ -146,10 +200,6 @@ def _group_rows(workflow, root, private, *, member=None):
             group_id = "grp:" + _digest(*families)[:16]
         else:
             ancestor = junction["ancestor_xref"]
-            # The junction is itself a person, so don't expose a private one via its line.
-            if ancestor in private:
-                yield None, members
-                continue
             generation, side, ahnentafel = (
                 junction[field] for field in ("generation", "side", "ahnentafel")
             )
@@ -159,23 +209,31 @@ def _group_rows(workflow, root, private, *, member=None):
             yield None, members
             continue
         names = _surnames(tree, visible)
-        if len(visible) == len(members):
-            low, high = period or (None, None)
+        if kind == "surname_line":
+            names = sorted(set(names).union(*(aliases.get(xref, ()) for xref in visible)))
+        if period is not None and len(visible) == len(members):
+            low, high = period
         else:
-            # The original period may include a private member's observations.
+            # Derive bounds from visible members when no public group period is available.
             years = []
             for xref in visible:
                 if xref not in vital_years:
                     person = tree.persons[xref]
                     vital_years[xref] = tuple(
-                        year for year in (person.birth_year, person.death_year) if year is not None
+                        year
+                        for year in (
+                            person.birth_year,
+                            person.death_year,
+                            *(event.year for event in person.residences),
+                        )
+                        if year is not None
                     )
                 years.extend(vital_years[xref])
             low, high = min(years, default=None), max(years, default=None)
         yield (
             {
                 "id": group_id,
-                "label": surname or ", ".join(names) or "Unnamed family",
+                "label": ", ".join(names) or "Unnamed family",
                 "kind": kind,
                 "surnames": names,
                 "generation": generation,
@@ -216,44 +274,66 @@ def build_layers(
     include_inferred=True,
     min_confidence=0.0,
     include_private=False,
+    group_mode="lines",
 ):
     """Build and cache a map projection of the selected snapshot and time window."""
+    if group_mode not in {"lines", "community"}:
+        raise ValueError("group_mode must be lines or community")
     if start is not None and end is not None and start > end:
         raise ValueError("start must not be after end")
     if not 0 <= min_confidence <= 1:
         raise ValueError("min_confidence must be between 0 and 1")
-    today = date.today()
+    if root is not None and root not in workflow.tree.persons:
+        raise KeyError(root)
+    workflow.build_presence()
     return _build_layers(
         workflow._presence.scope[1],
         workflow,
+        _store_revision(workflow),
         root,
         start,
         end,
         include_inferred,
         min_confidence,
         include_private,
-        today,
+        group_mode,
+        date.today(),
     )
 
 
 @lru_cache(maxsize=8)
 def _build_layers(
-    snapshot, workflow, root, start, end, inferred, min_confidence, include_private, today
+    snapshot,
+    workflow,
+    revision,
+    root,
+    start,
+    end,
+    inferred,
+    min_confidence,
+    include_private,
+    group_mode,
+    today,
 ):
     tree = workflow.tree
     private = set() if include_private else _private(tree, today)
-    if root is not None and root not in tree.persons:
-        raise KeyError(root)
 
     scope = set(tree.persons) if root is None else {root}
-    groups = []
-    for group, members in _group_rows(workflow, root, private):
+    by_members = {}
+    for group, members in _group_rows(workflow, root, private, revision, group_mode):
         if root is not None:
             scope.update(members)
-        if group is not None and (
-            start is None and end is None or _overlaps(group["start"], group["end"], start, end)
-        ):
-            groups.append(group)
+        if group is None:
+            continue
+        key = (tuple(group["members"]), group["kind"])
+        current = by_members.get(key)
+        if current is None or (group["ahnentafel"] or 0) < (current["ahnentafel"] or 0):
+            by_members[key] = group
+    groups = [
+        group
+        for group in by_members.values()
+        if start is None and end is None or _overlaps(group["start"], group["end"], start, end)
+    ]
 
     visible = scope - private
     by_person = defaultdict(list)
@@ -453,7 +533,9 @@ def person_detail(workflow, xref, *, include_private=False):
         "home_ranges": ranges,
         "groups": [
             group
-            for group, _ in _group_rows(workflow, None, private, member=xref)
+            for group, _ in _group_rows(
+                workflow, None, private, _store_revision(workflow), member=xref
+            )
             if group is not None
         ],
         "parents": [_identity(p) for p in tree.get_parents(xref) if p.xref not in private],

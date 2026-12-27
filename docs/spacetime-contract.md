@@ -4,7 +4,7 @@ Engine repo: ~/dev/khonliang-genealogy-example (Python 3.10+ compatible, stdlib 
 Branch: feat/spacetime-visualizer (one shared worktree: ~/dev/khonliang-genealogy-example-wt-spacetime). Each unit edits ONLY its listed files.
 
 ## 1. Data layer (unit Backend): `genealogy_agent/spacetime.py`
-`build_layers(workflow, *, root=None, start=None, end=None, include_inferred=True, min_confidence=0.0, include_private=False) -> dict`
+`build_layers(workflow, *, root=None, start=None, end=None, include_inferred=True, min_confidence=0.0, include_private=False, group_mode="lines") -> dict`
 `person_detail(workflow, xref, *, include_private=False) -> dict`
 `search_roots(workflow, query, limit=20) -> list[dict]`  (people matching a name; private people only when include_private)
 
@@ -48,7 +48,8 @@ Rules:
 - Coordinates [lon, lat] (GeoJSON order), rounded to four decimal places. Omit points without coordinates (count them in meta.unlocated). Confidence is rounded to two decimal places.
 - Each feature refers to its person by `xref`; use `persons[xref]` for display, group membership and ancestry metadata. Birth and death years may be null.
 - `start`/`end` filter by year overlap; years may be null when unknown (omit those features).
-- Groups: when `root` is given, use `ancestral_groups(root)` (descendant-centric family groups / surname lines with junction generation, side, ahnentafel); otherwise the community/affinal family groups for the whole tree. Neighbourhoods from the place index (`neighbourhoods`). Ranges/moves from `home_ranges`/`migrations`. Points from `person_presence` (direct per-event rows + inferred rows when include_inferred).
+- Groups: when `root` is given, use `ancestral_groups(root)` (descendant-centric surname lines with junction generation, side and ahnentafel). A line whose junction is private remains visible if it has public members, without identifying the junction person. Identical groups by kind and visible membership retain the lowest ahnentafel. Without a root, `group_mode="lines"` shows paternal surname lines; `"community"` shows community and affinal family groups.
+- Neighbourhoods come from `neighbourhoods`, ranges and moves from `home_ranges` and `migrations`, and points from `person_presence` (one row per direct event plus inferred rows when enabled).
 - Colors: deterministic per group id (stable hash → HSL → hex), returned in meta.colors and group.color.
 - Privacy: `privacy.classify`. When include_private=False, private people are excluded from `persons`, every layer and every member list (count in meta.private_excluded). A private `root` still scopes the map to their ancestry. When True, private people are included (localhost-only server).
 - Performance: < 2 s for the whole real tree (~2k people); cache per (snapshot hash, args) in-process.
@@ -60,7 +61,7 @@ Rules:
 - Routes:
   - `GET /` → 302 to `/spacetime/`
   - `GET /spacetime/` and its static assets from `genealogy_agent/web/spacetime/`
-  - `GET /api/spacetime/layers?root=&start=&end=&inferred=1&min_confidence=&private=0` → build_layers
+  - `GET /api/spacetime/layers?root=&start=&end=&inferred=1&min_confidence=&private=0&groups=lines` → build_layers (`groups=community` selects whole-tree community groups)
   - `GET /api/spacetime/person?xref=` → person_detail
   - `GET /api/spacetime/search?q=&limit=` → search_roots
   - `GET /api/spacetime/health` → {"ok": true, "tree": ...}

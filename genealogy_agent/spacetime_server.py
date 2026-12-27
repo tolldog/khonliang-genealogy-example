@@ -65,8 +65,8 @@ def start_visualizer(workflow_factory, config):
             self.send_header("Vary", "Accept-Encoding")
             if compressed:
                 self.send_header("Content-Encoding", "gzip")
-            if api:
-                self.send_header("Cache-Control", "no-store")
+            # Static assets revalidate on every load so a deploy is picked up immediately.
+            self.send_header("Cache-Control", "no-store" if api else "no-cache")
             self.end_headers()
             self.wfile.write(body)
 
@@ -104,7 +104,9 @@ def start_visualizer(workflow_factory, config):
                     if not 0 <= confidence <= 1:
                         raise ValueError("Invalid confidence")
                     inferred = _flag(param("inferred", "1"))
-                    private = _flag(param("private", "0"))
+                    group_mode = param("groups", "lines")
+                    if group_mode not in ("lines", "community"):
+                        raise ValueError("Invalid group mode")
                 elif route == "person":
                     xref = param("xref").strip()
                     if not xref:
@@ -116,18 +118,20 @@ def start_visualizer(workflow_factory, config):
                 elif route != "health":
                     self._json(404, {"error": "Not found"})
                     return
+                private = _flag(param("private", "0"))
             except ValueError:
                 self._json(400, {"error": "Invalid query parameters"})
                 return
 
+            # Private people are only ever served to a loopback client of a loopback server.
+            include_private = (
+                private
+                and ip_address(self.server.server_address[0]).is_loopback
+                and ip_address(self.client_address[0]).is_loopback
+            )
             try:
                 workflow = workflow_factory()
                 if route == "layers":
-                    include_private = (
-                        private
-                        and ip_address(self.server.server_address[0]).is_loopback
-                        and ip_address(self.client_address[0]).is_loopback
-                    )
                     payload = build_layers(
                         workflow,
                         root=param("root") or None,
@@ -136,11 +140,14 @@ def start_visualizer(workflow_factory, config):
                         include_inferred=inferred,
                         min_confidence=confidence,
                         include_private=include_private,
+                        group_mode=group_mode,
                     )
                 elif route == "person":
-                    payload = person_detail(workflow, xref, include_private=False)
+                    payload = person_detail(workflow, xref, include_private=include_private)
                 elif route == "search":
-                    payload = search_roots(workflow, param("q"), limit=limit)
+                    payload = search_roots(
+                        workflow, param("q"), limit=limit, include_private=include_private
+                    )
                 else:
                     payload = {"ok": True, "tree": workflow.tree_name}
             except KeyError:
