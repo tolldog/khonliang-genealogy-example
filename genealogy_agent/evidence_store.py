@@ -285,14 +285,10 @@ class EvidenceStore(SourceStorage):
                 FROM evidence AS e JOIN evidence_persons AS ep ON ep.evidence_id = e.id
                 WHERE ep.tree_name = ? GROUP BY e.id ORDER BY e.id
             """, (tree_name,))]
-            hits = []
-            if db.execute("""
-                SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_hits'
-            """).fetchone():
-                hits = [dict(row) for row in db.execute("""
-                    SELECT h.* FROM source_hits h JOIN source_searches s ON s.id = h.search_id
-                    WHERE s.tree = ? ORDER BY h.id
-                """, (tree_name,))]
+            hits = [dict(row) for row in db.execute("""
+                SELECT h.* FROM source_hits h JOIN source_searches s ON s.id = h.search_id
+                WHERE s.tree = ? ORDER BY h.id
+            """, (tree_name,))]
             excluded = {(row["subject"], row["obj"]) for row in db.execute("""
                 SELECT subject, obj FROM assertions
                 WHERE tree_name = ? AND predicate = 'same_as' AND status = 'refuted'

@@ -68,16 +68,20 @@ class Observation:
     def names_at(self, year):
         if not self.names or self.sex != "F" or year is None:
             return self.names
-        married = [s for s in self.spouses if s.marriage_years and s.married_surname
-                   and s.marriage_years[0] <= year]
-        if not married:
+        dated = [s for s in self.spouses if s.marriage_years and s.married_surname]
+        if not dated:
             return self.names
-        latest = max(married, key=lambda s: s.marriage_years[0])
+        current = max((s for s in dated if s.marriage_years[0] <= year),
+                      key=lambda s: s.marriage_years[0], default=None)
         given, maiden, role = self.names[0]
+        other_married_names = {s.married_surname.casefold() for s in dated if s is not current}
+        aliases = tuple(n for n in self.names[1:] if n[1].casefold() not in other_married_names)
+        if current is None:
+            return self.names[:1] + aliases
         # Maiden names can also be written explicitly after marriage; retain as a variant.
-        surname = latest.married_surname
-        return tuple(dict.fromkeys(((given, surname, role), *self.names,
-                                   *((g, surname, r) for g, s, r in self.names if s == maiden))))
+        surname = current.married_surname
+        return tuple(dict.fromkeys(((given, surname, role), self.names[0], *aliases,
+                                   *((g, surname, r) for g, s, r in aliases if s == maiden))))
 
     def near(self, year):
         if self.presence:
@@ -553,18 +557,18 @@ class _Communities:
                                                 "period": (min(year, other_year),
                                                            max(year, other_year))})
 
-    def walk(self, seeds, max_hops):
-        visited = {}
-        pending = [(0, 0, ref, ()) for ref in sorted(seeds)]
+    def walk(self, root, max_hops):
+        costs = {}
+        pending = [(0, root)]
         while pending:
-            cost, steps, ref, path = heappop(pending)
-            if ref in visited:
+            cost, ref = heappop(pending)
+            if ref in costs:
                 continue
-            visited[ref] = path
-            for other, (hops, edge) in sorted(self.edges[ref].items()):
-                if other not in visited and cost + hops <= max_hops:
-                    heappush(pending, (cost + hops, steps + 1, other, (*path, (ref, other))))
-        return visited
+            costs[ref] = cost
+            for other, (hops, _) in self.edges[ref].items():
+                if other not in costs and cost + hops <= max_hops:
+                    heappush(pending, (cost + hops, other))
+        return costs
 
     def seeds(self, xref):
         return self.partner_units[xref] or self.birth_units[xref]
@@ -722,9 +726,12 @@ class RecordClustering:
         )
         focus = graph.seeds(xref) if xref else set(graph.units)
         seen = set()
+        same_neighborhood = set()
         desired = inputs.name_blocks("", surname) if surname else None
         selected = []
         for root in sorted(focus):
+            if root in same_neighborhood:
+                continue
             unit = graph.units[root]
             if desired is not None and not any(
                 desired & inputs.name_blocks("", self.tree.persons[p].surname)
@@ -734,7 +741,8 @@ class RecordClustering:
             if place and not any(place.casefold() in inputs.place_label(p).casefold()
                                  for _, p in unit.presence):
                 continue
-            paths = graph.walk({root}, affinal_hops)
+            paths = graph.walk(root, affinal_hops)
+            same_neighborhood.update(ref for ref, cost in paths.items() if not cost)
             identity = frozenset(paths)
             if identity not in seen:
                 seen.add(identity)

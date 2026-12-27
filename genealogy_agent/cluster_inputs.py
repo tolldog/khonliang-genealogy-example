@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from math import asin, cos, radians, sin, sqrt
+from pathlib import Path
 
 from .names import dm_soundex, given_equivalents, name_match, soundex_codes, usable_name_part
 from .surname_lines import lines_for as _lines_for
@@ -42,10 +43,18 @@ class StoredPlace:
     coord_basis: str = ""
 
 
+_COUNTRY_NAMES = {
+    "usa": "united states", "us": "united states", "gb": "united kingdom", "uk": "united kingdom",
+    "ca": "canada", "au": "australia", "de": "germany", "fr": "france", "nl": "netherlands",
+    "be": "belgium", "ie": "ireland", "sr": "suriname", "ch": "switzerland", "mx": "mexico",
+}
+
+
 def _country(country):
+    if _places is not None and (code := _places.country_code(country)):
+        country = code
     key = country.strip().casefold()
-    return {"usa": "united states", "us": "united states", "gb": "united kingdom",
-            "uk": "united kingdom", "ca": "canada"}.get(key, key)
+    return _COUNTRY_NAMES.get(key, key)
 
 
 def place_label(place):
@@ -58,10 +67,11 @@ def place_label(place):
 def place_reader(store):
     """Use the place index's gazetteer without changing overlay state."""
     gazetteer = _optional("gazetteer") if _places is not None else None
-    if gazetteer is None or not getattr(store, "gazetteer", None):
+    path = getattr(store, "gazetteer", None)
+    if gazetteer is None or not path or not Path(path).is_file():
         yield normalize_place
         return
-    with gazetteer.Gazetteer(store.gazetteer) as geo:
+    with gazetteer.Gazetteer(path) as geo:
         @lru_cache(32768)
         def normalized(raw, *, year=None):
             if not raw:
@@ -314,6 +324,9 @@ def _json(raw, empty):
 
 
 def _record_place(row, year, normalize):
+    if str(row.get("place_note", "")).startswith("Publication place;"):
+        country = _country(row.get("country") or "")
+        return StoredPlace(country=country, precision="country") if country else None
     if not row.get("country") and row.get("lat") is None:
         return normalize(row.get("place"), year=year)
     defaults = StoredPlace()

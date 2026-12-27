@@ -6,6 +6,9 @@ from time import perf_counter
 
 from genealogy_agent import cluster_inputs as inputs
 from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.external import ExternalHit
+from genealogy_agent.external.connectors import Connector
+from genealogy_agent.external.record_normalization import NormalizedRecord
 from genealogy_agent.gedcom_parser import GedcomTree
 from genealogy_agent.record_clusters import (
     Observation, Spouse, candidate_pairs, identity_clusters, infer_birth, score_pair,
@@ -157,42 +160,26 @@ def test_record_cluster_migration_repairs_a_higher_version_database(tmp_path):
 
 def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
     workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
-    with workflow.store._transaction(write=True) as db:
-        queue = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'source_searches'").fetchone()
-        if queue is None:
-            db.execute("CREATE TABLE source_searches (id INTEGER PRIMARY KEY, tree TEXT)")
-            db.execute("""
-                CREATE TABLE source_hits (
-                    id INTEGER PRIMARY KEY, search_id INTEGER, source TEXT, title TEXT,
-                    url TEXT, event_type TEXT, date TEXT, country TEXT, state TEXT, city TEXT,
-                    precision TEXT, persons TEXT
-                )
-            """)
-        search_fields = {row["name"] for row in db.execute("PRAGMA table_info(source_searches)")}
-        for i, tree in enumerate(("synthetic", "different"), start=1):
-            if "query_key" in search_fields:
-                db.execute("""
-                    INSERT INTO source_searches
-                    (id, tree, person_xref, source, query_key, query, not_before, created_at)
-                    VALUES (?, ?, '@I1@', 'fixture', 'q', '{}', 0, 0)
-                """, (i, tree))
-            else:
-                db.execute("INSERT INTO source_searches VALUES (?, ?)", (i, tree))
-        hit_fields = {row["name"] for row in db.execute("PRAGMA table_info(source_hits)")}
-        extra_fields = (", external_id, kind, fetched_at, dedup_key, place, snippet"
-                        if "kind" in hit_fields else "")
-        extra_values = ", '', 'record', 0, 'record' || id, '', ''" if extra_fields else ""
-        db.execute(f"""
-            INSERT INTO source_hits (
-                id, search_id, source, title, url, event_type, date, country,
-                state, city, precision, persons{extra_fields}
-            )
-            SELECT id, id, 'fixture', 'Reference card', 'https://example.invalid/record',
-                   'birth', '1810', 'US', 'ohio', 'riverton', 'city',
-                   '[{{"name":"William Toll","role":"subject"}},'
-                       || '{{"name":"William Toll","role":"creator"}}]'{extra_values}
-            FROM source_searches
-        """)
+    store = workflow.store
+    connector = Connector("fixture", ("birth",), ("US",), (1800, 1900), 10, 0)
+    store.enqueue_source_searches([
+        {"tree": tree, "source": connector.name, "person_xref": "@I1@", "query": {}}
+        for tree in ("synthetic", "different")
+    ], now=0)
+    url = "https://example.invalid/record"
+    hit = ExternalHit(connector.name, "record", "one", "Reference card", url, date="1810")
+    normalized = NormalizedRecord(
+        "one", url, "birth", 1810, "", country="US", state="ohio", city="riverton",
+        precision="city", persons=(
+            {"name": "William Toll", "role": "subject"},
+            {"name": "William Toll", "role": "creator"},
+        ),
+    )
+    for i in range(2):
+        claim = store.claim_source_search(connector, i, network=False)
+        assert store.finish_source_search(
+            claim, "done", i, hits=[(hit, normalized)], storage=connector.storage,
+        )
     matches = workflow.observation_matches("@I1@")["matches"]
     assert [m["observation"]["id"] for m in matches] == ["source_hit:1:0"]
     assert matches[0]["observation"]["title"] == "Reference card"
@@ -262,7 +249,11 @@ def test_married_names_follow_each_marriage(tmp_path):
     assert profile.names_at(1853)[0][:2] == ("Cora", "Toll")
     new_spouse = Spouse("Charles", "Reed", "Reed", (1820, 1820), (1866, 1866), None,
                         married_surname="Reed")
-    remarried = replace(profile, spouses=(*profile.spouses, new_spouse))
+    remarried = replace(profile, spouses=(*profile.spouses, new_spouse),
+                        names=(*profile.names, ("Cora", "Toll", "alias"),
+                               ("Cora", "Reed", "alias")))
+    assert {n[1] for n in remarried.names_at(1845)} == {"Thomas"}
+    assert {n[1] for n in remarried.names_at(1853)} == {"Thomas", "Toll"}
     assert remarried.names_at(1867)[0][:2] == ("Cora", "Reed")
     assert "Toll" not in {n[1] for n in remarried.names_at(1867)}
 
