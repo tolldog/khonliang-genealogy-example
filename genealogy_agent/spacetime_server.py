@@ -104,6 +104,9 @@ def start_visualizer(workflow_factory, config):
                     if not 0 <= confidence <= 1:
                         raise ValueError("Invalid confidence")
                     inferred = _flag(param("inferred", "1"))
+                    max_distance = int(param("distance_max", "6"))
+                    if not 0 <= max_distance <= 10:
+                        raise ValueError("Invalid relationship distance")
                     group_mode = param("groups", "lines")
                     if group_mode not in ("lines", "community"):
                         raise ValueError("Invalid group mode")
@@ -141,6 +144,7 @@ def start_visualizer(workflow_factory, config):
                         min_confidence=confidence,
                         include_private=include_private,
                         group_mode=group_mode,
+                        max_distance=max_distance,
                     )
                 elif route == "person":
                     payload = person_detail(workflow, xref, include_private=include_private)

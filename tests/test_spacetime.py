@@ -291,6 +291,103 @@ def test_root_groups_use_junction_metadata(workflow):
     assert layers["persons"]["@MOTHER@"]["side"] == "maternal"
 
 
+def test_root_relationship_distances(workflow):
+    tree = GedcomTree()
+    for name, birth in {
+        "Elder": 1730,
+        "Grandpa": 1755,
+        "Grandma": 1757,
+        "GreatUncle": 1760,
+        "Cousin": 1784,
+        "CousinInLaw": 1790,
+        "Father": 1780,
+        "Mother": 1782,
+        "Stepmother": 1785,
+        "Root": 1804,
+        "Sibling": 1807,
+        "HalfSibling": 1810,
+        "SiblingSpouse": 1806,
+        "RootSpouse": 1808,
+        "OtherPartner": 1805,
+        "Stepchild": 1827,
+        "Child": 1830,
+        "Unrelated": 1811,
+    }.items():
+        xref = f"@{name}@"
+        tree.persons[xref] = Person(
+            xref, name, "Quillmere", birth_date=str(birth), birth_place=HOME
+        )
+    for idx, (father, mother, children) in enumerate(
+        [
+            ("Elder", None, ("Grandpa", "GreatUncle")),
+            ("Grandpa", "Grandma", ("Father",)),
+            ("GreatUncle", None, ("Cousin", "CousinInLaw")),
+            ("Father", "Mother", ("Root", "Sibling")),
+            ("Father", "Stepmother", ("HalfSibling",)),
+            ("SiblingSpouse", "Sibling", ()),
+            ("HalfSibling", "CousinInLaw", ()),
+            ("Root", "RootSpouse", ("Child",)),
+            ("OtherPartner", "RootSpouse", ("Stepchild",)),
+        ]
+    ):
+        ref = f"@F{idx}@"
+        father = f"@{father}@"
+        mother = f"@{mother}@" if mother else None
+        children = [f"@{name}@" for name in children]
+        tree.families[ref] = Family(ref, father, mother, children)
+        tree.persons[father].sex = "M"
+        tree.persons[father].family_spouse.append(ref)
+        if mother:
+            tree.persons[mother].sex = "F"
+            tree.persons[mother].family_spouse.append(ref)
+        for xref in children:
+            tree.persons[xref].family_child.append(ref)
+
+    work = ResearchWorkflow(tree, workflow.store, "synthetic-kin", current_year=2026)
+    layers = build_layers(work, root="@Root@")
+    expected = {
+        "@Elder@": (0, False),
+        "@Grandpa@": (0, False),
+        "@Grandma@": (0, False),
+        "@Father@": (0, False),
+        "@Mother@": (0, False),
+        "@Root@": (0, False),
+        "@RootSpouse@": (0, True),
+        "@Child@": (0, False),
+        "@Stepmother@": (0, True),
+        "@GreatUncle@": (1, False),
+        "@Sibling@": (1, False),
+        "@HalfSibling@": (1, False),
+        "@SiblingSpouse@": (1, True),
+        "@CousinInLaw@": (1, True),
+        "@Cousin@": (2, False),
+    }
+    assert {
+        xref: (person["distance"], person["in_law"])
+        for xref, person in layers["persons"].items()
+        if xref != "@Stepchild@"
+    } == expected
+    stepchild = layers["persons"].get("@Stepchild@")
+    assert stepchild is None or stepchild["in_law"]
+    assert layers["meta"]["max_distance_present"] == 2
+
+    closest = build_layers(work, root="@Root@", max_distance=0)
+    direct = {xref for xref, kin in expected.items() if kin == (0, False)}
+    visible = direct | {"@Stepmother@", "@RootSpouse@"}
+    assert closest["persons"].keys() - {"@Stepchild@"} == visible
+    assert {xref for xref, person in closest["persons"].items() if not person["in_law"]} == direct
+    assert closest["meta"]["max_distance_present"] == 0
+    for key in ("groups", "neighbourhoods"):
+        assert all(closest["persons"].keys() >= set(group["members"]) for group in closest[key])
+    for key in ("people", "ranges", "moves"):
+        assert all(f["properties"]["xref"] in closest["persons"] for f in closest[key]["features"])
+
+    unrooted = build_layers(work, max_distance=0)
+    assert {"@Cousin@", "@Stepchild@", "@Unrelated@"} <= unrooted["persons"].keys()
+    assert all(p["distance"] is None and not p["in_law"] for p in unrooted["persons"].values())
+    assert unrooted["meta"]["max_distance_present"] is None
+
+
 def test_private_root_scopes_public_ancestor_groups(workflow):
     layers = build_layers(workflow, root="@PRIVATE@")
     assert layers["meta"]["root"] == "@PRIVATE@"

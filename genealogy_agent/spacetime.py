@@ -1,6 +1,6 @@
 """GeoJSON and person details for the space-time visualizer."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from colorsys import hls_to_rgb
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -201,7 +201,7 @@ def _whole_tree_lines(workflow, revision):
     ]
 
 
-def _group_rows(workflow, root, private, revision, group_mode="lines", *, member=None):
+def _group_rows(workflow, root, private, revision, group_mode="lines", *, member=None, scope=None):
     tree = workflow.tree
     if root is not None:
         rows = _ancestral_groups(workflow, root, revision)
@@ -227,9 +227,8 @@ def _group_rows(workflow, root, private, revision, group_mode="lines", *, member
                 junction[field] for field in ("generation", "side", "ahnentafel")
             )
             group_id = "grp:" + _digest(root, str(ahnentafel), ancestor, *families)[:16]
-        visible = sorted(members - private)
+        visible = sorted((members if scope is None else members & scope) - private)
         if not visible:
-            yield None, members
             continue
         names = _surnames(tree, visible)
         if kind == "surname_line":
@@ -253,22 +252,19 @@ def _group_rows(workflow, root, private, revision, group_mode="lines", *, member
                     )
                 years.extend(vital_years[xref])
             low, high = min(years, default=None), max(years, default=None)
-        yield (
-            {
-                "id": group_id,
-                "label": ", ".join(names) or "Unnamed family",
-                "kind": kind,
-                "surnames": names,
-                "generation": generation,
-                "side": side,
-                "ahnentafel": ahnentafel,
-                "members": visible,
-                "start": low,
-                "end": high,
-                "color": _color(group_id),
-            },
-            members,
-        )
+        yield {
+            "id": group_id,
+            "label": ", ".join(names) or "Unnamed family",
+            "kind": kind,
+            "surnames": names,
+            "generation": generation,
+            "side": side,
+            "ahnentafel": ahnentafel,
+            "members": visible,
+            "start": low,
+            "end": high,
+            "color": _color(group_id),
+        }
 
 
 def _feature(kind, coordinates, properties):
@@ -292,6 +288,76 @@ def _collection(features):
     return {"type": "FeatureCollection", "features": features}
 
 
+@lru_cache(maxsize=8)
+def _kin_distances(workflow, snapshot, root):
+    tree = workflow.tree
+    children = defaultdict(set)
+    spouses = defaultdict(set)
+    family_children = defaultdict(set)
+    for xref, person in tree.persons.items():
+        for family in person.family_child:
+            family_children[family].add(xref)
+    for ref, family in tree.families.items():
+        members = family_children[ref]
+        members.update(xref for xref in family.children if xref in tree.persons)
+        father, mother = family.husband, family.wife
+        if father in tree.persons:
+            children[father].update(members)
+            if mother in tree.persons:
+                spouses[father].add(mother)
+                spouses[mother].add(father)
+        if mother in tree.persons:
+            children[mother].update(members)
+
+    # Follow each direction from the root, never turning from up to down (or vice versa).
+    direct = {root}
+    up, down = {root}, {root}
+    parents_of_direct = set()
+    line = deque([(root, True), (root, False)])
+    while line:
+        xref, ascending = line.popleft()
+        if ascending:
+            neighbours = [person.xref for person in tree.get_parents(xref)]
+            parents_of_direct.update(neighbours)
+            visited = up
+        else:
+            neighbours = children.get(xref, ())
+            visited = down
+        for relative in neighbours:
+            if relative not in visited:
+                visited.add(relative)
+                direct.add(relative)
+                line.append((relative, ascending))
+
+    distance = dict.fromkeys(direct, 0)
+    queue = deque()
+    for parent in parents_of_direct:
+        for sibling in children.get(parent, ()):
+            if sibling not in distance:
+                distance[sibling] = 1
+                queue.append(sibling)
+    while queue:
+        xref = queue.popleft()
+        next_distance = distance[xref] + 1
+        for child in children.get(xref, ()):
+            if child not in distance:
+                distance[child] = next_distance
+                queue.append(child)
+
+    # Affinal links are a final projection, not new traversal edges.
+    affinal = {}
+    for xref, depth in distance.items():
+        for spouse in spouses.get(xref, ()):
+            affinal[spouse] = min(depth, affinal.get(spouse, depth))
+    in_laws = set()
+    for xref, depth in affinal.items():
+        blood = distance.get(xref)
+        if blood is None or depth < blood:
+            distance[xref] = depth
+            in_laws.add(xref)
+    return distance, in_laws
+
+
 def build_layers(
     workflow,
     *,
@@ -302,6 +368,7 @@ def build_layers(
     min_confidence=0.0,
     include_private=False,
     group_mode="lines",
+    max_distance=6,
 ):
     """Build and cache a map projection of the selected snapshot and time window."""
     if group_mode not in {"lines", "community"}:
@@ -324,6 +391,7 @@ def build_layers(
         min_confidence,
         include_private,
         group_mode,
+        min(10, max(0, max_distance)) if root is not None else None,
         date.today(),
     )
 
@@ -340,18 +408,22 @@ def _build_layers(
     min_confidence,
     include_private,
     group_mode,
+    max_distance,
     today,
 ):
     tree = workflow.tree
     private = set() if include_private else _private(tree, today)
 
-    scope = set(tree.persons) if root is None else {root}
+    distance, in_laws = ({}, set()) if root is None else _kin_distances(workflow, snapshot, root)
+    scope = (
+        set(tree.persons)
+        if root is None
+        else {xref for xref, depth in distance.items() if depth <= max_distance}
+    )
     by_members = {}
-    for group, members in _group_rows(workflow, root, private, revision, group_mode):
-        if root is not None:
-            scope.update(members)
-        if group is None:
-            continue
+    for group in _group_rows(
+        workflow, root, private, revision, group_mode, scope=scope if root is not None else None
+    ):
         key = (tuple(group["members"]), group["kind"])
         current = by_members.get(key)
         if current is None or (group["ahnentafel"] or 0) < (current["ahnentafel"] or 0):
@@ -523,6 +595,8 @@ def _build_layers(
             "groups": memberships[xref],
             "generation": generation,
             "side": side,
+            "distance": distance.get(xref),
+            "in_law": xref in in_laws,
         }
     return {
         "meta": {
@@ -533,6 +607,9 @@ def _build_layers(
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "people": len(plotted),
             "private_excluded": len(scope & private),
+            "max_distance_present": (
+                max((distance[xref] for xref in persons), default=0) if root is not None else None
+            ),
             "unlocated": unlocated,
             "colors": {group["id"]: group["color"] for group in groups},
         },
@@ -584,10 +661,9 @@ def person_detail(workflow, xref, *, include_private=False):
         "home_ranges": ranges,
         "groups": [
             group
-            for group, _ in _group_rows(
+            for group in _group_rows(
                 workflow, None, private, _store_revision(workflow), member=xref
             )
-            if group is not None
         ],
         "parents": [_identity(p) for p in tree.get_parents(xref) if p.xref not in private],
         "spouses": [_identity(p) for p in tree.get_spouses(xref) if p.xref not in private],

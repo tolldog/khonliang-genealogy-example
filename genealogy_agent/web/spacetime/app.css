@@ -26,6 +26,8 @@ ul { margin: 0; padding-left: 18px; }
 #group-list, #root-results ul { list-style: none; padding: 0; }
 #root-results li, #clear-root { margin-top: 4px; }
 #data-options { display: grid; gap: 4px; margin-top: 8px; }
+#relationship-filter { display: grid; margin-top: 8px; }
+#distance-label { color: var(--muted); font-size: 12px; }
 #group-query { width: 100%; }
 .group-actions, #focus-chip { margin-bottom: 5px; }
 #focus-chip { color: var(--success); justify-content: space-between; }

@@ -21,6 +21,12 @@
     </form>
     <button id="clear-root" type="button" hidden>Clear root</button>
     <div id="root-results" aria-live="polite"></div>
+    <div id="relationship-filter" hidden>
+      <label for="distance">Relationship distance</label>
+      <div class="slider"><input id="distance" type="range" min="0" max="6" value="2"></div>
+      <output id="distance-label" for="distance"></output>
+      <label><input id="include-in-laws" type="checkbox" checked> Include in-laws</label>
+    </div>
     <div id="data-options">
       <label><input id="private" type="checkbox"> Include private (this machine only)</label>
       <label>Group mode <select id="group-mode"><option value="lines">Surname lines</option><option value="community">Communities</option></select></label>
@@ -31,7 +37,8 @@
       <label><input type="checkbox" value="ranges" checked> Home ranges</label>
       <label><input type="checkbox" value="moves" checked> Moves</label>
       <label><input type="checkbox" value="neighbourhoods" checked> Neighbourhoods</label>
-      <label><input type="checkbox" value="groups" checked> Family groups</label>
+      <label><input type="checkbox" value="bubbles" checked> Group bubbles</label>
+      <label><input type="checkbox" value="groups"> Group hulls</label>
     </div>
     <label><input id="imprecise-ranges" type="checkbox"> Show imprecise ranges</label>
     <p id="move-hint" role="status" hidden></p>

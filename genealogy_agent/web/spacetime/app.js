@@ -9,6 +9,9 @@ const readYear = (key) => {
 };
 let requestedYears = [readYear('start'), readYear('end')];
 let requestedRoot = sample ? '' : queryParams.get('root') ?? '';
+let requestedDistance = Math.max(0, readYear('distance') ?? 2);
+let maxDistance = 2;
+let includeInLaws = true;
 const neutral = '#53688f';
 const ungrouped = Symbol('Ungrouped');
 const layers = {};
@@ -16,11 +19,13 @@ const disabledGroups = new Set();
 const people = new Map();
 let map, data, years, histogram, lastWindow, animation, timer, urlTimer;
 let sortedGroups = [];
+let availableGroups = [];
 const groupIds = new Set();
 let cachedShapes = new WeakMap();
 const pathStyles = new WeakMap();
 const active = new Map();
 const activeFocus = new Map();
+const bubbles = new Map();
 let focusedGroup = null;
 const focusSteps = new Map();
 let layerRequest, searchRequest, detailRequest;
@@ -53,10 +58,12 @@ const overlaps = (first, last, [start, end]) => first != null && last != null &&
 const inWindow = ({ year_from, year_to }, windowYears) => overlaps(year_from, year_to, windowYears);
 const person = (p) => data.persons[p.xref];
 const checked = (id) => groupIds.has(id) && !disabledGroups.has(id);
-function admitted(p) {
-  if (!disabledGroups.size) return true;
+function visible(record, precisionAllowed = true, filterGroups = true) {
+  if (!record || !precisionAllowed) return false;
+  if (data.meta.root && (record.distance > maxDistance || (!includeInLaws && record.in_law))) return false;
+  if (!filterGroups || !disabledGroups.size) return true;
   let grouped = false;
-  for (const id of person(p).groups) {
+  for (const id of record.groups) {
     if (!groupIds.has(id)) continue;
     grouped = true;
     if (!disabledGroups.has(id)) return true;
@@ -75,6 +82,7 @@ function updateUrl() {
   const url = new URL(location.href);
   const values = {
     root: requestedRoot || null,
+    distance: requestedRoot || (sample && data?.meta.root) ? maxDistance : null,
     private: !sample && $('private').checked ? '1' : null,
     groups: sample ? null : $('group-mode').value,
     start: requestedYears[0],
@@ -123,7 +131,7 @@ function countDecades() {
   let total = 0;
   const showImprecise = $('imprecise-ranges').checked;
   for (const { properties: p } of data.people.features) {
-    if (p.year_from == null || (!showImprecise && imprecisePoint(p)) || !admitted(p)) continue;
+    if (p.year_from == null || !visible(person(p), showImprecise || !imprecisePoint(p))) continue;
     const decade = Math.floor(p.year_from / 10) * 10;
     const count = (bins.get(decade) ?? 0) + 1;
     bins.set(decade, count);
@@ -191,13 +199,19 @@ function hull(points) {
 const clusterChord = 2 * 6371 * Math.sin(150 / (2 * 6371));
 const radians = Math.PI / 180;
 
-function spatialClusters(points) {
+function spatialClusters(features, keepFeatures = false) {
   const unique = new Map();
-  for (const coordinates of points) {
+  for (const feature of features) {
+    const coordinates = feature.geometry.coordinates;
     const key = coordinates.join(',');
-    const node = unique.get(key);
-    if (node) node.count++;
-    else unique.set(key, { coordinates, count: 1 });
+    let node = unique.get(key);
+    if (!node) {
+      node = { coordinates, count: 0 };
+      if (keepFeatures) node.features = [];
+      unique.set(key, node);
+    }
+    node.count++;
+    if (keepFeatures) node.features.push(feature);
   }
 
   function root(node) {
@@ -241,12 +255,119 @@ function spatialClusters(points) {
   const groups = new Map();
   for (const node of unique.values()) {
     const leader = root(node);
-    if (!groups.has(leader)) groups.set(leader, { coordinates: [], count: 0 });
+    if (!groups.has(leader)) {
+      const cluster = { coordinates: [], count: 0 };
+      if (keepFeatures) cluster.features = [];
+      groups.set(leader, cluster);
+    }
     const cluster = groups.get(leader);
     cluster.coordinates.push(node.coordinates);
     cluster.count += node.count;
+    if (keepFeatures) for (const feature of node.features) cluster.features.push(feature);
   }
   return [...groups.values()].sort((a, b) => b.count - a.count);
+}
+
+const longitudeNear = (lon, reference) => lon + 360 * Math.round((reference - lon) / 360);
+
+function bubbleSpread(features) {
+  const reference = features[0].geometry.coordinates[0];
+  let weight = 0, lat = 0, lon = 0, latSum = 0, lonSum = 0;
+  const members = new Set();
+  for (const feature of features) {
+    const [x, y] = feature.geometry.coordinates;
+    const unwrapped = longitudeNear(x, reference);
+    const confidence = Math.max(0, feature.properties.confidence ?? 0);
+    weight += confidence;
+    lat += y * confidence;
+    lon += unwrapped * confidence;
+    latSum += y;
+    lonSum += unwrapped;
+    members.add(feature.properties.xref);
+  }
+  const center = L.latLng(weight ? lat / weight : latSum / features.length,
+    weight ? lon / weight : lonSum / features.length).wrap();
+  const distances = features.map((feature) => map.distance(center, point(feature))).sort((a, b) => a - b);
+  const radius = Math.max(5000, distances[Math.ceil(0.8 * distances.length) - 1]);
+  return { center, radius, memberCount: members.size };
+}
+
+function createBubble(group, center, radius) {
+  const circle = L.circle(center, { radius, color: group.color, weight: 2 });
+  const dot = L.circleMarker(center, { radius: 3, color: group.color, stroke: false, interactive: false });
+  const trail = L.polyline([], { color: group.color, weight: 2, opacity: 0.25, interactive: false });
+  circle.on('click', () => focusGroup(group, group.label, circle.getLatLng()));
+  const label = element('span');
+  circle.bindTooltip(label);
+  const layer = L.layerGroup([trail, circle, dot]).addTo(layers.bubbles);
+  return { layer, circle, dot, trail, label, history: [], trailWindow: '' };
+}
+
+function clearBubbleTrails() {
+  for (const groupBubbles of bubbles.values()) {
+    for (const bubble of groupBubbles) {
+      bubble.history.length = 0;
+      bubble.trailWindow = '';
+      bubble.trail.setLatLngs([]);
+    }
+  }
+}
+
+function renderBubbles(group, clusters, windowKey) {
+  const previous = bubbles.get(group.id) ?? [];
+  const spreads = clusters.map((cluster) => bubbleSpread(cluster.features));
+  // Match closest centers first, so cluster size/order changes don't swap trails.
+  const candidates = [];
+  for (const [i, { center }] of spreads.entries()) {
+    for (const [j, bubble] of previous.entries()) {
+      candidates.push({ i, j, distance: map.distance(center, bubble.circle.getLatLng()) });
+    }
+  }
+  candidates.sort((a, b) => a.distance - b.distance);
+  const next = [];
+  const used = new Set();
+  for (const { i, j } of candidates) {
+    if (next[i] || used.has(j)) continue;
+    next[i] = previous[j];
+    used.add(j);
+  }
+  const dim = focusedGroup && group.id !== focusedGroup;
+  const track = windowKey && focusedGroup === group.id;
+  let added = false;
+  for (const [i, { center, radius, memberCount }] of spreads.entries()) {
+    if (!next[i]) {
+      next[i] = createBubble(group, center, radius);
+      added = true;
+    }
+    const bubble = next[i];
+    bubble.circle.setLatLng(center).setRadius(radius).setStyle({ opacity: dim ? 0.08 : 0.85, fillOpacity: dim ? 0.008 : 0.1 });
+    bubble.dot.setLatLng(center).setStyle({ fillOpacity: dim ? 0.08 : 0.9 });
+    bubble.label.textContent = `${group.label} · ${memberCount} ${memberCount === 1 ? 'member' : 'members'} · ${Math.round(radius / 1000)} km radius`;
+    if (track) {
+      if (bubble.trailWindow !== windowKey) {
+        bubble.history.push(center);
+        if (bubble.history.length > 6) bubble.history.shift();
+        bubble.trailWindow = windowKey;
+      } else bubble.history[bubble.history.length - 1] = center;
+      let longitude = center.lng;
+      const trail = [];
+      for (let j = bubble.history.length - 1; j >= 0; j--) {
+        const location = bubble.history[j];
+        longitude = longitudeNear(location.lng, longitude);
+        trail.push([location.lat, longitude]);
+      }
+      bubble.trail.setLatLngs(trail);
+    } else if (bubble.history.length) {
+      bubble.history.length = 0;
+      bubble.trailWindow = '';
+      bubble.trail.setLatLngs([]);
+    }
+  }
+  for (const [j, bubble] of previous.entries()) {
+    if (!used.has(j)) layers.bubbles.removeLayer(bubble.layer);
+  }
+  bubbles.set(group.id, next);
+  return added;
 }
 
 function renderMove(feature) {
@@ -316,7 +437,7 @@ function sync(name, features, predicate, create, highlight = false) {
 }
 
 function renderMoves(window) {
-  const moves = data.moves.features.filter(({ properties: p }) => overlaps(p.from_year, p.to_year, window) && admitted(p));
+  const moves = data.moves.features.filter(({ properties: p }) => overlaps(p.from_year, p.to_year, window) && visible(person(p)));
   let displayed = moves;
   if (moves.length > 150) {
     displayed = (focusedGroup ? moves.filter(({ properties }) => hasGroup(properties, focusedGroup)) : moves).slice(0, 150);
@@ -336,24 +457,83 @@ function addPersonTooltip(shape, p, description) {
     .on('click', () => showPerson(p.xref));
 }
 
+function renderGroupLayers(points, window, showHulls, showBubbles) {
+  const clustersByGroup = new Map();
+  const visibleMembers = new Map();
+  for (const feature of points) {
+    const p = feature.properties;
+    const precise = hullPrecision(p);
+    for (const id of person(p).groups) {
+      if (!checked(id)) continue;
+      let members = visibleMembers.get(id);
+      if (!members) visibleMembers.set(id, members = new Set());
+      members.add(p.xref);
+      if (!precise) continue;
+      let features = clustersByGroup.get(id);
+      if (!features) clustersByGroup.set(id, features = []);
+      features.push(feature);
+    }
+  }
+  let groups = data.groups.filter((group) => clustersByGroup.has(group.id) && overlaps(group.start, group.end, window));
+  const restrict = visibleMembers.size > 30;
+  if (restrict) {
+    if (focusedGroup) groups = groups.filter((group) => group.id === focusedGroup);
+    else groups.sort((a, b) => visibleMembers.get(b.id).size - visibleMembers.get(a.id).size)
+      .splice(showBubbles ? 15 : 10);
+  }
+  if (showHulls) layers.groups.clearLayers();
+  const bubbleIds = new Set();
+  const windowKey = $('mode').value === 'play' ? window.join(',') : '';
+  let addedBubbles = false;
+  for (const [index, group] of groups.entries()) {
+    const drawHull = showHulls && (!restrict || index < 10);
+    const clusters = spatialClusters(clustersByGroup.get(group.id), showBubbles);
+    if (showBubbles) {
+      bubbleIds.add(group.id);
+      if (renderBubbles(group, clusters, windowKey)) addedBubbles = true;
+    }
+    if (!drawHull) continue;
+    const dim = focusedGroup && group.id !== focusedGroup;
+    const options = { pane: 'groups', interactive: false, color: group.color, weight: 1.5,
+      opacity: dim ? 0.08 : 1, fillOpacity: dim ? 0.008 : 0.10 };
+    for (const cluster of clusters) {
+      const ring = hull(cluster.coordinates).map(latLng);
+      const shape = ring.length > 2 ? L.polygon(ring, options) : ring.length === 2
+        ? L.polyline(ring, options) : L.circleMarker(ring[0], { ...options, radius: 10 });
+      shape.addTo(layers.groups);
+    }
+  }
+  for (const [id, groupBubbles] of bubbles) {
+    if (bubbleIds.has(id)) continue;
+    for (const bubble of groupBubbles) layers.bubbles.removeLayer(bubble.layer);
+    bubbles.delete(id);
+  }
+  return addedBubbles;
+}
+
 function render() {
   animation = undefined;
   if (!data) return;
   const window = windowYears();
   lastWindow = window;
   const enabled = (name) => map.hasLayer(layers[name]);
-  const visible = (p) => inWindow(p, window) && admitted(p);
-  const selected = enabled('groups') ? new Map() : null;
+  const showHulls = enabled('groups'), showBubbles = enabled('bubbles');
   const showImprecise = $('imprecise-ranges').checked;
-  const points = enabled('people') || selected ? data.people.features.filter(({ properties }) =>
-    (showImprecise || !imprecisePoint(properties)) && visible(properties)) : [];
+  const points = enabled('people') || showHulls || showBubbles ? data.people.features.filter(({ properties: p }) =>
+    inWindow(p, window) && visible(person(p), showImprecise || !imprecisePoint(p))) : [];
   const addedNeighbourhoods = sync('neighbourhoods', data.neighbourhoods, (n) =>
-    overlaps(n.start, n.end, window), (n) => [
+    overlaps(n.start, n.end, window) && n.members.some((xref) => visible(data.persons[xref])), (n) => [
     L.circle(latLng(n.center), { radius: n.radius_km * 1000, color: '#167b65', weight: 1, fillOpacity: 0.12 })
-      .bindTooltip(element('span', `${n.surnames.join(', ')} · ${interval(n.start, n.end)} · ${n.families} families`)),
+      .bindTooltip(() => {
+        const members = n.members.filter((xref) => visible(data.persons[xref]));
+        const all = members.length === n.members.length;
+        const names = all ? n.surnames : [...new Set(members.map((xref) => data.persons[xref].surname).filter(Boolean))].sort();
+        const count = all ? `${n.families} families` : `${members.length} people`;
+        return element('span', [names.join(', '), interval(n.start, n.end), count].filter(Boolean).join(' · '));
+      }),
   ]);
-  const addedRanges = sync('ranges', data.ranges.features, ({ properties }) =>
-    (showImprecise || properties.radius_km <= 50) && visible(properties), (feature) => {
+  const addedRanges = sync('ranges', data.ranges.features, ({ properties: p }) =>
+    inWindow(p, window) && visible(person(p), showImprecise || p.radius_km <= 50), (feature) => {
     const p = feature.properties;
     const imprecise = p.radius_km > 50;
     return [addPersonTooltip(L.circle(point(feature), { radius: p.radius_km * 1000, color: colorFor(p),
@@ -378,45 +558,8 @@ function render() {
     return shapes;
   }, true);
   if (addedNeighbourhoods) layers.ranges.eachLayer((range) => range.bringToFront());
-  if (addedNeighbourhoods || addedRanges) layers.people.eachLayer((marker) => marker.bringToFront());
-  if (selected) {
-    layers.groups.clearLayers();
-    const visibleGroups = new Set();
-    const members = new Map();
-    for (const feature of points) {
-      const p = feature.properties;
-      for (const id of person(p).groups) {
-        if (!checked(id)) continue;
-        visibleGroups.add(id);
-        if (!hullPrecision(p)) continue;
-        if (!selected.has(id)) selected.set(id, []);
-        selected.get(id).push(feature.geometry.coordinates);
-      }
-    }
-    const restrict = visibleGroups.size > 30;
-    if (restrict && !focusedGroup) {
-      for (const id of selected.keys()) members.set(id, new Set());
-      for (const { properties: p } of points) {
-        for (const id of person(p).groups) members.get(id)?.add(p.xref);
-      }
-    }
-    let groups = data.groups.filter((group) => selected.has(group.id) && overlaps(group.start, group.end, window));
-    if (restrict) {
-      groups = focusedGroup ? groups.filter((group) => group.id === focusedGroup) : groups
-        .sort((a, b) => members.get(b.id).size - members.get(a.id).size).slice(0, 10);
-    }
-    for (const group of groups) {
-      const dim = focusedGroup && group.id !== focusedGroup;
-      const options = { pane: 'groups', interactive: false, color: group.color, weight: 1.5,
-        opacity: dim ? 0.08 : 1, fillOpacity: dim ? 0.008 : 0.10 };
-      for (const cluster of spatialClusters(selected.get(group.id))) {
-        const ring = hull(cluster.coordinates).map(latLng);
-        const shape = ring.length > 2 ? L.polygon(ring, options) : ring.length === 2
-          ? L.polyline(ring, options) : L.circleMarker(ring[0], { ...options, radius: 10 });
-        shape.addTo(layers.groups);
-      }
-    }
-  }
+  const addedBubbles = (showHulls || showBubbles) && renderGroupLayers(points, window, showHulls, showBubbles);
+  if (addedNeighbourhoods || addedRanges || addedBubbles) layers.people.eachLayer((marker) => marker.bringToFront());
   if (enabled('moves')) renderMoves(window);
   else $('move-hint').hidden = true;
 }
@@ -441,6 +584,7 @@ function showTreeStatus() {
 }
 
 function setFocus(id, label) {
+  if (focusedGroup !== id) clearBubbleTrails();
   focusedGroup = id;
   $('focus-chip').hidden = !id;
   $('focus-name').textContent = id ? `Showing: ${label}` : '';
@@ -462,15 +606,15 @@ function checkGroups(checked) {
   queueRender();
 }
 
-function focusGroup(group, displayLabel) {
+function focusGroup(group, displayLabel, bubbleCenter) {
   const window = windowYears();
   const precise = [], approximate = [];
   const showImprecise = $('imprecise-ranges').checked;
   if (overlaps(group.start, group.end, window)) {
     for (const feature of data.people.features) {
       const p = feature.properties;
-      if ((showImprecise || !imprecisePoint(p)) && inWindow(p, window) && hasGroup(p, group.id)) {
-        (hullPrecision(p) ? precise : approximate).push(feature.geometry.coordinates);
+      if (inWindow(p, window) && hasGroup(p, group.id) && visible(person(p), showImprecise || !imprecisePoint(p))) {
+        (hullPrecision(p) ? precise : approximate).push(feature);
       }
     }
   }
@@ -482,10 +626,55 @@ function focusGroup(group, displayLabel) {
     return;
   }
   const key = window.join(',');
-  const index = previous?.window === key ? (previous.index + 1) % clusters.length : 0;
+  let index = previous?.window === key ? (previous.index + 1) % clusters.length : 0;
+  if (bubbleCenter) {
+    let nearest = Infinity;
+    for (const [i, cluster] of clusters.entries()) {
+      for (const coordinates of cluster.coordinates) {
+        const distance = map.distance(bubbleCenter, latLng(coordinates));
+        if (distance >= nearest) continue;
+        index = i;
+        nearest = distance;
+      }
+    }
+  }
   focusSteps.set(group.id, { index, window: key });
   fit(L.latLngBounds(clusters[index].coordinates.map(latLng)));
   $('status').textContent = `${displayLabel} · cluster ${index + 1} of ${clusters.length}`;
+}
+
+function updateDistanceLabel() {
+  const description = ['Direct line', '+ siblings', '+ nieces/nephews & cousins’ parents'][maxDistance] ?? '+ further cousins';
+  const label = `${maxDistance} ${description}`;
+  $('distance-label').textContent = label;
+  $('distance').setAttribute('aria-valuetext', label);
+}
+
+function updateGroupAvailability() {
+  // Keep unchecked groups available so people can turn them back on.
+  availableGroups = [];
+  for (const group of sortedGroups) {
+    let memberCount = 0;
+    for (const xref of group.members) {
+      if (visible(data.persons[xref], true, false)) memberCount++;
+    }
+    if (memberCount) availableGroups.push({ group, memberCount });
+  }
+  if (focusedGroup && !availableGroups.some(({ group }) => group.id === focusedGroup)) setFocus(null);
+}
+
+function applyRelationshipFilter() {
+  if (!data?.meta.root) return;
+  includeInLaws = $('include-in-laws').checked;
+  updateDistanceLabel();
+  updateGroupAvailability();
+  focusSteps.clear();
+  clearBubbleTrails();
+  populateGroups();
+  countDecades();
+  drawHistogram();
+  queueRender();
+  queueUrl();
 }
 
 function populateGroups() {
@@ -494,15 +683,15 @@ function populateGroups() {
   $('check-none').disabled = disabledGroups.size === sortedGroups.length;
   $('check-all').disabled = !disabledGroups.size;
   const query = $('group-query').value.trim().toLowerCase();
-  const matches = query ? sortedGroups.filter((group) => group.label.toLowerCase().includes(query)
-    || group.surnames.some((name) => name.toLowerCase().includes(query))) : sortedGroups;
+  const matches = query ? availableGroups.filter(({ group }) => group.label.toLowerCase().includes(query)
+    || group.surnames.some((name) => name.toLowerCase().includes(query))) : availableGroups;
   const shown = Math.min(50, matches.length);
   $('group-count').textContent = `Showing ${shown} of ${matches.length} ${query ? 'matching ' : ''}groups`;
   // Keep the Ungrouped checkbox accessible even when the regular list is capped.
-  const pseudo = matches.find((group) => group.id === ungrouped);
+  const pseudo = matches.find(({ group }) => group.id === ungrouped);
   const shownGroups = pseudo && matches.length > shown
     ? [...matches.slice(0, shown - 1), pseudo] : matches.slice(0, shown);
-  for (const group of shownGroups) {
+  for (const { group, memberCount } of shownGroups) {
     const item = element('li', null, list);
     const row = element('div', null, item);
     row.className = 'row';
@@ -542,7 +731,7 @@ function populateGroups() {
       }, row).setAttribute('aria-label', `Focus ${displayLabel}`);
     }
     const meta = [displayLabel === shortNames ? '' : shortNames, group.generation != null ? `Gen. ${group.generation}` : '',
-      group.side, `${group.memberCount ?? group.members.length} members`];
+      group.side, `${memberCount} members`];
     element('small', meta.filter(Boolean).join(' · '), item).title = fullSurnames;
   }
   if (!matches.length) element('li', query ? 'No matching groups.' : 'No family groups.', list);
@@ -565,17 +754,21 @@ function sampleDetail(xref) {
 function focusPerson(xref) {
   const features = people.get(xref);
   if (!features?.length) return false;
+  const record = data.persons[xref];
+  if (!visible(record)) return false;
+  const eligible = $('imprecise-ranges').checked ? features : features.filter(({ properties }) => !imprecisePoint(properties));
+  if (!eligible.length) return false;
   let window = windowYears();
-  let visible = features.filter(({ properties }) => inWindow(properties, window));
-  if (!visible.length) {
-    const year = Math.min(years[1], Math.max(years[0], features[0].properties.year_from));
+  let pointsInWindow = eligible.filter(({ properties }) => inWindow(properties, window));
+  if (!pointsInWindow.length) {
+    const year = Math.min(years[1], Math.max(years[0], eligible[0].properties.year_from));
     if ($('mode').value === 'play') $('current').value = year;
     else $('start').value = $('end').value = year;
     showTime();
     window = windowYears();
-    visible = features.filter(({ properties }) => inWindow(properties, window));
+    pointsInWindow = eligible.filter(({ properties }) => inWindow(properties, window));
   }
-  fit(L.latLngBounds((visible.length ? visible : features).map(point)));
+  fit(L.latLngBounds((pointsInWindow.length ? pointsInWindow : eligible).map(point)));
   return true;
 }
 
@@ -601,7 +794,7 @@ async function showPerson(xref, refocus = false) {
   try {
     const p = sample ? sampleDetail(xref) : await json('person', { xref }, request.signal);
     if (request.signal.aborted) return;
-    if (refocus && !focused) {
+    if (refocus && !focused && !people.has(xref) && !data?.meta.root) {
       const bounds = L.latLngBounds([]);
       for (const row of p.presence) {
         if (row.lat != null && row.lon != null) bounds.extend([row.lat, row.lon]);
@@ -610,6 +803,8 @@ async function showPerson(xref, refocus = false) {
     }
     panel.replaceChildren();
     element('h2', p.name, panel);
+    const record = data?.persons[xref];
+    if (record?.distance != null) element('p', `Distance ${record.distance}${record.in_law ? ' · in-law' : ''}`, panel);
     element('p', `Born: ${p.birth ?? 'Unknown'} · Died: ${p.death ?? 'Unknown'}`, panel);
     if (p.weakest_link_grade != null) element('p', `Weakest link grade: ${p.weakest_link_grade}`, panel);
     detailList(panel, 'Presence timeline', p.presence, (row, item) => {
@@ -668,6 +863,7 @@ function setMode(mode) {
     $('end').value = Math.min(years[1], year + width);
   }
   $('mode').value = mode;
+  if (mode !== 'play') clearBubbleTrails();
   $('play-options').hidden = $('play-slider').hidden = mode !== 'play';
   $('window-sliders').hidden = mode !== 'window';
   showTime();
@@ -683,7 +879,7 @@ function togglePlay() {
 
 async function load(root = requestedRoot) {
   requestedRoot = root;
-  updateUrl();
+  $('relationship-filter').hidden = true;
   layerRequest?.abort();
   searchRequest?.abort();
   detailRequest?.abort();
@@ -697,10 +893,20 @@ async function load(root = requestedRoot) {
   try {
     const result = sample && data ? data : await (sample
       ? json('sample-layers.json', null, request.signal)
-      : json('layers', { root, groups: $('group-mode').value }, request.signal));
+      : json('layers', { root, groups: $('group-mode').value, distance_max: 6 }, request.signal));
     if (request.signal.aborted) return;
     stop();
     data = result;
+    $('relationship-filter').hidden = !data.meta.root;
+    if (data.meta.root) {
+      const slider = $('distance');
+      slider.max = data.meta.max_distance_present ?? 0;
+      maxDistance = Math.min(requestedDistance, +slider.max);
+      slider.value = maxDistance;
+      includeInLaws = $('include-in-laws').checked;
+      updateDistanceLabel();
+    }
+    updateUrl();
     detailRequest?.abort();
     $('details').hidden = true;
     disabledGroups.clear();
@@ -708,6 +914,7 @@ async function load(root = requestedRoot) {
     setFocus(null);
     people.clear();
     for (const layer of Object.values(layers)) layer.clearLayers();
+    bubbles.clear();
     active.clear();
     activeFocus.clear();
     cachedShapes = new WeakMap();
@@ -715,11 +922,14 @@ async function load(root = requestedRoot) {
       (a.generation ?? Infinity) - (b.generation ?? Infinity) || b.members.length - a.members.length || a.label.localeCompare(b.label));
     groupIds.clear();
     for (const { id } of sortedGroups) groupIds.add(id);
-    let ungroupedCount = 0;
-    for (const record of Object.values(data.persons)) {
-      if (!record.groups.some((id) => groupIds.has(id))) ungroupedCount++;
+    const ungroupedMembers = [];
+    for (const [xref, record] of Object.entries(data.persons)) {
+      if (!record.groups.some((id) => groupIds.has(id))) ungroupedMembers.push(xref);
     }
-    sortedGroups.push({ id: ungrouped, label: 'Ungrouped', surnames: [], color: neutral, memberCount: ungroupedCount });
+    if (ungroupedMembers.length) {
+      sortedGroups.push({ id: ungrouped, label: 'Ungrouped', surnames: [], color: neutral, members: ungroupedMembers });
+    }
+    updateGroupAvailability();
     for (const feature of data.people.features) {
       const { xref } = feature.properties;
       if (!people.has(xref)) people.set(xref, []);
@@ -752,7 +962,7 @@ async function load(root = requestedRoot) {
     const showImprecise = $('imprecise-ranges').checked;
     for (const feature of data.people.features) {
       const p = feature.properties;
-      if ((showImprecise || !imprecisePoint(p)) && inWindow(p, window)) bounds.extend(point(feature));
+      if (inWindow(p, window) && visible(person(p), showImprecise || !imprecisePoint(p))) bounds.extend(point(feature));
     }
     if (bounds.isValid()) fit(bounds);
     else if (map.getZoom() == null) map.setView([32, 0], 2);
@@ -819,6 +1029,7 @@ function init() {
         layer.remove();
         layer.clearLayers();
         active.delete(toggle.value);
+        if (toggle.value === 'bubbles') bubbles.clear();
       }
       queueRender();
     });
@@ -856,6 +1067,7 @@ function init() {
       clearTimeout(animation);
       animation = undefined;
       for (const layer of Object.values(layers)) layer.clearLayers();
+      bubbles.clear();
       active.clear();
       activeFocus.clear();
       $('move-hint').hidden = true;
@@ -863,6 +1075,7 @@ function init() {
       data = undefined;
       people.clear();
       sortedGroups = [];
+      availableGroups = [];
       groupIds.clear();
       disabledGroups.clear();
       cachedShapes = new WeakMap();
@@ -875,8 +1088,14 @@ function init() {
     load();
   });
   $('group-mode').addEventListener('change', () => load());
+  $('distance').addEventListener('input', () => {
+    requestedDistance = maxDistance = +$('distance').value;
+    applyRelationshipFilter();
+  });
+  $('include-in-laws').addEventListener('change', applyRelationshipFilter);
   $('group-query').addEventListener('input', populateGroups);
   $('imprecise-ranges').addEventListener('change', () => {
+    clearBubbleTrails();
     if (data) {
       countDecades();
       drawHistogram();
