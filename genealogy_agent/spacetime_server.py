@@ -176,7 +176,7 @@ def start_visualizer(workflow_factory, config):
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
 
     server = ThreadingHTTPServer(
-        (settings.get("host", "127.0.0.1"), settings.get("port", 8790)),
+        (settings.get("host", "127.0.0.1"), settings.get("port", 8796)),
         Handler,
     )
     try:

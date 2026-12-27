@@ -57,7 +57,7 @@ Rules:
 `person_detail`: {xref, name, birth, death, presence timeline (probable_locations), home_ranges, groups, parents/spouses/children (xref + name), weakest link grade}.
 
 ## 2. HTTP server (unit Server): `genealogy_agent/spacetime_server.py`
-- stdlib `http.server.ThreadingHTTPServer`, bound to `visualizer.host` (default 127.0.0.1), port `visualizer.port` (default 8790).
+- stdlib `http.server.ThreadingHTTPServer`, bound to `visualizer.host` (default 127.0.0.1), port `visualizer.port` (default 8796).
 - Routes:
   - `GET /` → 302 to `/spacetime/`
   - `GET /spacetime/` and its static assets from `genealogy_agent/web/spacetime/`
@@ -67,7 +67,7 @@ Rules:
   - `GET /api/spacetime/health` → {"ok": true, "tree": ...}
   - JSON content type, gzip when the client accepts it, 400 on bad params, 404 unknown xref, no directory listing, path traversal blocked.
 - `start_visualizer(workflow_factory, config) -> server` runs in a daemon thread; `workflow_factory()` returns the current ResearchWorkflow (so reloads are picked up).
-- Started from the bus agent when `visualizer.enabled` is true (default false); add `visualizer: {enabled: true, host: 127.0.0.1, port: 8790}` to deploy/config.tolltop.yaml; document access via `ssh -L 8790:localhost:8790 tolltop-ai` then http://localhost:8790/.
+- Started from the bus agent when `visualizer.enabled` is true (default false); add `visualizer: {enabled: true, host: 127.0.0.1, port: 8796}` to deploy/config.tolltop.yaml; document access via `ssh -L 8796:localhost:8796 tolltop-ai` then http://localhost:8796/.
 
 ## 3. Front end (unit Frontend): `genealogy_agent/web/spacetime/{index.html, app.js, app.css, sample-layers.json}`
 - No build step. Leaflet 1.9 from unpkg (pinned version + SRI) and OSM tiles (attribution shown). No other libraries.
