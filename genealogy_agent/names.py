@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import cache, lru_cache
+from heapq import nlargest
 from importlib.resources import files
 import re
 import unicodedata
@@ -138,8 +139,8 @@ def dm_soundex(name: str) -> frozenset[str]:
 def given_key(given: str) -> str:
     """Canonical spelling for grouping recurring given names (not a person identifier)."""
     words = name_part(given).split()
-    if len(words) == 2 and words[0] in {'johann', 'johannes', 'joannes', 'anna'}:
-        words = words[1:]
+    if len(words) > 1 and words[0] in {'johann', 'johannes', 'joannes', 'anna'}:
+        return _GIVEN.get(words[1], words[1])
     return ' '.join(_GIVEN.get(word, word) for word in words)
 
 
@@ -198,6 +199,14 @@ def _typo(a, b):
     return ''
 
 
+def sex_conflict(a, b) -> bool:
+    return {_sex_key(a), _sex_key(b)} == {'M', 'F'}
+
+
+def _sex_key(sex) -> str:
+    return str(sex or '').strip().upper()[:1]
+
+
 @dataclass(frozen=True)
 class NameMatch:
     score: float
@@ -250,8 +259,7 @@ def name_match(
     a_sex=None, b_sex=None, a_variants=(), b_variants=(), surname_groups=(),
 ) -> NameMatch:
     """Compare two names without treating phonetic similarity as identity evidence."""
-    sa, sb = (str(sex or '').strip().upper()[:1] for sex in (a_sex, b_sex))
-    if {sa, sb} == {'M', 'F'}:
+    if sex_conflict(a_sex, b_sex):
         return NameMatch(0, 'mismatch', ('recorded sexes conflict',))
     surname = surname_match(a_surname, b_surname, a_variants=a_variants,
                             b_variants=b_variants, surname_groups=surname_groups)
@@ -268,6 +276,7 @@ def name_match(
     first_a, first_b = a.split()[0], b.split()[0]
     if min(len(first_a), len(first_b)) == 1 and first_a[0] == first_b[0]:
         return NameMatch(.58 * surname.score, 'initial', (*surname.reasons, 'initial agrees'))
+    sa, sb = _sex_key(a_sex), _sex_key(b_sex)
     if sa == sb and sa in {'M', 'F'} and min(len(a), len(b)) >= 3 and _single_edit(a, b):
         return NameMatch(.79 * surname.score, 'typo', (*surname.reasons, 'one-letter given edit'))
     return NameMatch(0, 'mismatch', (*surname.reasons, 'given names differ'))
@@ -285,20 +294,18 @@ def surname_keys(surname: str) -> frozenset[str]:
                       *('d:' + code for code in dm_soundex(surname))})
 
 
-def name_variants_index(names, aliases=None):
-    """Index compatible given/surname/sex tuples for one-to-one graph matching."""
-    aliases = aliases or {}
+def name_variants_index(names):
+    """Index compatible name tuples and their individual supported aliases."""
     buckets = defaultdict(set)
     matches = {name: {name} for name in names}
     for name in sorted(names):
-        given, surname, sex = name
-        variants = aliases.get(name, ())
+        given, surname, sex, variants = name
         keys = {key for value in (surname, *variants) for key in surname_keys(value)}
         candidates = {other for key in keys for other in buckets[key]}
         for other in candidates:
-            og, os, sx = other
+            og, os, sx, other_variants = other
             if name_match(given, surname, og, os, a_sex=sex, b_sex=sx,
-                          a_variants=variants, b_variants=aliases.get(other, ())).score >= .76:
+                          a_variants=variants, b_variants=other_variants).score >= .76:
                 matches[name].add(other)
                 matches[other].add(name)
         for key in keys:
@@ -315,26 +322,25 @@ def name_candidates(given: str, surname: str, *, sex=None, pool, min_score=.25, 
     compact = _surname(surname)
     given_group = given_key(given)
     keys = surname_keys(surname)
-    ranked = []
-    for other_given, other_surname, other_sex, item in pool:
-        other = _surname(other_surname)
-        equivalent = bool(given_group and given_group == given_key(other_given))
-        blocked_in = keys & surname_keys(other_surname)
-        same_initial = compact[:1] == other[:1] and bool(compact)
-        if not (blocked_in or equivalent or same_initial):
-            continue
-        result = name_match(given, surname, other_given, other_surname,
-                            a_sex=sex, b_sex=other_sex)
-        if result.kind == 'mismatch' or result.score <= .35:
-            if result.reasons == ('recorded sexes conflict',):
+
+    def candidates():
+        for other_given, other_surname, other_sex, item in pool:
+            other = _surname(other_surname)
+            equivalent = bool(given_group and given_group == given_key(other_given))
+            shared_key = not keys.isdisjoint(surname_keys(other_surname))
+            same_initial = bool(compact and other and compact[0] == other[0])
+            if not (shared_key or equivalent or same_initial) or sex_conflict(sex, other_sex):
                 continue
-            if equivalent and same_initial and _single_edit(compact, other):
-                result = NameMatch(.29, 'weak', ('given names agree; possible surname typo',))
-            elif blocked_in:
-                result = NameMatch(.28, 'weak', ('surname spelling or code agrees',))
-            elif equivalent:
-                result = NameMatch(.25, 'weak', ('equivalent given names only',))
-        if result.score > 0 and result.score >= min_score:
-            ranked.append((item, result))
-    ranked.sort(key=lambda entry: -entry[1].score)
-    return ranked[:limit]
+            result = name_match(given, surname, other_given, other_surname,
+                                a_sex=sex, b_sex=other_sex)
+            if result.score <= .35:
+                if equivalent and same_initial and _single_edit(compact, other):
+                    result = NameMatch(.29, 'weak', ('given names agree; possible surname typo',))
+                elif shared_key:
+                    result = NameMatch(.28, 'weak', ('surname spelling or code agrees',))
+                elif equivalent:
+                    result = NameMatch(.25, 'weak', ('equivalent given names only',))
+            if result.score > 0 and result.score >= min_score:
+                yield item, result
+
+    return nlargest(limit, candidates(), key=lambda entry: entry[1].score)

@@ -12,26 +12,17 @@ from .config import load_config
 from .external.links import parse_apid
 from .forest import load_forest_from_config
 from .gedcom_parser import Citation, GedcomTree, parse_year
-from .overlay import SUPPORTED, VerificationOverlay
+from .names import given_key, name_variants_index, sex_conflict, usable_name_part
+from .overlay import SUPPORTED, VerificationOverlay, supported_name_variants
 from .source_quality import classify_source
-from .verification import _fold, _place_parts
+from .verification import _place_parts
 
 KINDS = ("place_decade", "shared_record", "name_set")
-_Name = tuple[str, str, str]  # folded given name, folded surname, recorded sex
+_Name = tuple[str, str, str, tuple[str, ...]]  # given, surname, sex, supported aliases
 _Location = tuple[str, int]
 _Edge = tuple[str, str, str]
-_PLACEHOLDERS = {"n", "nn", "n n", "unknown", "unnamed", "unidentified", "vrouw"}
 _MAX_RECORD_MEMBERS = 12
 ANOMALY_KINDS = ("kin_place_gap", "name_set_duplicate", "shared_record_split")
-_GIVEN_VARIANTS = {
-    "johann": "john", "johannes": "john", "hans": "john",
-    "jakob": "jacob", "maria": "mary", "catharina": "catherine",
-    "elisabetha": "elizabeth", "georg": "george",
-}
-_SURNAME_VARIANTS = {
-    "smyth": "smith", "mueller": "muller", "mulle": "muller",
-    "bruk": "bruck", "rucke": "rucker", "ruke": "rucker",
-}
 _COUNTY_LABEL = re.compile(r"\b(?:county|parish|borough|census area)\b", re.IGNORECASE)
 _KNOWN_SEXES = frozenset({"M", "F"})
 
@@ -102,55 +93,6 @@ def _location_parts(place: str, *, query: bool = False) -> tuple[str, ...]:
     return parts[-3:-1] if len(parts) >= 4 else parts[-2:]
 
 
-def _name_part(value: str) -> str:
-    return " ".join("".join(c if c.isalnum() else " " for c in _fold(value)).split())
-
-
-def _usable_name_part(value: str) -> str:
-    part = _name_part(value)
-    if not part or part in _PLACEHOLDERS or part.split()[0] in _PLACEHOLDERS:
-        return ""
-    return part
-
-
-def _fold_given(given: str) -> str:
-    return " ".join(_GIVEN_VARIANTS.get(word, word) for word in given.split())
-
-
-def _fold_surname(surname: str) -> str:
-    return _SURNAME_VARIANTS.get(surname, surname)
-
-
-def _name_variants(names: set[_Name]) -> dict[_Name, set[_Name]]:
-    """Index exact normalized names and one-letter given-name edits of the same known sex."""
-    exact = defaultdict(list)
-    substitutions = defaultdict(list)
-    variants = {name: {name} for name in names}
-    for name in names:
-        given, surname, sex = name
-        for other in exact[given, surname]:
-            if not sex or not other[2]:
-                variants[name].add(other)
-                variants[other].add(name)
-        exact[given, surname].append(name)
-        if sex not in _KNOWN_SEXES or len(given) < 4:
-            continue
-        for pos, char in enumerate(given):
-            if not char.isalpha():
-                continue
-            short = given[:pos] + given[pos + 1:]
-            shorter = (short, surname, sex)
-            if shorter in names:
-                variants[name].add(shorter)
-                variants[shorter].add(name)
-            bucket = substitutions[surname, sex, pos, short]
-            for variant in bucket:
-                variants[name].add(variant)
-                variants[variant].add(name)
-            bucket.append(name)
-    return variants
-
-
 def _name_similarity(left: Counter, right: Counter, variants: dict) -> tuple[int, int, int]:
     """Match distinct names one-to-one; count recurrences separately from set overlap."""
     if not left or not right:
@@ -195,10 +137,10 @@ class TreeGraph:
         for xref, person in tree.persons.items():
             if (birth := person.birth_year) is not None:
                 self._births[xref] = birth
-            if given := _usable_name_part(person.given_name):
-                self._given[xref] = _fold_given(given)
-                if surname := _usable_name_part(person.surname):
-                    self._names[xref] = (given, surname)
+            if given := usable_name_part(person.given_name):
+                self._given[xref] = given_key(given)
+                if usable_name_part(person.surname):
+                    self._names[xref] = (given, person.surname)
         self._edges: dict[_Edge, tuple[float, str]] = {}
         self._parents: dict[str, set[str]] = defaultdict(set)
         self._kin: dict[str, set[str]] = defaultdict(set)
@@ -215,6 +157,10 @@ class TreeGraph:
             if (quality := classify_source(source.title)).tier == "authored"
             or quality.category == "compiled_index"
         }
+        self._aliases = (
+            overlay_assertions.name_variants if isinstance(overlay_assertions, VerificationOverlay)
+            else supported_name_variants(overlay_assertions or ())
+        )
         assertions = (_overlay_rows(overlay_assertions)
                       if isinstance(overlay_assertions, VerificationOverlay)
                       else overlay_assertions or ())
@@ -377,6 +323,8 @@ class TreeGraph:
                     other_year, second = births[j]
                     if other_year - year > 2:
                         break
+                    if sex_conflict(self._tree.persons[first].sex, self._tree.persons[second].sex):
+                        continue
                     pair = (first, second) if first < second else (second, first)
                     if pair not in seen:
                         seen.add(pair)
@@ -390,9 +338,10 @@ class TreeGraph:
     @cached_property
     def _name_matches(self) -> list[_NameMatch]:
         folded = {
-            xref: (self._given[xref], _fold_surname(surname),
-                   sex if (sex := self._tree.persons[xref].sex) in _KNOWN_SEXES else "")
-            for xref, (_, surname) in self._names.items()
+            xref: (given, surname,
+                   sex if (sex := self._tree.persons[xref].sex) in _KNOWN_SEXES else "",
+                   self._aliases.get(xref, ()))
+            for xref, (given, surname) in self._names.items()
         }
         families = []
         index = defaultdict(set)
@@ -421,7 +370,7 @@ class TreeGraph:
                 xref, people, couple, names, couple_names, activity, self._birth_decades(couple),
             ))
 
-        variants = _name_variants(set(index))
+        variants = name_variants_index(index)
         for i, family in enumerate(families):
             candidates = Counter()
             for name in family.names:

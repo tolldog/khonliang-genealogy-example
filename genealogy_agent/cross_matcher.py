@@ -13,11 +13,14 @@ Scoring weights:
 """
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import List, Optional
 
+from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.forest import QualifiedPerson, TreeForest
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.names import name_match, surname_keys, surname_match
 
 
 @dataclass
@@ -63,8 +66,14 @@ W_FAMILY = 0.15
 class CrossMatcher:
     """Heuristic-based cross-tree person matching."""
 
-    def __init__(self, forest: TreeForest):
+    def __init__(self, forest: TreeForest, evidence_store: EvidenceStore | None = None):
         self.forest = forest
+        self._evidence_store = evidence_store
+
+    def _aliases(self, tree_name):
+        if self._evidence_store is None:
+            return {}
+        return self._evidence_store.verification_overlay(tree_name).name_variants
 
     def scan(
         self,
@@ -83,22 +92,27 @@ class CrossMatcher:
         if not ta or not tb:
             return []
 
-        # Build surname index for tree B
-        surname_index_b: Dict[str, List[Person]] = {}
+        aliases_a, aliases_b = self._aliases(tree_a), self._aliases(tree_b)
+        surname_index_b: dict[str, set[str]] = defaultdict(set)
         for person in tb.persons.values():
-            key = person.surname.lower()
-            if key:
-                surname_index_b.setdefault(key, []).append(person)
+            for surname in (person.surname, *aliases_b.get(person.xref, ())):
+                for key in surname_keys(surname):
+                    surname_index_b[key].add(person.xref)
 
         candidates: List[MatchCandidate] = []
         for person_a in ta.persons.values():
-            key = person_a.surname.lower()
-            if not key or key not in surname_index_b:
-                continue
-
-            for person_b in surname_index_b[key]:
+            a_variants = aliases_a.get(person_a.xref, ())
+            xrefs = {xref for surname in (person_a.surname, *a_variants)
+                     for key in surname_keys(surname) for xref in surname_index_b.get(key, ())}
+            for xref in sorted(xrefs):
+                person_b = tb.persons[xref]
+                b_variants = aliases_b.get(xref, ())
+                if surname_match(person_a.surname, person_b.surname,
+                                 a_variants=a_variants, b_variants=b_variants).score < .7:
+                    continue
                 match = self.score_pair(
-                    person_a, person_b, ta, tb, tree_a, tree_b
+                    person_a, person_b, ta, tb, tree_a, tree_b,
+                    name_variants=(a_variants, b_variants),
                 )
                 if match.score >= min_score:
                     candidates.append(match)
@@ -130,10 +144,14 @@ class CrossMatcher:
         self,
         a: Person, b: Person,
         tree_a: GedcomTree, tree_b: GedcomTree,
-        name_a: str, name_b: str,
+        name_a: str, name_b: str, *, name_variants=None,
     ) -> MatchCandidate:
         """Score a pair of persons across all dimensions."""
-        ns = self._name_score(a, b)
+        if name_variants is None:
+            name_variants = (self._aliases(name_a).get(a.xref, ()),
+                             self._aliases(name_b).get(b.xref, ()))
+        ns = name_match(a.given_name, a.surname, b.given_name, b.surname, a_sex=a.sex, b_sex=b.sex,
+                        a_variants=name_variants[0], b_variants=name_variants[1]).score
         ds = self._date_score(a, b)
         ps = self._place_score(a, b)
         fs = self._family_score(a, b, tree_a, tree_b)
@@ -155,35 +173,6 @@ class CrossMatcher:
             family_score=fs,
             conflicts=conflicts,
         )
-
-    def _name_score(self, a: Person, b: Person) -> float:
-        """Score name similarity. Surname match is 0.6 base."""
-        if not a.surname or not b.surname:
-            return 0.0
-
-        score = 0.0
-        # Surname comparison
-        if a.surname.lower() == b.surname.lower():
-            score = 0.6
-        else:
-            return 0.0  # pre-filter should prevent this
-
-        # Given name comparison
-        ga = a.given_name.lower()
-        gb = b.given_name.lower()
-        if not ga or not gb:
-            return score
-
-        if ga == gb:
-            score += 0.4
-        elif ga.startswith(gb) or gb.startswith(ga):
-            # Nickname/abbreviation match (e.g., "Wm" matches "William")
-            score += 0.25
-        elif ga[0] == gb[0]:
-            # Same initial
-            score += 0.1
-
-        return min(1.0, score)
 
     def _date_score(self, a: Person, b: Person) -> float:
         """Score date proximity. Same year = 1.0, -0.1 per year apart."""
@@ -236,9 +225,8 @@ class CrossMatcher:
         spouses_b = tree_b.get_spouses(b.xref)
         if spouses_a and spouses_b:
             checks += 1
-            a_surnames = {s.surname.lower() for s in spouses_a if s.surname}
-            b_surnames = {s.surname.lower() for s in spouses_b if s.surname}
-            if a_surnames & b_surnames:
+            if any(surname_match(a.surname, b.surname).score >= .76
+                   for a in spouses_a for b in spouses_b):
                 score += 1.0
 
         # Compare parent surnames
@@ -246,9 +234,8 @@ class CrossMatcher:
         parents_b = tree_b.get_parents(b.xref)
         if parents_a and parents_b:
             checks += 1
-            a_names = {p.surname.lower() for p in parents_a if p.surname}
-            b_names = {p.surname.lower() for p in parents_b if p.surname}
-            if a_names & b_names:
+            if any(surname_match(a.surname, b.surname).score >= .76
+                   for a in parents_a for b in parents_b):
                 score += 1.0
 
         # Compare child count (rough proxy)

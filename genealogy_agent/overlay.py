@@ -10,6 +10,16 @@ from .source_quality import classify_source
 SUPPORTED = frozenset({"supported", "confirmed"})
 
 
+def supported_name_variants(rows) -> dict[str, tuple[str, ...]]:
+    """Use only variants supported by a linked source, never proposed/refuted guesses."""
+    variants = defaultdict(dict)
+    for row in rows:
+        if (row["predicate"] == "name_variant" and row["status"] in SUPPORTED
+                and row["evidence_ids"] and (value := row["obj"].strip())):
+            variants[row["subject"]][value] = None
+    return {xref: tuple(sorted(values)) for xref, values in variants.items()}
+
+
 @dataclass(frozen=True)
 class ResearchAssertion:
     id: int
@@ -26,6 +36,7 @@ class VerificationOverlay:
     vitals: Mapping[str, tuple[ResearchAssertion, ...]]
     corrections: Mapping[str, tuple[int, ...]]
     evidence_tiers: Mapping[int, str]
+    name_variants: Mapping[str, tuple[str, ...]]
 
     @staticmethod
     def edge_key(kind: str, a: str, b: str) -> tuple[str, str, str]:
@@ -52,7 +63,13 @@ class VerificationOverlay:
                     if row["evidence_kind"] in {"tree_profile", "note", "catalog"}:
                         tier = "authored"
                     evidence_tiers[evidence_id] = tier
+        aliases = supported_name_variants(
+            {**row, "evidence_ids": ids} for row, ids in grouped_assertions.values()
+            if row["predicate"] == "name_variant"
+        )
         for row, ids in grouped_assertions.values():
+            if row["predicate"] == "name_variant":
+                continue
             assertion = ResearchAssertion(
                 row["id"], row["status"], row["confidence"], row["note"], tuple(ids), row["source"],
             )
@@ -69,4 +86,4 @@ class VerificationOverlay:
             return MappingProxyType({key: tuple(values) for key, values in mapping.items()})
 
         return cls(freeze(relationships), freeze(vitals), freeze(grouped_corrections),
-                   MappingProxyType(evidence_tiers))
+                   MappingProxyType(evidence_tiers), MappingProxyType(aliases))

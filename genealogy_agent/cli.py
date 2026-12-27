@@ -247,9 +247,12 @@ def cmd_match(args):
         print(f"Person '{args.name}' not found in {name_a}.")
         return
 
-    # Search tree B for matches
+    # Search tree B using the same surname comparison as the batch scan.
+    from genealogy_agent.names import surname_match
+
     tree_b = forest.get_tree(name_b)
-    matches = tree_b.search_persons(person_a.surname)
+    matches = [person for person in tree_b.persons.values()
+               if surname_match(person_a.surname, person.surname).score >= .7]
     if not matches:
         print(f"No persons with surname '{person_a.surname}' in {name_b}.")
         return
@@ -372,7 +375,8 @@ def cmd_config(args):
         with open(config_path, "w") as f:
             yaml.dump(raw, f, default_flow_style=False, sort_keys=False)
         print(f"Updated {args.key} = {new_val} in {config_path}")
-        print("Restart the server for changes to take effect, or use !config in chat for live updates.")
+        print("Restart the server for changes to take effect, "
+              "or use !config in chat for live updates.")
     except Exception as e:
         print(f"Failed to update config: {e}")
 
@@ -435,7 +439,8 @@ def main():
 
     p_import = sub.add_parser("import", help="Import GEDCOM with sanity checking")
     p_import.add_argument("file", help="GEDCOM file to import")
-    p_import.add_argument("--name", default=None, help="Tree name (derived from filename if omitted)")
+    p_import.add_argument("--name", default=None,
+                          help="Tree name (derived from filename if omitted)")
 
     p_export = sub.add_parser("export", help="Export a tree to GEDCOM format")
     p_export.add_argument("tree_name", help="Tree name to export (from config)")

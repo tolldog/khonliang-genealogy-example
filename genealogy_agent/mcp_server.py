@@ -115,6 +115,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "`tree_migration` follows a line's places over time.",
             "4. Inspect: `tree_gaps` surfaces missing/uncertain relationships; "
             "`research_avenues` prioritizes concrete record sets and searches for a line. "
+            "`surname_lines` lists paternal spellings and search keys for dead ends. "
             "`tree_context <name>` returns the raw LLM context for one person (what "
             "the agent sees) — it takes a person NAME, not a free-text query.",
         ]
@@ -149,7 +150,8 @@ class GenealogyMCPServer(KhonliangMCPServer):
             "# Tool catalog (this server)\n",
             "TREE: tree_summary, tree_search, tree_person, tree_ancestors, "
             "tree_descendants, tree_migration, tree_context (raw context for one "
-            "person by name), tree_gaps, research_avenues (prioritized record leads).",
+            "person by name), tree_gaps, research_avenues (prioritized record leads), "
+            "surname_lines (paternal spellings and dead ends).",
         ]
         if has_forest:
             forest_line = "FOREST: forest_list, forest_search"
@@ -335,7 +337,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             """Prioritize record searches for direct ancestors, or the whole tree.
 
             kinds: comma-separated conflict, immigrant, dead_end, census_gap,
-            unsourced_vital, missing_vital (empty selects all).
+            unsourced_vital, missing_vital, surname_line (empty selects all).
             format: markdown or json.
             """
             from genealogy_agent.research_avenues import render_avenues
@@ -350,6 +352,24 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 )
                 return (result["markdown"] if format == "markdown" else
                         json.dumps(result["avenues"], indent=2, ensure_ascii=False))
+            except (LookupError, ValueError) as exc:
+                return str(exc)
+
+        @app.tool()
+        def surname_lines(name: str = "", xref: str = "", generations: int = 12) -> str:
+            """Trace paternal lines with observed surnames, places, dates, and search keys."""
+            from genealogy_agent.queries import resolve_person
+            from genealogy_agent.surname_lines import surname_lines as find_lines
+
+            try:
+                if self.workflow is not None:
+                    result = self.workflow.surname_lines(name, xref, generations)
+                else:
+                    root = resolve_person(tree, name, xref) if name or xref else None
+                    lines = find_lines(tree, root=root, generations=generations)
+                    result = {"root": root.full_name if root else None,
+                              "count": len(lines), "lines": lines}
+                return json.dumps(result, ensure_ascii=False)
             except (LookupError, ValueError) as exc:
                 return str(exc)
 
@@ -554,7 +574,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             subject: str, predicate: str, obj: str, confidence: float,
             evidence_ids: str = "", note: str = "",
         ) -> str:
-            """Record a claim and any supporting evidence (comma-separated IDs)."""
+            """Record a claim; name_variant takes a recorded surname and source evidence IDs."""
             return json_result(self.workflow.assertion_add(
                 subject, predicate, obj, confidence, ids(evidence_ids), note,
             ))
@@ -722,7 +742,7 @@ def main():
         personality_registry = create_genealogy_registry()
 
     # Multi-tree components
-    cross_matcher = CrossMatcher(forest)
+    cross_matcher = CrossMatcher(forest, workflow.store)
     importer = GedcomImporter(forest, cross_matcher=cross_matcher)
 
     server = GenealogyMCPServer(

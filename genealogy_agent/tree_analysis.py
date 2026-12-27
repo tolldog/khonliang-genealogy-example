@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.names import fold
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +374,8 @@ class TreeAnalyzer:
         # Place filter — extract place after "born in", "from", "in"
         # Stop at year keywords or end of string
         place_match = re.search(
-            r"(?:born in|from|in)\s+([a-z][a-z\s,]+?)(?:\s+(?:before|after|between|no\s|surname|last)|$)",
+            r"(?:born in|from|in)\s+([a-z][a-z\s,]+?)"
+            r"(?:\s+(?:before|after|between|no\s|surname|last)|$)",
             criteria_lower,
         )
         if place_match:
@@ -421,10 +423,10 @@ class TreeAnalyzer:
             r"(?:surname|last name)\s+(\w+)", criteria_lower
         )
         if surname_match:
-            surname = surname_match.group(1)
+            surname = fold(surname_match.group(1))
             results = [
                 p for p in results
-                if surname in p.surname.lower()
+                if surname in fold(p.surname)
             ]
 
         # Missing data filters

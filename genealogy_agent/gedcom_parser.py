@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .names import fold
+
 logger = logging.getLogger(__name__)
 
 _YEAR = re.compile(r"(?<!\d)[1-9]\d{3}(?!\d)")
@@ -258,26 +260,26 @@ class GedcomTree:
         return tree
 
     def find_person(self, name: str) -> Optional[Person]:
-        """Find a person by name (case-insensitive partial match)."""
-        name_lower = name.lower()
+        """Find a person by name (case- and accent-insensitive partial match)."""
+        query = fold(name)
         for person in self.persons.values():
-            if name_lower in person.full_name.lower():
+            if query in fold(person.full_name):
                 return person
         return None
 
     def search_persons(self, query: str) -> List[Person]:
         """Search persons by name, place, or date."""
-        query_lower = query.lower()
+        query_key = fold(query)
         results = []
         for person in self.persons.values():
-            searchable = " ".join([
+            searchable = fold(" ".join([
                 person.full_name,
                 person.birth_place,
                 person.death_place,
                 person.birth_date,
                 person.occupation,
-            ]).lower()
-            if query_lower in searchable:
+            ]))
+            if query_key in searchable:
                 results.append(person)
         return results
 

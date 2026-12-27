@@ -28,6 +28,7 @@ relationship to the root.
 | `census_gap` | A US federal census year between 1850 and 1950 is compatible with the available dates and places, but no residence or census entry is dated to that year. | 0.43 + 0.025 per missing year, up to +0.20 |
 | `unsourced_vital` | A recorded birth or death date or place has no citation attached to that event. A general citation on the person does not count. | 0.42; +0.04 if both events are uncited |
 | `missing_vital` | The birth year cannot be read, or the person was born more than 110 years ago and has no death date. | 0.35 |
+| `surname_line` | A paternal line ends at a man with no recorded father. Search one-name studies, surname DNA projects, and compiled paternal trees. | 0.70 |
 
 A scoped lead adds `0.08 / generation`; whole-tree leads get no generation bonus.
 Scores are rounded to three decimal places and capped at 1. Higher scores come
