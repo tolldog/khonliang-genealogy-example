@@ -7,7 +7,9 @@ server:
 app:
   title: "Genealogy Agent"
   gedcom: "/opt/khonliang/agents/genealogy/data/snapshots/current.ged"
-  gedcoms: {}
+  # Named tree keeps overlay keys (evidence, tasks, scores) stable across snapshots.
+  gedcoms:
+    toll: "/opt/khonliang/agents/genealogy/data/snapshots/current.ged"
   knowledge_db: "/opt/khonliang/agents/genealogy/data/knowledge.db"
   evidence_db: "/opt/khonliang/agents/genealogy/data/evidence.db"
   max_context_persons: 100

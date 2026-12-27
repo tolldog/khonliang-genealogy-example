@@ -518,4 +518,4 @@ class TreeVerifier:
 
 
 def _markdown(text: str) -> str:
-    return re.sub(r"([\\`*_\[\]|])", r"\\\1", escape(" ".join(text.split())))
+    return re.sub(r"([\\`*_\[\]|])", r"\\\1", escape(" ".join(text.split()), quote=False))
