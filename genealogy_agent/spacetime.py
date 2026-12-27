@@ -323,8 +323,6 @@ def _kin_distances(workflow, snapshot, root):
         else:
             neighbours = children.get(xref, ())
             visited = down
-            if xref not in up:
-                parents_of_direct.update(person.xref for person in tree.get_parents(xref))
         for relative in neighbours:
             if relative not in visited:
                 visited.add(relative)

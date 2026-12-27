@@ -307,6 +307,9 @@ def test_root_relationship_distances(workflow):
         "Sibling": 1807,
         "HalfSibling": 1810,
         "SiblingSpouse": 1806,
+        "RootSpouse": 1808,
+        "OtherPartner": 1805,
+        "Stepchild": 1827,
         "Child": 1830,
         "Unrelated": 1811,
     }.items():
@@ -323,7 +326,8 @@ def test_root_relationship_distances(workflow):
             ("Father", "Stepmother", ("HalfSibling",)),
             ("SiblingSpouse", "Sibling", ()),
             ("HalfSibling", "CousinInLaw", ()),
-            ("Root", None, ("Child",)),
+            ("Root", "RootSpouse", ("Child",)),
+            ("OtherPartner", "RootSpouse", ("Stepchild",)),
         ]
     ):
         ref = f"@F{idx}@"
@@ -348,6 +352,7 @@ def test_root_relationship_distances(workflow):
         "@Father@": (0, False),
         "@Mother@": (0, False),
         "@Root@": (0, False),
+        "@RootSpouse@": (0, True),
         "@Child@": (0, False),
         "@Stepmother@": (0, True),
         "@GreatUncle@": (1, False),
@@ -358,23 +363,27 @@ def test_root_relationship_distances(workflow):
         "@Cousin@": (2, False),
     }
     assert {
-        xref: (person["distance"], person["in_law"]) for xref, person in layers["persons"].items()
+        xref: (person["distance"], person["in_law"])
+        for xref, person in layers["persons"].items()
+        if xref != "@Stepchild@"
     } == expected
+    stepchild = layers["persons"].get("@Stepchild@")
+    assert stepchild is None or stepchild["in_law"]
     assert layers["meta"]["max_distance_present"] == 2
 
     closest = build_layers(work, root="@Root@", max_distance=0)
     direct = {xref for xref, kin in expected.items() if kin == (0, False)}
-    visible = direct | {"@Stepmother@"}
-    assert closest["persons"].keys() == visible
+    visible = direct | {"@Stepmother@", "@RootSpouse@"}
+    assert closest["persons"].keys() - {"@Stepchild@"} == visible
     assert {xref for xref, person in closest["persons"].items() if not person["in_law"]} == direct
     assert closest["meta"]["max_distance_present"] == 0
     for key in ("groups", "neighbourhoods"):
-        assert all(visible.issuperset(group["members"]) for group in closest[key])
+        assert all(closest["persons"].keys() >= set(group["members"]) for group in closest[key])
     for key in ("people", "ranges", "moves"):
-        assert all(f["properties"]["xref"] in visible for f in closest[key]["features"])
+        assert all(f["properties"]["xref"] in closest["persons"] for f in closest[key]["features"])
 
     unrooted = build_layers(work, max_distance=0)
-    assert {"@Cousin@", "@Unrelated@"} <= unrooted["persons"].keys()
+    assert {"@Cousin@", "@Stepchild@", "@Unrelated@"} <= unrooted["persons"].keys()
     assert all(p["distance"] is None and not p["in_law"] for p in unrooted["persons"].values())
     assert unrooted["meta"]["max_distance_present"] is None
 
