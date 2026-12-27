@@ -2,6 +2,7 @@ from textwrap import dedent
 
 import pytest
 
+from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.gedcom_parser import GedcomTree
 from genealogy_agent.verification import TreeVerifier
 
@@ -168,6 +169,144 @@ def test_shared_page_requires_same_collection_and_same_page(
         assert with_page.score > without_page.score
     else:
         assert with_page.score == without_page.score
+
+
+def test_overlay_matches_refuted_spouse_in_reverse_order(verifier, tmp_path):
+    tree = verifier(
+        person("A", "Nora /Sample/", 1850)
+        + person("B", "Eli /Sample/", 1851)
+        + "0 @F@ FAM\n1 HUSB @B@\n1 WIFE @A@\n"
+    ).tree
+    store = EvidenceStore(tmp_path / "overlay.db")
+    assertion_id = store.add_assertion(
+        "@A@", "spouse_of", "@B@", confidence=0.95, status="refuted",
+        note="The license names a different spouse.", tree_name="sample",
+    )
+    score, = TreeVerifier(tree, overlay=store.verification_overlay("sample")).verify()
+    assert score.grade == "conflicted"
+    research = next(item for item in score.signals if item.name == "overlay_research")
+    assert f"Assertion {assertion_id} (refuted)" in research.detail
+    assert "The license names a different spouse." in research.detail
+    other, = TreeVerifier(tree, overlay=store.verification_overlay("other")).verify()
+    assert other.grade != "conflicted"
+
+
+def test_overlay_support_and_open_corrections_move_the_score(verifier, tmp_path):
+    tree = verifier(
+        person("P", "Lee /Sample/") + person("C", "Kim /Sample/")
+        + "0 @F@ FAM\n1 HUSB @P@\n1 CHIL @C@\n"
+    ).tree
+    store = EvidenceStore(tmp_path / "overlay.db")
+
+    def score():
+        edge, = TreeVerifier(tree, overlay=store.verification_overlay("sample")).verify()
+        return edge
+
+    baseline = score()
+    # Only the child→parent assertion matches, not the otherwise identical reversed assertion.
+    store.add_assertion(
+        "@P@", "child_of", "@C@", confidence=1, status="refuted", tree_name="sample",
+    )
+    assert score() == baseline
+    correction_id = store.add_correction("@P@", "birth_date", "", "1850", "", tree_name="sample")
+    store.add_correction("@C@", "birth_date", "", "1880", "", tree_name="other")
+    weak = score()
+    assert weak.score < baseline.score and weak.grade == "weak"
+    assert signal(weak, "overlay_research") == pytest.approx(-0.25)
+    evidence_id = store.add_evidence("record", "County Birth Register")
+    assertion_id = store.add_assertion(
+        "@C@", "child_of", "@P@", confidence=0.9, evidence_ids=[evidence_id],
+        status="supported", tree_name="sample",
+    )
+    raised = score()
+    assert raised.grade in {"moderate", "strong"}
+    research = next(item for item in raised.signals if item.name == "overlay_research")
+    assert f"Assertion {assertion_id} (supported), evidence {evidence_id}" in research.detail
+    assert f"Open correction {correction_id}" in research.detail
+    store.set_correction_status(correction_id, "applied_in_ancestry", tree_name="sample")
+    assert score().score > raised.score
+
+
+@pytest.mark.parametrize(
+    "status,confidence,change",
+    [("proposed", 0.5, 1), ("needs_review", 0.2, -1), ("proposed", 0.4, 0)],
+)
+def test_provisional_assertions_apply_only_weak_directional_evidence(
+    verifier, tmp_path, status, confidence, change,
+):
+    bare = verifier(
+        person("P", "Lee /Sample/") + person("C", "Kim /Sample/")
+        + "0 @F@ FAM\n1 HUSB @P@\n1 CHIL @C@\n"
+    )
+    store = EvidenceStore(tmp_path / "overlay.db")
+    store.add_assertion(
+        "@C@", "child_of", "@P@", confidence=confidence, status=status, tree_name="sample",
+    )
+    edge, = TreeVerifier(bare.tree, overlay=store.verification_overlay("sample")).verify()
+    baseline, = bare.verify()
+    assert abs(edge.score - baseline.score) < 0.1
+    assert (edge.score > baseline.score) - (edge.score < baseline.score) == change
+    assert edge.supporting_assertion_id is None
+
+
+def test_same_scholarly_citation_meets_later_but_not_earlier_era_standard(verifier):
+    def score(year):
+        return verifier(
+            person("P", "Lee /Sample/", year - 30)
+            + person("C", "Kim /Sample/", year, birth_citation="2 SOUR @S@\n2 SOUR @S@\n")
+            + "0 @F@ FAM\n1 HUSB @P@\n1 CHIL @C@\n"
+            + "0 @S@ SOUR\n1 TITL The American Genealogist, vol. 42\n"
+        ).verify()[0]
+
+    modern, medieval = score(1880), score(1450)
+    assert modern.grade == "strong" and medieval.grade == "moderate"
+    for edge, expected in (
+        (modern, "1850+: standard met"), (medieval, "before 1600: standard not met"),
+    ):
+        assert signal(edge, "documentary_support") == 0.8
+        era = next(item for item in edge.signals if item.name == "era_standard")
+        assert era.detail.startswith(expected)
+
+
+@pytest.mark.parametrize("kind,parent_birth,parent_death,marriage,basis", [
+    ("parent_child", 1450, None, None, "parent birth year plus 12 (1462)"),
+    ("parent_child", None, 1499, None, "parent death year (1499)"),
+    ("spouse", None, None, 1480, "marriage year (1480)"),
+])
+def test_missing_birth_uses_related_year_for_era_standard(
+    verifier, tmp_path, kind, parent_birth, parent_death, marriage, basis,
+):
+    relation = f"1 WIFE @B@\n1 MARR\n2 DATE {marriage}\n" if marriage else "1 CHIL @B@\n"
+    tree = verifier(
+        person("A", "First /Sample/", parent_birth, parent_death) + person("B", "Second /Sample/")
+        + "0 @F@ FAM\n1 HUSB @A@\n" + relation
+    ).tree
+    store = EvidenceStore(tmp_path / "overlay.db")
+    predicate = "child_of" if kind == "parent_child" else "spouse_of"
+    store.add_assertion("@B@", predicate, "@A@", confidence=1, status="confirmed", tree_name="test")
+    scored, = TreeVerifier(tree, overlay=store.verification_overlay("test")).verify()
+    assert scored.grade == "weak"
+    era = next(item.detail for item in scored.signals if item.name == "era_standard")
+    assert era.startswith("before 1600: standard not met")
+    assert basis in era
+
+
+def test_pre_1600_user_tree_support_cannot_grade_higher_than_weak(verifier, tmp_path):
+    tree = verifier(
+        person("P", "Lee /Sample/", 1420)
+        + person("C", "Kim /Sample/", 1450, birth_citation="2 SOUR @T@\n")
+        + "0 @F@ FAM\n1 HUSB @P@\n1 CHIL @C@\n"
+        + "0 @T@ SOUR\n1 TITL Public Member Trees\n"
+    ).tree
+    store = EvidenceStore(tmp_path / "overlay.db")
+    evidence_id = store.add_evidence("tree_profile", "Public Member Trees")
+    store.add_assertion(
+        "@C@", "child_of", "@P@", confidence=1, status="confirmed",
+        evidence_ids=[evidence_id], tree_name="sample",
+    )
+    edge, = TreeVerifier(tree, overlay=store.verification_overlay("sample")).verify()
+    assert edge.grade == "weak"
+    assert edge.score < 0.6
 
 
 def test_only_user_trees_lower_documentary_confidence(verifier):

@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional
 
+from genealogy_agent.confidence import ConfidenceMap, location_order, verification_priority
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 
 AVENUE_KINDS = (
@@ -278,14 +279,15 @@ class ResearchPlanner:
 
     def avenues(
         self, root_name: str = "", root_xref: str = "", generations: int = 12,
-        kinds: Optional[Iterable[str]] = None, limit: int = 50,
+        kinds: Optional[Iterable[str]] = None, limit: int | None = 50, *,
+        confidence: ConfidenceMap | None = None,
     ) -> List[Avenue]:
         """Plan work for direct ancestors of a root, or for the whole tree."""
         chosen = set(AVENUE_KINDS if kinds is None else kinds)
         unknown = sorted(chosen.difference(AVENUE_KINDS))
         if unknown:
             raise ValueError(f"Unknown avenue kind(s): {', '.join(unknown)}")
-        if generations < 0 or limit < 0:
+        if generations < 0 or (limit is not None and limit < 0):
             raise ValueError("Generations and limit must be non-negative.")
         root = None
         if root_xref:
@@ -299,7 +301,7 @@ class ResearchPlanner:
             if root and root.xref != named.xref:
                 raise ValueError("Root name and xref identify different people.")
             root = named
-        if not chosen or not limit:
+        if not chosen or limit == 0:
             return []
         scope = (self.tree.get_ancestor_generations(root.xref, generations) if root else
                  ((None, person) for person in self.tree.persons.values()))
@@ -313,9 +315,24 @@ class ResearchPlanner:
                 avenue = check(evidence, generation)
                 if avenue:
                     result.append(avenue)
-        result.sort(key=lambda avenue: (-avenue.priority, avenue.generation or 0,
-                                        avenue.person_xref, AVENUE_KINDS.index(avenue.kind)))
-        return result[:limit]
+        result.sort(key=lambda avenue: self._order(avenue, confidence))
+        return result if limit is None else result[:limit]
+
+    @staticmethod
+    def _order(avenue: Avenue, confidence: ConfidenceMap | None) -> tuple:
+        base_priority = avenue.priority
+        frontier, distance = False, None
+        edge_score = 0.0
+        if confidence is not None:
+            frontier, distance = confidence.person_location(avenue.person_xref)
+            avenue.metadata.update(frontier=frontier, anchor_distance=distance)
+            edge = confidence.weakest_parent_links.get(avenue.person_xref)
+            grade, edge_score = (edge.grade, edge.score) if edge is not None else ("weak", 0.55)
+            avenue.priority = verification_priority(grade, edge_score)
+            avenue.metadata.update(confidence_grade=grade, confidence_score=edge_score)
+        return (-avenue.priority, edge_score, *location_order(frontier, distance),
+                -base_priority, avenue.generation or 0, avenue.person_xref,
+                AVENUE_KINDS.index(avenue.kind))
 
     @staticmethod
     def _avenue(

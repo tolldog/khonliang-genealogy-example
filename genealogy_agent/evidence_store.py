@@ -5,6 +5,8 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from .overlay import VerificationOverlay
+
 _EVIDENCE_KINDS = frozenset({
     "record", "newspaper", "grave", "tree_profile", "catalog", "document", "note",
 })
@@ -82,6 +84,12 @@ CREATE TABLE IF NOT EXISTS score_runs (
     run_label TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS score_run_scope (
+    run_id INTEGER PRIMARY KEY REFERENCES score_runs (id),
+    root_xref TEXT NOT NULL,
+    generations INTEGER NOT NULL,
+    root_is_anchor INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS edge_scores (
     id INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES score_runs (id),
@@ -127,6 +135,17 @@ CREATE TABLE IF NOT EXISTS corrections (
     updated_at TEXT NOT NULL
 );
 """
+
+_UPSERT_TASK = """
+INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
+                   tree_name, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (tree_name, key) DO UPDATE SET kind = excluded.kind,
+    person_xref = excluded.person_xref, title = excluded.title,
+    priority = excluded.priority, details = excluded.details,
+    origin = excluded.origin, updated_at = excluded.updated_at
+"""
+
 
 _SCORE_RESULT = """
 SELECT e.id, e.run_id, e.payload, r.snapshot_id, r.run_label, r.created_at
@@ -358,11 +377,38 @@ class EvidenceStore:
             """, {"subject": subject, "predicate": predicate, "status": status,
                   "tree_name": tree_name})]
 
-    def record_scores(self, scores: list[dict], snapshot_id=None, run_label="") -> int:
+    def verification_overlay(self, tree_name: str) -> VerificationOverlay:
+        """Read all relationship assertions and open corrections for exactly one tree."""
+        with self._transaction() as db:
+            rows = db.execute("""
+                SELECT a.id, a.subject, a.predicate, a.obj, a.confidence, a.status, a.note,
+                       a.source, e.id AS evidence_id, e.title AS evidence_title,
+                       e.kind AS evidence_kind
+                FROM assertions AS a
+                LEFT JOIN assertion_evidence AS ae ON ae.assertion_id = a.id
+                LEFT JOIN evidence AS e ON e.id = ae.evidence_id
+                WHERE a.tree_name = ? AND a.predicate IN (
+                    'child_of', 'spouse_of', 'same_as', 'birth_date', 'birth_place',
+                    'death_date', 'death_place'
+                )
+                ORDER BY a.id DESC, e.id
+            """, (tree_name,))
+            corrections = db.execute("""
+                SELECT id, person_xref FROM corrections
+                WHERE tree_name = ? AND status = 'open' ORDER BY id
+            """, (tree_name,))
+            return VerificationOverlay.from_rows(rows, corrections)
+
+    def record_scores(
+        self, scores: list[dict], snapshot_id=None, run_label="", *, confidence_scope=None,
+    ) -> int:
         with self._transaction(write=True) as db:
             run_id = db.execute("""
                 INSERT INTO score_runs (snapshot_id, run_label, created_at) VALUES (?, ?, ?)
             """, (snapshot_id, run_label, _now())).lastrowid
+            if confidence_scope is not None:
+                db.execute("INSERT INTO score_run_scope VALUES (?, ?, ?, ?)",
+                           (run_id, *confidence_scope))
 
             def rows():
                 for score in scores:
@@ -398,22 +444,110 @@ class EvidenceStore:
                 ORDER BY e.score, e.id LIMIT :limit
             """, {"grade": grade, "limit": limit})]
 
+    def confidence_history(self, tree_name: str, root_xref: str, generations: int) -> list[dict]:
+        """Compare the latest two runs of this scope at their shared depth."""
+        with self._transaction() as db:
+            return [dict(row) for row in db.execute("""
+                WITH latest AS (
+                    SELECT r.id, c.generations, c.root_is_anchor
+                    FROM score_runs AS r JOIN score_run_scope AS c ON c.run_id = r.id
+                    JOIN snapshots AS s ON s.id = r.snapshot_id
+                    WHERE s.tree_name = :tree_name AND c.root_xref = :root_xref
+                    ORDER BY r.id DESC LIMIT 2
+                ), depth AS (
+                    SELECT MIN(:generations, MIN(generations)) AS compared FROM latest
+                )
+                SELECT l.id AS run_id, depth.compared AS generations,
+                       COUNT(CASE WHEN e.grade IN ('strong', 'moderate') THEN 1 END)
+                           AS strong_or_moderate,
+                       l.root_is_anchor + COUNT(DISTINCT CASE WHEN e.kind = 'parent_child'
+                           AND (e.grade = 'strong'
+                               OR json_extract(e.payload, '$.supporting_assertion_id') IS NOT NULL)
+                           AND NOT (l.root_is_anchor AND e.a_xref = :root_xref)
+                           THEN e.a_xref END) AS anchors
+                FROM latest AS l CROSS JOIN depth LEFT JOIN edge_scores AS e
+                    ON e.run_id = l.id AND (:root_xref = ''
+                        OR json_extract(e.payload, '$.generation') <= depth.compared)
+                GROUP BY l.id ORDER BY l.id DESC
+            """, {"tree_name": tree_name, "root_xref": root_xref, "generations": generations})]
+
     def upsert_task(self, key, kind, person_xref, title, *, priority, details=None, origin="",
                     tree_name="") -> int:
         now = _now()
         with self._transaction(write=True) as db:
-            db.execute("""
-                INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
-                                   tree_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (tree_name, key) DO UPDATE SET kind = excluded.kind,
-                    person_xref = excluded.person_xref, title = excluded.title,
-                    priority = excluded.priority, details = excluded.details,
-                    origin = excluded.origin, updated_at = excluded.updated_at
-            """, (key, kind, person_xref, title, priority,
-                  json.dumps({} if details is None else details), origin, tree_name, now, now))
+            db.execute(_UPSERT_TASK, (key, kind, person_xref, title, priority,
+                                     json.dumps({} if details is None else details),
+                                     origin, tree_name, now, now))
             return db.execute("SELECT id FROM tasks WHERE tree_name = ? AND key = ?",
                               (tree_name, key)).fetchone()["id"]
+
+    def task_sync_state(self, tree_name: str) -> dict:
+        """Load only fields that reconciliation needs; do not decode each score payload."""
+        with self._transaction() as db:
+            return {row["key"]: dict(row) for row in db.execute("""
+                SELECT key, kind, status, person_xref,
+                       status = 'wontfix' AND
+                           json_extract(notes, '$[#-1].source') = 'sync' AND
+                           json_extract(notes, '$[#-1].created_at') = updated_at AS superseded,
+                       json_extract(details, '$.supporting_assertion_id') AS supporting_id,
+                       json_extract(details, '$.b_xref') AS b_xref,
+                       json_extract(details, '$.persons') AS persons
+                FROM tasks WHERE tree_name = ?
+            """, (tree_name,))}
+
+    def upsert_tasks(self, tasks, *, tree_name: str, confirmed=None, superseded=()) -> dict:
+        """Apply one sync atomically, preserving manual history and task IDs."""
+        now = _now()
+        rows = {
+            task["key"]: (task["key"], task["kind"], task["person_xref"], task["title"],
+                          task["priority"], json.dumps(task["details"]), task["origin"],
+                          tree_name, now, now)
+            for task in tasks
+        }
+        with self._transaction(write=True) as db:
+            existing = {row["key"]: row for row in db.execute("""
+                SELECT id, key, kind, status, notes, evidence_ids, updated_at
+                FROM tasks WHERE tree_name = ?
+            """, (tree_name,))}
+            changes = {}
+            for key in rows.keys() & existing.keys():
+                row = existing[key]
+                if row["status"] == "wontfix":
+                    notes = json.loads(row["notes"])
+                    if (notes and notes[-1].get("source") == "sync"
+                            and notes[-1]["created_at"] == row["updated_at"]):
+                        changes[key] = ("open", row["notes"])
+            for key, assertion_id in (confirmed or {}).items():
+                row = existing[key]
+                if ((row["status"] in {"open", "in_progress", "blocked"} or key in changes)
+                        and row["kind"] in {"verify_moderate", "verify_strong"}):
+                    notes = json.loads(row["notes"])
+                    notes.append({"note": f"confirmed by assertion {assertion_id}",
+                                  "status": "done", "evidence_ids": [], "created_at": now})
+                    changes[key] = ("done", json.dumps(notes))
+            for key in superseded:
+                row = existing[key]
+                if row["status"] != "open" or json.loads(row["evidence_ids"]):
+                    continue
+                notes = json.loads(row["notes"])
+                if any(note.get("source") != "sync" for note in notes):
+                    continue
+                notes.append({"note": f"superseded by sync {now}", "source": "sync",
+                              "status": "wontfix", "evidence_ids": [], "created_at": now})
+                changes[key] = ("wontfix", json.dumps(notes))
+
+            db.executemany("UPDATE tasks SET status = ?, notes = ?, updated_at = ? WHERE id = ?",
+                           ((status, notes, now, existing[key]["id"])
+                            for key, (status, notes) in changes.items()))
+            db.executemany(_UPSERT_TASK, rows.values())
+            total_open, = db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE tree_name = ? AND status = 'open'", (tree_name,),
+            ).fetchone()
+            return {
+                "created": len(rows.keys() - existing.keys()),
+                "updated": len((rows.keys() & existing.keys()) | changes.keys()),
+                "total_open": total_open,
+            }
 
     def update_task(self, task_id, status, note="", evidence_ids=(), tree_name="") -> dict:
         _validate(status, _TASK_STATUSES, "task status")
@@ -445,7 +579,14 @@ class EvidenceStore:
                   AND (:person = '' OR person_xref = :person)
                   AND (:kind = '' OR kind = :kind)
                   AND (:origin = '' OR origin = :origin)
-                ORDER BY priority DESC, id LIMIT :limit
+                ORDER BY priority DESC,
+                    COALESCE(json_extract(details, '$.confidence_score'),
+                             json_extract(details, '$.score'),
+                             json_extract(details, '$.metadata.confidence_score'), 0),
+                    CASE WHEN origin = 'graph' THEN json_extract(details, '$.score') END DESC,
+                    json_extract(details, '$.frontier') IS TRUE DESC,
+                    COALESCE(json_extract(details, '$.anchor_distance'), 1e99), id
+                LIMIT :limit
             """, {"status": status, "person": person, "kind": kind, "origin": origin,
                   "limit": limit})]
 

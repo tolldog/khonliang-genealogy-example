@@ -1,8 +1,10 @@
 """Expose local GEDCOM queries and research planning on the khonliang bus."""
 
 import asyncio
+import functools
 import os
 from pathlib import Path
+from threading import Lock
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
@@ -35,6 +37,19 @@ def _required_id(description: str) -> dict:
 
 def _boolean(default: bool, description: str) -> dict:
     return {"type": "boolean", "description": description, "default": default}
+
+
+def _threaded(fn):
+    """Run a synchronous handler body in a worker thread.
+
+    Tree and planner work can take seconds on large trees; running it on the event loop
+    starves the bus websocket keepalive and the agent gets disconnected under load.
+    """
+    @functools.wraps(fn)
+    async def wrapper(self, args: dict) -> dict:
+        return await asyncio.to_thread(fn, self, args)
+
+    return wrapper
 
 
 def _get_text(args: dict, key: str, default: str = "") -> str:
@@ -127,6 +142,7 @@ class GenealogyAgent(BaseAgent):
         entry_points=(
             WelcomeEntryPoint("research_brief", "Start a research session for a person."),
             WelcomeEntryPoint("verify_tree", "Assess which relationships need stronger evidence."),
+            WelcomeEntryPoint("confidence_report", "See confidence, anchors, and progress."),
             WelcomeEntryPoint("task_list", "Find open research tasks to pick up."),
             WelcomeEntryPoint("research_avenues", "Find evidence gaps and records to search next."),
         ),
@@ -139,6 +155,7 @@ class GenealogyAgent(BaseAgent):
             config_path or os.environ.get("CONFIG_FILE", "config.yaml")
         ).absolute().parent
         self._forest: TreeForest | None = None
+        self._forest_lock = Lock()
         self._workflows: dict[str, ResearchWorkflow] = {}
         self._workflow_lock = asyncio.Lock()
 
@@ -183,13 +200,32 @@ class GenealogyAgent(BaseAgent):
                 limit=_LIMIT,
                 record=_boolean(True, "Save the verification run to the overlay."),
             )),
+            ("confidence_report", "Show confidence, anchors, and recorded trends.", dict(
+                **_PERSON,
+                generations=_integer(30, "Maximum generations back when a root is specified."),
+            )),
+            ("graph_clusters", "Find place, record, and name clusters with FAN search keys.", dict(
+                **_TREE,
+                kinds=_list("Filter by kind: place_decade, shared_record, name_set."),
+                min_size=_integer(3, "Minimum number of people in each cluster."),
+                place=_text("Optional county or region filter."),
+                decade={"type": "integer", "minimum": 0, "description": "Optional decade filter."},
+                limit=_integer(50, "Maximum clusters to return."),
+            )),
+            ("graph_anomalies", "Find possible identity, location, and record anomalies.", dict(
+                **_TREE,
+                kinds=_list("Filter by name_set_duplicate, kin_place_gap, or shared_record_split."),
+                limit=_integer(100, "Maximum anomalies to return."),
+            )),
             ("person_support", "Show evidence, relationship scores, and tasks for a person.",
              _PERSON),
             ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
                 **_PERSON,
                 generations=_GENERATIONS,
-                limit=_integer(200, "Maximum research leads to process."),
-                include_verifier=_boolean(True, "Include weak or conflicting relationships."),
+                limit=_integer(200, "Maximum leads per verification kind or avenues overall."),
+                kin_place_gap_limit=_integer(150, "Maximum kin location gaps to queue per sync."),
+                include_verifier=_boolean(True, "Include relationship and graph verification."),
+                grades=_list("Verification grades to queue; omit to include all grades."),
             )),
             ("task_list", "List research tasks by status, person, kind, or origin.", dict(
                 **_TREE,
@@ -279,7 +315,10 @@ class GenealogyAgent(BaseAgent):
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register",
         }
-        long_running = {"verify_tree", "tasks_sync", "external_lookup"}
+        long_running = {
+            "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
+            "graph_clusters", "graph_anomalies",
+        }
         skills = []
         for name, description, parameters in specs:
             metadata: dict = {"read_only": name not in mutating}
@@ -306,8 +345,19 @@ class GenealogyAgent(BaseAgent):
     @property
     def _trees(self) -> TreeForest:
         if self._forest is None:
-            self._forest = self._load_forest()
+            with self._forest_lock:
+                if self._forest is None:
+                    self._forest = self._load_forest()
         return self._forest
+
+    def _reload_forest(self, name: str) -> bool:
+        """Reload under the same lock as the lazy loader; return whether all trees changed."""
+        with self._forest_lock:
+            if not name or self._forest is None:
+                self._forest = self._load_forest()
+                return True
+            self._forest.load(name, self._select_tree(name).source_file)
+            return False
 
     def _select_tree(self, name: str) -> GedcomTree:
         forest = self._trees
@@ -325,9 +375,7 @@ class GenealogyAgent(BaseAgent):
     async def _workflow_for(self, name: str) -> ResearchWorkflow:
         """Get or create a workflow while holding the workflow lock."""
         if self._forest is None:
-            forest = await asyncio.to_thread(self._load_forest)
-            if self._forest is None:
-                self._forest = forest
+            await asyncio.to_thread(lambda: self._trees)
         tree = self._select_tree(name)
         tree_name = name or self._trees.default_name
         workflow = self._workflows.get(tree_name)
@@ -359,12 +407,14 @@ class GenealogyAgent(BaseAgent):
         ]
 
     @handler("tree_summary")
-    async def tree_summary(self, args: dict) -> dict:
+    @_threaded
+    def tree_summary(self, args: dict) -> dict:
         tree = self._select_tree(_get_text(args, "tree"))
         return {"summary": tree.get_summary(), **_counts(tree)}
 
     @handler("tree_search")
-    async def tree_search(self, args: dict) -> dict:
+    @_threaded
+    def tree_search(self, args: dict) -> dict:
         query = _get_text(args, "query")
         if not query:
             raise ValueError("Provide a non-empty search query.")
@@ -374,12 +424,14 @@ class GenealogyAgent(BaseAgent):
         return {"count": len(people), "people": people}
 
     @handler("tree_person")
-    async def tree_person(self, args: dict) -> dict:
+    @_threaded
+    def tree_person(self, args: dict) -> dict:
         tree, person = self._select_person(args)
         return person_card(tree, person)
 
     @handler("tree_ancestors")
-    async def tree_ancestors(self, args: dict) -> dict:
+    @_threaded
+    def tree_ancestors(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 4)
         tree, person = self._select_person(args)
         if hasattr(tree, "get_ancestor_generations"):
@@ -392,21 +444,24 @@ class GenealogyAgent(BaseAgent):
         return {"root": person.full_name, "ancestors": ancestors}
 
     @handler("tree_descendants")
-    async def tree_descendants(self, args: dict) -> dict:
+    @_threaded
+    def tree_descendants(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 3)
         tree, person = self._select_person(args)
         descendants = tree.get_descendants(person.xref, generations)
         return {"root": person.full_name, "descendants": [p.to_dict() for p in descendants]}
 
     @handler("tree_migration")
-    async def tree_migration(self, args: dict) -> dict:
+    @_threaded
+    def tree_migration(self, args: dict) -> dict:
         generations = _get_integer(args, "generations", 10)
         tree, person = self._select_person(args)
         timeline = migration_timeline(tree, person, generations)
         return {"root": person.full_name, "timeline": timeline}
 
     @handler("tree_gaps")
-    async def tree_gaps(self, args: dict) -> dict:
+    @_threaded
+    def tree_gaps(self, args: dict) -> dict:
         name = _get_text(args, "name")
         tree = self._select_tree(_get_text(args, "tree"))
         analyzer = TreeAnalyzer(tree)
@@ -440,33 +495,20 @@ class GenealogyAgent(BaseAgent):
 
     @handler("research_avenues")
     async def research_avenues(self, args: dict) -> dict:
-        from genealogy_agent.research_avenues import ResearchPlanner
-
-        name = _get_text(args, "name")
-        xref = _get_text(args, "xref")
-        generations = _get_integer(args, "generations", 12)
-        limit = _get_integer(args, "limit", 25)
-        output_format = _get_text(args, "format", "json")
-        if output_format not in ("json", "markdown"):
-            raise ValueError("format must be 'json' or 'markdown'.")
-        kinds = _get_list(args, "kinds")
-        tree = self._select_tree(_get_text(args, "tree"))
-        root = resolve_person(tree, name, xref) if (name or xref) else None
-        planner = ResearchPlanner(tree)
-        avenues = planner.avenues(
-            root_xref=root.xref if root else "", generations=generations, kinds=kinds, limit=limit,
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.research_avenues,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 12),
+            limit=_get_integer(args, "limit", 25),
+            kinds=_get_list(args, "kinds"),
+            format=_get_text(args, "format", "json"),
         )
-        result = {
-            "root": root.full_name if root else None,
-            "count": len(avenues),
-            "avenues": [avenue.to_dict() for avenue in avenues],
-        }
-        if output_format == "markdown":
-            result["markdown"] = planner.report(avenues)
-        return result
 
     @handler("forest_list")
-    async def forest_list(self, args: dict) -> dict:
+    @_threaded
+    def forest_list(self, args: dict) -> dict:
         trees = self._list_trees(_get_text(args, "tree"))
         return {"count": len(trees), "trees": trees}
 
@@ -474,12 +516,9 @@ class GenealogyAgent(BaseAgent):
     async def reload(self, args: dict) -> dict:
         name = _get_text(args, "tree")
         async with self._workflow_lock:
-            if not name or self._forest is None:
-                self._forest = await asyncio.to_thread(self._load_forest)
+            if await asyncio.to_thread(self._reload_forest, name):
                 self._workflows.clear()
             else:
-                tree = self._select_tree(name)
-                await asyncio.to_thread(self._forest.load, name, tree.source_file)
                 self._workflows.pop(name, None)
             trees = self._list_trees(name)
             for tree_info in trees:
@@ -503,6 +542,38 @@ class GenealogyAgent(BaseAgent):
             record=_get_boolean(args, "record", True),
         )
 
+    @handler("confidence_report")
+    async def confidence_report(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        return await asyncio.to_thread(
+            workflow.confidence_report,
+            name=_get_text(args, "name"),
+            xref=_get_text(args, "xref"),
+            generations=_get_integer(args, "generations", 30),
+        )
+
+    @handler("graph_clusters")
+    async def graph_clusters(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        clusters = await asyncio.to_thread(
+            workflow.graph_clusters,
+            kinds=_get_list(args, "kinds"),
+            min_size=_get_integer(args, "min_size", 3),
+            place=_get_text(args, "place"),
+            decade=_get_integer(args, "decade", 0) if "decade" in args else None,
+            limit=_get_integer(args, "limit", 50),
+        )
+        return {"clusters": clusters}
+
+    @handler("graph_anomalies")
+    async def graph_anomalies(self, args: dict) -> dict:
+        workflow = await self._workflow(args)
+        anomalies = await asyncio.to_thread(
+            workflow.graph_anomalies, kinds=_get_list(args, "kinds"),
+            limit=_get_integer(args, "limit", 100),
+        )
+        return {"anomalies": anomalies}
+
     @handler("person_support")
     async def person_support(self, args: dict) -> dict:
         workflow = await self._workflow(args)
@@ -519,7 +590,9 @@ class GenealogyAgent(BaseAgent):
             xref=_get_text(args, "xref"),
             generations=_get_integer(args, "generations", 12),
             limit=_get_integer(args, "limit", 200),
+            kin_place_gap_limit=_get_integer(args, "kin_place_gap_limit", 150),
             include_verifier=_get_boolean(args, "include_verifier", True),
+            grades=_get_list(args, "grades"),
         )
 
     @handler("task_list")

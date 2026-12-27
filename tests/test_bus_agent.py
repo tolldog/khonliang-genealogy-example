@@ -172,3 +172,57 @@ async def test_invalid_arguments_raise_value_errors(harness):
         await harness.call("tree_search", {"query": "  "})
     with pytest.raises(ValueError, match="nonnegative integer"):
         await harness.call("tree_migration", {"xref": "@I5@", "generations": -1})
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_tree_and_workflow_calls_parse_once(harness, monkeypatch):
+    import asyncio
+    import time
+
+    load = GenealogyAgent._load_forest
+    calls = []
+
+    def slow_load(agent):
+        calls.append(agent)
+        time.sleep(0.05)
+        return load(agent)
+
+    monkeypatch.setattr(GenealogyAgent, "_load_forest", slow_load)
+    summary, forest, verification = await asyncio.gather(
+        harness.call("tree_summary"),
+        harness.call("forest_list"),
+        harness.call("verify_tree", {"record": False}),
+    )
+    assert summary["persons"] == forest["trees"][0]["persons"]
+    assert verification["total_edges"] > 0
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_slow_tree_work_does_not_block_the_event_loop(harness, monkeypatch):
+    import asyncio
+    import time
+
+    from genealogy_agent.research_avenues import ResearchPlanner
+
+    def slow_avenues(self, **kwargs):
+        time.sleep(0.4)
+        return []
+
+    monkeypatch.setattr(ResearchPlanner, "avenues", slow_avenues)
+    await harness.call("tree_summary")  # load the forest before timing
+    started = time.monotonic()
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        while time.monotonic() - started < 0.35:
+            await asyncio.sleep(0.05)
+            ticks += 1
+
+    await asyncio.gather(
+        harness.call("research_avenues"), harness.call("research_avenues"), heartbeat(),
+    )
+    # Both slow calls overlap in worker threads, and the loop keeps running meanwhile.
+    assert time.monotonic() - started < 0.75
+    assert ticks >= 5
