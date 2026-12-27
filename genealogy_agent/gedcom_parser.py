@@ -167,6 +167,7 @@ class Person:
     citation_details: List[Citation] = field(default_factory=list)
     events: List[Event] = field(default_factory=list)
     aliases: List[tuple[str, str]] = field(default_factory=list)
+    death_recorded: bool = False
 
     @property
     def birth_year(self) -> Optional[int]:
@@ -560,6 +561,9 @@ class GedcomTree:
                 elif tag == "DEAT":
                     person.death_date, person.death_place = self._parse_event(
                         lines, i
+                    )
+                    person.death_recorded = value.upper() == "Y" or bool(
+                        person.death_date or person.death_place
                     )
                 elif tag == "BURI":
                     _, person.burial_place = self._parse_event(lines, i)

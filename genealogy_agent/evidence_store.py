@@ -26,6 +26,15 @@ BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS fit_judgments (
+    target_xref TEXT NOT NULL,
+    profile_hash TEXT NOT NULL,
+    candidate_key TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (target_xref, profile_hash, candidate_key, model, prompt_version)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS snapshots (
     id INTEGER PRIMARY KEY,
     path TEXT NOT NULL,
@@ -192,6 +201,7 @@ class EvidenceStore:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(_SCHEMA)
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (1,))
+            db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (2,))
             try:
                 db.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(title, snippet, text)
@@ -313,6 +323,25 @@ class EvidenceStore:
         sql += " ORDER BY e.id DESC LIMIT :limit"
         with self._transaction() as db:
             return [self._evidence_result(db, row) for row in db.execute(sql, params)]
+
+    def get_fit_judgment(self, key):
+        with self._transaction() as db:
+            row = db.execute("""
+                SELECT result FROM fit_judgments WHERE
+                (target_xref, profile_hash, candidate_key, model, prompt_version) = (?, ?, ?, ?, ?)
+            """, key).fetchone()
+            return None if row is None else json.loads(row["result"])
+
+    def put_fit_judgment(self, key, result):
+        with self._transaction(write=True) as db:
+            db.execute("""
+                INSERT INTO fit_judgments VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+            """, (*key, json.dumps(result)))
+
+    def get_task(self, task_id, tree_name):
+        with self._transaction() as db:
+            row = _require_row(db, _SCOPED.format("tasks"), (task_id, tree_name, tree_name), "task")
+            return _decode(row, "details", "notes", "evidence_ids")
 
     def link_evidence(self, evidence_id, person_xref, tree_name="", role="subject") -> None:
         with self._transaction(write=True) as db:
@@ -555,11 +584,13 @@ class EvidenceStore:
             }
 
     def update_task(self, task_id, status, note="", evidence_ids=(), tree_name="") -> dict:
-        _validate(status, _TASK_STATUSES, "task status")
+        if status is not None:
+            _validate(status, _TASK_STATUSES, "task status")
         with self._transaction(write=True) as db:
             row = _require_row(db, _SCOPED.format("tasks"), (task_id, tree_name, tree_name),
                                "task")
             task = _decode(row, "details", "notes", "evidence_ids")
+            status = task["status"] if status is None else status
             now = _now()
             linked = _require_evidence(db, evidence_ids)
             if note or linked:

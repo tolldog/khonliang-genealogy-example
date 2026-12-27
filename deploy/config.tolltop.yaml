@@ -22,6 +22,7 @@ ollama:
     fact_checker: "qwen2.5:7b"
     narrator: "qwen3:14b"
     match_agent: "qwen2.5:7b"
+    fit_judge: "qwen2.5:7b"
 
 external:
   wikitree_app_id: "khonliang-genealogy"

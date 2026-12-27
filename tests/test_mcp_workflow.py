@@ -16,7 +16,7 @@ WORKFLOW_TOOLS = {
     "verify_tree", "confidence_report", "person_support", "tasks_sync", "task_list", "task_update",
     "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
     "correction_add", "corrections_list", "correction_update", "research_brief",
-    "snapshot_register", "graph_clusters", "graph_anomalies",
+    "snapshot_register", "graph_clusters", "graph_anomalies", "judge_person_fit", "fit_review",
 }
 
 

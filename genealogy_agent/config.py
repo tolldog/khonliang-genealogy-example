@@ -87,8 +87,10 @@ def _defaults() -> Dict[str, Any]:
                 "fact_checker": "qwen2.5:7b",
                 "narrator": "llama3.1:8b",
                 "match_agent": "qwen2.5:7b",
+                "fit_judge": "qwen2.5:7b",
             },
         },
+        "fit_judge": {"remote_model": "", "remote_url": ""},
         "matching": {
             "auto_scan": False,
             "min_heuristic_score": 0.6,
