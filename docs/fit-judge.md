@@ -34,7 +34,9 @@ last known home. Without usable geographic data it falls back to place labels an
 a distance penalty based on guessed coordinates.
 
 Read `fit`, `score`, `agreements`, `conflicts`, `reasons`, `questions`, and `route` together. A
-record outside the person's known lifespan is rejected without calling the model. A `different`
+record before birth is rejected without calling the model. Ordinary records have a five-year
+grace period after death; obituaries, burials, probate, graves and newspapers are exempt from
+the after-death cutoff. A `different`
 verdict cannot score above 0.15, a name-only fit cannot score above 0.5, and a place more than
 300 km outside all documented home ranges for its period cannot score above 0.4. `votes` above
 1 averages independent samples and reports the fraction agreeing on the most frequent verdict.
@@ -53,7 +55,7 @@ without changing the task status or saving assertions.
 ollama:
   url: http://localhost:11434
   models:
-    fit_judge: qwen2.5:7b
+    fit_judge: qwen3:14b
   fit_judge_concurrency: 2
   fit_judge_timeout: 120
 fit_judge:
@@ -61,10 +63,10 @@ fit_judge:
   remote_url: ""
 ```
 
-Local Ollama is the default. On a synthetic three-record comparison at 4,096 tokens of context,
-`qwen2.5:7b` occupied 4.77 GiB entirely on the 11 GiB RTX 2080 Ti. `qwen3:14b` occupied 9.41 GiB
-of GPU VRAM and 10.10 GiB total, so it was only partly GPU-resident and took longer. It can be
-selected explicitly when the greater VRAM and latency cost is acceptable.
+The default is local Ollama with `qwen3:14b`. In a synthetic three-record comparison, it was the
+only tested model to distinguish the strongest lead as `same_person`. At 4,096 tokens of context
+it occupied 9.41 GiB of GPU VRAM and 10.10 GiB total on an 11 GiB RTX 2080 Ti. For a faster,
+smaller option set `ollama.models.fit_judge` to `qwen2.5:7b` (4.77 GiB fully GPU-resident).
 
 Remote judging is off unless `fit_judge.remote_model` and an Ollama-compatible
 `fit_judge.remote_url` are configured. It is restricted to structured tree comparisons where the

@@ -6,7 +6,7 @@ from calendar import monthrange
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from hashlib import sha256
 from threading import BoundedSemaphore
 from urllib.parse import urlsplit
@@ -16,9 +16,12 @@ import requests
 from .gedcom_parser import parse_year
 from .names import given_equivalents, name_candidates, name_match
 from .privacy import classify
+from .verification import _jurisdiction, _place_parts
 
-DEFAULT_MODEL = "qwen2.5:7b"
-PROMPT_VERSION = "4"
+DEFAULT_MODEL = "qwen3:14b"
+PROMPT_VERSION = "5"
+POSTHUMOUS_KINDS = {"obituary", "burial", "probate", "grave", "newspaper"}
+LOCAL_PRECISIONS = {"locality", "town", "city", "county", "admin2", "exact"}
 FIT_VALUES = ("same_person", "possibly", "different", "insufficient")
 LIST_FIELDS = ("agreements", "conflicts", "decisive_facts", "questions")
 SCHEMA = {
@@ -194,17 +197,22 @@ def _empty(fit):
     return {"fit": fit, "confidence": 0, "record_role": "", **{k: [] for k in LIST_FIELDS}}
 
 
-def _place(place):
-    return {part for item in place.casefold().split(",")
-            if (part := item.strip().removesuffix(" county"))
-            and part not in {"usa", "united states", "us"}}
-
-
 def _places(data):
-    return set().union(*(_place(place) for place in (
-        data.get("place"), data.get("birth_place"), data.get("death_place"),
-        *(p for places in data.get("places_by_decade", {}).values() for p in places),
-    ) if place))
+    for raw in (data.get("place"), data.get("birth_place"), data.get("death_place"),
+                *(p for places in data.get("places_by_decade", {}).values() for p in places)):
+        if not raw or not (parts := _place_parts(raw)):
+            continue
+        country, state = _jurisdiction(parts)
+        # Untyped terminal components are jurisdictions, not proof of a shared locality.
+        if state:
+            local = set(parts[:-2])
+        elif len(parts) >= 3:
+            local = set(parts[:-2])
+        else:
+            local = set()
+        local.update(part for label in raw.split(",") if "county" in label.casefold().split()
+                     for part in _place_parts(label))
+        yield country, state, local
 
 
 def _relatives(data, *, target=False):
@@ -297,12 +305,17 @@ class Geography:
 
 def _place_fit(target, data):
     """Textual fallback when no dated, resolvable presence is available."""
-    a, b = _places(target), _places(data)
-    if not a or not b:
-        return Geography(0.75)
-    if overlap := a & b:
-        return Geography(1, home_place=", ".join(sorted(overlap)), corroborates=True)
-    return Geography(0.6)
+    a, b = list(_places(target)), list(_places(data))
+    neutral = not a or not b
+    for country, state, local in a:
+        for other_country, other_state, other_local in b:
+            if ((country and other_country and country != other_country)
+                    or (state and other_state and state != other_state)):
+                continue
+            if overlap := local & other_local:
+                return Geography(1, home_place=", ".join(sorted(overlap)), corroborates=True)
+            neutral |= not local or not other_local or bool(state and state == other_state)
+    return Geography(0.75 if neutral else 0.6)
 
 
 def prepare_geography(workflow, xref, *, places_api=None):
@@ -369,7 +382,8 @@ def prepare_geography(workflow, xref, *, places_api=None):
         end = selected.get("end_year") or year
         years_apart = max(start - year, year - end, 0)
         proximity = places_api.place_proximity(candidate, home, years_apart=years_apart)
-        return Geography(proximity, distance, home_label, raw, far, proximity > 0.65)
+        precise = candidate.precision in LOCAL_PRECISIONS and home.precision in LOCAL_PRECISIONS
+        return Geography(proximity, distance, home_label, raw, far, precise and proximity > 0.65)
 
     return summary, place_fit
 
@@ -377,8 +391,12 @@ def prepare_geography(workflow, xref, *, places_api=None):
 def _signals(target, data, geography):
     birth, death, event = map(_date_bounds, (target.get("birth_date"), target.get("death_date"),
                                             data.get("date")))
-    impossible = event is not None and ((birth is not None and event[1] < birth[0])
-                                        or (death is not None and event[0] > death[1]))
+    kind = str(data.get("kind") or "").strip().casefold()
+    impossible = event is not None and (
+        (birth is not None and event[1] < birth[0])
+        or (death is not None and kind not in POSTHUMOUS_KINDS
+            and event[0] - death[1] > timedelta(days=5 * 366))
+    )
     date_fits = []
     kin_fit = 0.85
     reasons, corroborated = [], geography.corroborates
@@ -412,11 +430,6 @@ class FitJudge:
     def __init__(self, model=DEFAULT_MODEL, url="http://localhost:11434", *, store=None,
                  concurrency=2, timeout=120, client=None, name_lookup=None,
                  remote_model="", remote_url="", remote_client=None):
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
-            "localhost", "127.0.0.1", "::1",
-        }:
-            raise ValueError("Fit judge requires an Ollama loopback URL")
         self.model = model
         self.url = url.rstrip("/")
         self.store = store
@@ -553,6 +566,12 @@ class FitJudge:
                        f"{PROMPT_VERSION}:{route}:{votes}")
                 cached = self.store.get_fit_judgment(key) if self.store else None
                 if cached is None:
+                    if not remote:
+                        parsed = urlsplit(self.url)
+                        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+                            "localhost", "127.0.0.1", "::1",
+                        }:
+                            raise ValueError("Local fit judging requires an Ollama loopback URL")
                     profiles = {"TARGET": target, "CANDIDATE": candidate.data}
                     if remote:
                         fields = {"name", "given_name", "surname", "sex", "birth_date",
@@ -574,7 +593,9 @@ class FitJudge:
                     for field in LIST_FIELDS:
                         verdict[field] = list(dict.fromkeys(x for s in samples for x in s[field]))
                     agreement = count / votes
-                    if self.store and all(s["fit"] != "unavailable" for s in samples):
+                    if self.store and all(
+                        s["fit"] not in {"unavailable", "unparsed"} for s in samples
+                    ):
                         self.store.put_fit_judgment(key, [verdict, agreement])
                 else:
                     verdict, agreement = cached

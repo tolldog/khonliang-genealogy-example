@@ -12,7 +12,7 @@ from requests.exceptions import RequestException
 from .confidence import (
     GRADE_ORDER, ConfidenceMap, confidence_order, location_order, verification_priority,
 )
-from .evidence_store import EvidenceStore
+from .evidence_store import EvidenceStore, _EVIDENCE_KINDS
 from .external import ExternalHit, links, loc_newspapers, nara, wikitree
 from .external.http import PoliteClient, RateLimited
 from .fit_judge import Candidate, FitJudge, person_profile, prepare_geography
@@ -414,7 +414,7 @@ class ResearchWorkflow:
                         yield Candidate.from_person(tree, person, name)
         if "evidence" in sources:
             names = [target.full_name, *profile["name_variants"]]
-            pattern = re.compile(r"(?<!\\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\\w)",
+            pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)",
                                  re.IGNORECASE)
             for row in self.store.search_evidence(limit=-1):
                 if not row["metadata"].get("name"):
@@ -451,8 +451,10 @@ class ResearchWorkflow:
                 external_id = data.get("external_id") or row["key"]
                 obj = f"{system}:{external_id}"
                 if obj not in existing and system != "nara":
+                    kind = data.get("kind")
                     evidence_ids = (self.store.add_evidence(
-                        data.get("kind") or "record", data.get("title") or data["name"],
+                        kind if isinstance(kind, str) and kind in _EVIDENCE_KINDS else "record",
+                        data.get("title") or data["name"],
                         url=data.get("url", ""), system=system, external_id=external_id,
                         date=str(data.get("date") or data.get("birth_date") or ""),
                         place=data.get("place") or data.get("birth_place") or "",

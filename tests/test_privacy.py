@@ -11,6 +11,12 @@ from genealogy_agent.privacy import classify
     ("1810", "", "public"),
     ("1926", "", "public"),
     ("1970", "", "private"),
+    ("AFT 1920", "", "private"),
+    ("After 1920", "", "private"),
+    ("BET 1920 AND 1960", "", "private"),
+    ("ABT 1925", "", "private"),
+    ("ABT 1910", "", "public"),
+    ("AFT 1920", "2010", "public"),
     ("", "", "private"),
     ("", "2010", "public"),
 ])

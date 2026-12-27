@@ -68,6 +68,42 @@ def test_exact_day_can_exclude_same_year_without_excluding_approximate_dates(fam
     }
 
 
+def test_posthumous_records_can_fit_without_relaxing_before_birth_rule(family):
+    profile = person_profile(*family)
+    judge = FitJudge(client=lambda *_: judgment())
+    rows = judge.rank(profile, [
+        candidate("recent", date="1913"),
+        candidate("old census", kind="census", date="1920"),
+        candidate("probate", kind="probate", date="1920"),
+        candidate("obituary", kind="obituary", date="1920"),
+        candidate("newspaper before birth", kind="newspaper", date="1830"),
+    ])
+    assert {r["record"]["label"] for r in rows if r["route"] == "local"} == {
+        "recent", "probate", "obituary",
+    }
+
+
+@pytest.mark.parametrize("place", ["New York", "Buffalo, Erie County, New York",
+                                   "Buffalo, Erie County, New York, USA", "United States"])
+def test_state_or_country_only_place_overlap_cannot_lift_name_only_cap(family, place):
+    judge = FitJudge(client=lambda *_: judgment())
+    row, = judge.rank(person_profile(*family), [candidate("record", date="1880", place=place)])
+    assert row["score"] == 0.5
+    assert not any("Shared locality" in reason for reason in row["reasons"])
+
+
+def test_nonloopback_ollama_config_fails_only_when_judging_locally(family, tmp_path):
+    tree, person = family
+    workflow = ResearchWorkflow.from_config(
+        {"app": {"evidence_db": str(tmp_path / "evidence.db")},
+         "ollama": {"url": "http://ollama.lan:11434"}}, tree,
+    )
+    assert workflow.judge_person_fit(xref=person.xref, sources=()) == []
+    with pytest.raises(ValueError, match="requires an Ollama loopback URL"):
+        workflow.judge_person_fit(xref=person.xref, sources=(),
+                                  records=[{"name": person.full_name, "date": "1880"}])
+
+
 def test_parse_failure_retries_once(family):
     responses = iter(["not JSON", judgment(confidence=1.01)])
     attempts = []
@@ -100,6 +136,18 @@ def test_cache_reuses_judgment_and_invalidates_by_profile_and_model(tmp_path, fa
     assert len(calls) == 3
 
 
+def test_failed_sample_prevents_caching_even_in_a_multi_vote_majority(tmp_path, family):
+    responses = iter(["bad", "still bad", *[judgment()] * 5])
+    judge = FitJudge(store=EvidenceStore(str(tmp_path / "evidence.db")),
+                     client=lambda *_: next(responses))
+    profile, records = person_profile(*family), [candidate("record")]
+    first, = judge.rank(profile, records, votes=3)
+    second, = judge.rank(profile, records, votes=3)
+    assert first["vote_agreement"] == pytest.approx(2 / 3)
+    assert second["vote_agreement"] == 1.0
+    assert judge.rank(profile, records, votes=3) == [second]
+
+
 def test_retrieval_ranks_typo_and_nickname_below_exact(family):
     rows = FitJudge(client=lambda *_: judgment()).rank(person_profile(*family), [
         candidate("nickname", name="Bill Smith", birth_date="1840"),
@@ -119,7 +167,7 @@ def test_workflow_retrieves_all_sources_and_saves_only_proposed_leads(tmp_path, 
                        place="Albany County, New York")
     judge = FitJudge(store=store, client=lambda *_: judgment())
     workflow = ResearchWorkflow(tree, store, fit_judge=judge)
-    records = [{"name": "William Smith", "date": "1880", "age": 40}]
+    records = [{"name": "William Smith", "date": "1880", "age": 40, "kind": "census"}]
     hits = [ExternalHit("wikitree", "tree_profile", "Smith-12", "William Smith", "",
                         "1840", "Albany County, New York")]
     rows = workflow.judge_person_fit(xref=person.xref, records=records, external_hits=hits,
@@ -128,8 +176,24 @@ def test_workflow_retrieves_all_sources_and_saves_only_proposed_leads(tmp_path, 
     assertions = store.assertions_for(person.xref, "same_as")
     assert {row["id"] for row in assertions} == {row["assertion_id"] for row in rows}
     assert all(row["status"] == "proposed" and row["confidence"] <= 0.6 for row in assertions)
-    assert all(row["source"] == "fit_judge:qwen2.5:7b" for row in assertions)
+    assert all(row["source"] == "fit_judge:qwen3:14b" for row in assertions)
+    assert store.search_evidence(system="fit_judge")[0]["kind"] == "record"
     assert {row["obj"] for row in assertions} >= {"@I2@", "evidence:1", "wikitree:Smith-12"}
+
+
+def test_overlay_text_does_not_mistake_a_longer_surname_for_exact_match(tmp_path):
+    tree = GedcomTree()
+    person = Person("@I1@", "John", "Smith", birth_date="1840")
+    tree.persons[person.xref] = person
+    store = EvidenceStore(str(tmp_path / "evidence.db"))
+    exact = store.add_evidence("record", "Albany return", text="Listed: John Smith, age 40.")
+    other = store.add_evidence("record", "Surrogate docket", text="Listed: John Smithson, age 40.")
+    workflow = ResearchWorkflow(tree, store, fit_judge=FitJudge(client=lambda *_: judgment()))
+    results = workflow.judge_person_fit(xref=person.xref, sources=("evidence",))
+    assert any(row["record"]["id"] == exact and row["record"]["name"] == "John Smith"
+               for row in results)
+    assert not any(row["record"]["id"] == other and row["record"]["name"] == "John Smith"
+                   for row in results)
 
 
 def test_fit_review_appends_ranked_leads_without_changing_task_status(tmp_path, family):
