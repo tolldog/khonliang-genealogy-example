@@ -30,6 +30,10 @@ external:
   loc_min_interval_s: 3.5
   nara_enabled: false
 
+source_queue:
+  enabled: true
+  stale_minutes: 5
+
 matching:
   auto_scan: false
   min_heuristic_score: 0.6

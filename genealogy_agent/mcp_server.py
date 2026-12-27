@@ -465,6 +465,40 @@ class GenealogyMCPServer(KhonliangMCPServer):
             except ValueError as exc:
                 raise ValueError("evidence_ids must contain comma-separated integers.") from exc
 
+        from .source_queue import SourceQueue
+
+        @workflow_tool
+        def source_plan(person: str = "", task_id: int = 0, sources: str = "") -> str:
+            """Preview historical archive searches for a person or research task."""
+            queue = SourceQueue(self.workflow)
+            return json_result(queue.plan_searches(person, task_id=task_id,
+                                                   sources=csv(sources) or None))
+
+        @workflow_tool
+        def source_enqueue(person: str = "", task_id: int = 0, sources: str = "",
+                           kinds: str = "", limit: int = 25) -> str:
+            """Queue archive searches for a person, task, or the least-confident open tasks."""
+            queue = SourceQueue(self.workflow)
+            return json_result(queue.enqueue(person, task_id=task_id, sources=csv(sources) or None,
+                                             kinds=csv(kinds) or None, limit=limit))
+
+        @workflow_tool
+        def source_queue_status() -> str:
+            """Show per-source queue counts, daily budget, and earliest next run."""
+            return json_result(SourceQueue(self.workflow).status())
+
+        @workflow_tool
+        def source_hits(person: str = "", task_id: int = 0, search_id: int = 0,
+                        limit: int = 50) -> str:
+            """List archive leads and manual links by person, task, or search."""
+            return json_result(SourceQueue(self.workflow).hits(
+                person=person, task_id=task_id, search_id=search_id, limit=limit))
+
+        @workflow_tool
+        def source_hit_promote(hit_id: int, note: str = "") -> str:
+            """Add a selected archive lead and its citation to the evidence overlay."""
+            return json_result({"evidence_id": SourceQueue(self.workflow).promote(hit_id, note)})
+
         def validate_format(format: str) -> None:
             if format not in ("markdown", "json"):
                 raise ValueError("Format must be 'markdown' or 'json'.")
