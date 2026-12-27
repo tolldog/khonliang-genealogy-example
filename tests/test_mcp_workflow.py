@@ -13,10 +13,10 @@ from tests.test_genealogy_guide import _FakeApp
 
 
 WORKFLOW_TOOLS = {
-    "verify_tree", "person_support", "tasks_sync", "task_list", "task_update",
+    "verify_tree", "confidence_report", "person_support", "tasks_sync", "task_list", "task_update",
     "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
     "correction_add", "corrections_list", "correction_update", "research_brief",
-    "snapshot_register",
+    "snapshot_register", "graph_clusters", "graph_anomalies",
 }
 
 
@@ -64,6 +64,29 @@ def test_verify_tree_returns_markdown_and_filtered_json(create_tools, workflow):
     assert "| Grade | Edges |" in report
     assert f"{grade} (" in report
     assert "markdown" in verify(format="html")
+
+
+def test_confidence_report_renders_branch_as_json_and_markdown(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    verify = json.loads(tools["verify_tree"](name="William Smith", generations=1, format="json"))
+    report = tools["confidence_report"]
+    result = json.loads(report(xref="@I3@", generations=1, format="json"))
+    assert result["histogram_by_generation"]["1"] == verify["histogram"]
+    assert result["trend"]["latest"]["run_id"] == verify["run_id"]
+    assert "Relationship confidence" in report(xref="@I3@")
+
+
+def test_graph_tools_filter_clusters_and_anomalies(create_tools, workflow):
+    for xref in ("@I1@", "@I2@"):
+        workflow.tree.persons[xref].birth_place = "Springfield, Sangamon County, Illinois"
+    tools = create_tools(workflow=workflow)
+    row, = json.loads(tools["graph_clusters"](
+        kinds="place_decade", place="Sangamon", decade=1850, min_size=2,
+    ))
+    assert row["key"] == "sangamon, illinois|1850s"
+    assert row["kin_components"] == 1
+    anomaly, = json.loads(tools["graph_anomalies"](kinds="kin_place_gap", limit=1))
+    assert anomaly["kind"] == "kin_place_gap"
 
 
 def test_sync_tasks_and_link_evidence(create_tools, workflow):

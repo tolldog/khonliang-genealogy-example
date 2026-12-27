@@ -145,6 +145,19 @@ def test_assertion_status_and_external_id_export(store):
     assert store.assertions_for(subject="@I1@", status="confirmed") == [confirmed]
 
 
+def test_bulk_task_sync_rolls_back_all_changes_if_any_task_cannot_be_written(store):
+    old_id = store.upsert_task(
+        "graph:old", "kin_place_gap", "@I1@", "Old lead", priority=0.4, tree_name="sample",
+    )
+    first = dict(key="graph:new", kind="kin_place_gap", person_xref="@I1@", title="New lead",
+                 priority=0.5, details={}, origin="graph")
+    invalid = first | {"key": "graph:invalid", "title": None}
+    with pytest.raises(sqlite3.IntegrityError):
+        store.upsert_tasks((first, invalid), tree_name="sample", superseded={"graph:old"})
+    old, = store.list_tasks(status="")
+    assert (old["id"], old["status"], old["notes"]) == (old_id, "open", [])
+
+
 def _edge(child, score, grade, *, kind="parent_child"):
     return EdgeScore(
         kind, "@I1@", child, "Synthetic A", "Synthetic B", "@F1@", score, grade,
