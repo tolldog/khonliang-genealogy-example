@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 from .overlay import VerificationOverlay
+from .source_storage import MIGRATION, SourceStorage
 
 _EVIDENCE_KINDS = frozenset({
     "record", "newspaper", "grave", "tree_profile", "catalog", "document", "note",
@@ -192,7 +193,7 @@ def _require_row(db, sql, params, label):
     return row
 
 
-class EvidenceStore:
+class EvidenceStore(SourceStorage):
     """Store evidence, verification history, and research work in a SQLite file."""
 
     def __init__(self, db_path: str):
@@ -202,6 +203,8 @@ class EvidenceStore:
             db.executescript(_SCHEMA)
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (1,))
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (2,))
+            if not db.execute("SELECT 1 FROM schema_version WHERE version=4").fetchone():
+                db.executescript(f"BEGIN IMMEDIATE;\n{MIGRATION}\nCOMMIT;")
             try:
                 db.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(title, snippet, text)

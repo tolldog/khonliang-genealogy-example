@@ -1,0 +1,308 @@
+"""Plan historical archive searches and drain them independently by source."""
+
+import asyncio
+import json
+import logging
+import time
+from functools import cached_property
+from importlib import import_module
+
+from .external.connectors import (
+    _DUTCH_PROVINCES,
+    _GERMAN_STATES,
+    _US_STATES,
+    connectors,
+)
+from .external.http import RateLimited
+from .external.nara import ATTRIBUTION
+from .gedcom_parser import parse_year
+
+
+log = logging.getLogger(__name__)
+
+
+def _optional(module):
+    try:
+        return import_module(f'.{module}', __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != f'{__package__}.{module}':
+            raise
+        return None
+
+
+def _name_variants(person, surname_aliases):
+    """Isolated compatibility path until the shared name index is installed."""
+    names = _optional('names')
+    given = person.given_name.split()
+    if not given or not person.surname:
+        return []
+    if names is None:
+        return [f'{given[0]} {person.surname}'] if len(given) > 1 else []
+    aliases = [f'{person.given_name} {surname}' for surname in surname_aliases()
+               if surname and surname.casefold() != person.surname.casefold()]
+    given_variants = [f'{first.capitalize()} {person.surname}'
+                      for first in sorted(names.given_equivalents(given[0])) if first]
+    seen = {person.full_name.casefold()}
+    variants = []
+    for candidate in aliases + given_variants:
+        if candidate.casefold() not in seen:
+            seen.add(candidate.casefold())
+            variants.append(candidate)
+            if len(variants) == 3:
+                break
+    return variants
+
+
+def _fallback_region(place):
+    parts = {p.strip().casefold() for p in place.split(',')}
+    regions = {
+        'NL': (*_DUTCH_PROVINCES, 'Netherlands', 'Nederland', 'Holland'),
+        'DE': (*_GERMAN_STATES, 'Germany', 'Deutschland', 'Württemberg', 'Palatinate', 'Hesse'),
+        'US': (*_US_STATES, 'United States', 'United States of America', 'USA', 'US'),
+        'GB': ('England', 'United Kingdom', 'UK', 'Great Britain', 'Wales', 'Scotland'),
+        'AU': ('Australia', 'New South Wales', 'NSW'),
+        'CH': ('Switzerland', 'Schweiz', 'Basel-Land', 'Bern'),
+        'BE': ('Belgium', 'België', 'Belgique'), 'FR': ('France',), 'SR': ('Suriname',),
+    }
+    return next((code for code, labels in regions.items()
+                 if any(label.casefold() in parts for label in labels)), '')
+
+
+class SourceQueue:
+    def __init__(self, workflow, *, sources=None, clock=time.time):
+        self.workflow = workflow
+        self.store = workflow.store
+        self.tree = workflow.tree_name
+        self.sources = connectors() if sources is None else sources
+        self.clock = clock
+
+    @cached_property
+    def _recorded_surnames(self):
+        return getattr(self.store.verification_overlay(self.tree), 'name_variants', {})
+
+    def _task(self, task_id):
+        with self.store._transaction() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=? AND tree_name=?',
+                             (task_id, self.tree)).fetchone()
+        if row is None:
+            raise LookupError(f'Unknown research task: {task_id}')
+        return row
+
+    def plan_searches(self, person_xref='', *, task_id=0, sources=None):
+        task = self._task(task_id) if task_id else None
+        if task is not None:
+            if person_xref and person_xref != task['person_xref']:
+                raise ValueError('Person does not match the research task.')
+            person_xref = task['person_xref']
+        person = self.workflow.tree.persons.get(person_xref)
+        if person is None:
+            raise LookupError(f'Unknown person: {person_xref}')
+        selected = self.sources if sources is None else dict.fromkeys(sources)
+        if unknown := selected.keys() - self.sources.keys():
+            raise ValueError(f"Unknown sources: {', '.join(sorted(unknown))}")
+        birth, death = person.birth_year, person.death_year
+        if not (person.given_name or person.surname):
+            return []
+        if not death and (not birth or self.workflow.planner.current_year - birth < 120):
+            return []  # Do not send potentially living subjects to public APIs.
+        variants = _name_variants(person, lambda: self._recorded_surnames.get(person.xref, ()))
+        events = self._events(person)
+        ranked = getattr(self.workflow, 'rank_sources', None)
+        fits = {name: score for name, score, _ in ranked(person.xref)} if ranked else None
+        jobs = []
+        for source in selected:
+            connector = self.sources[source]
+            if fits is not None and not fits.get(source, 0):
+                continue
+            for kind in connector.record_types:
+                if kind == 'military' and birth and death and death - birth < 16:
+                    continue
+                grouped = {}
+                for place, year, event, country in events:
+                    if '*' not in connector.regions and country not in connector.regions:
+                        continue
+                    if kind == 'grave' and event not in {'death', 'burial'}:
+                        continue
+                    wide = kind in {'newspaper', 'book', 'book_text', 'catalog',
+                                    'military', 'census'}
+                    if wide:
+                        start = birth or (year - 75 if year else death - 75)
+                        end = death + 5 if death else (year or birth) + 95
+                    else:
+                        pivot = year or birth or death
+                        start, end = pivot - 5, pivot + 5
+                    start, end = max(start, connector.years[0]), min(end, connector.years[1])
+                    if start <= end:
+                        grouped[(place, country, start, end)] = None
+                for place, country, start, end in grouped:
+                    query = dict(names=[person.full_name], variants=variants, place=place,
+                                 country=country, year_from=start, year_to=end, record_type=kind)
+                    priority = task['priority'] if task is not None else 0
+                    base = dict(tree=self.tree, person_xref=person.xref, task_id=task_id or None,
+                                source=source, priority=priority,
+                                retry_skipped=connector.available())
+                    jobs.append(base | {'query': query})
+                    if connector.fetch is not None:
+                        jobs.extend(base | {'query': query | {'variant': variant}}
+                                    for variant in variants)
+        return jobs
+
+    def _events(self, person):
+        rows = [(person.birth_place, person.birth_year, 'birth'),
+                (person.death_place, person.death_year, 'death'),
+                (person.burial_place, person.death_year, 'burial')]
+        rows.extend((r.place, r.year or parse_year(r.date), 'residence') for r in person.residences)
+        families = self.workflow.tree.families
+        rows.extend((families[key].marriage_place, parse_year(families[key].marriage_date),
+                     'marriage') for key in person.family_spouse if key in families)
+        places = _optional('places')
+        if places is None:
+            return [(place, year, event, _fallback_region(place))
+                    for place, year, event in rows if place] or [('', None, '', '')]
+        events = [(place, year, event, self.store.normalize_place(place, year=year).country or '')
+                  for place, year, event in rows if place]
+        for presence in self.workflow.probable_locations(person.xref):
+            if not presence.get('country'):
+                continue
+            place = ', '.join(dict.fromkeys(
+                presence[key] for key in ('locality', 'admin2', 'admin1')
+                if presence.get(key)))
+            year = presence.get('start_year') or presence.get('end_year')
+            candidate = (place, year, 'presence', presence['country'])
+            if not any(loc == place and country == candidate[3] for loc, _, _, country in events):
+                events.append(candidate)
+        return events or [('', None, '', '')]
+
+    def enqueue(self, person_xref='', *, task_id=0, sources=None, kinds=None, limit=25):
+        if not (person_xref or task_id):
+            return self.plan_for_tasks(kinds=kinds, limit=limit, sources=sources)
+        jobs = self.plan_searches(person_xref, task_id=task_id, sources=sources)
+        return self.store.enqueue_source_searches(jobs, now=self.clock())
+
+    def plan_for_tasks(self, *, kinds=None, limit=25, sources=None):
+        if limit < 0:
+            raise ValueError('limit must be nonnegative.')
+        with self.store._transaction() as db:
+            tasks = db.execute('''SELECT id, person_xref FROM tasks
+                WHERE tree_name=? AND status='open'
+                AND (? IS NULL OR kind IN (SELECT value FROM json_each(?)))
+                ORDER BY COALESCE(json_extract(details, '$.confidence_score'),
+                    json_extract(details, '$.score'),
+                    json_extract(details, '$.metadata.confidence_score'), 0),
+                    priority DESC, id LIMIT ?''',
+                               (self.tree, None if kinds is None else 1,
+                                json.dumps(kinds), limit)).fetchall()
+        jobs = [job for task in tasks if task['person_xref'] in self.workflow.tree.persons
+                for job in self.plan_searches(task_id=task['id'], sources=sources)]
+        return self.store.enqueue_source_searches(jobs, now=self.clock())
+
+    def status(self):
+        return self.store.source_queue_status(self.sources, self.clock(), self.tree)
+
+    def hits(self, *, person='', task_id=0, search_id=0, limit=50):
+        return self.store.source_results(self.tree, person=person, task_id=task_id,
+                                         search_id=search_id, limit=limit)
+
+    def promote(self, hit_id, note=''):
+        hit = self.store.source_hit(self.tree, hit_id)
+        citation = dict(source_hit_id=hit['id'], search_id=hit['search_id'], note=note)
+        if hit['source'] == 'nara':
+            citation['attribution'] = ATTRIBUTION
+        return self.store.add_evidence(
+            hit['kind'], hit['title'], url=hit['url'], system=hit['source'],
+            external_id=hit['external_id'], date=hit['date'], place=hit['place'],
+            snippet=hit['snippet'], persons=[hit['person_xref']], tree_name=self.tree,
+            metadata=citation)
+
+
+class SourceWorker:
+    def __init__(self, store, *, sources=None, clock=time.time, poll_s=15, stale_s=300,
+                 workflow_for=None):
+        if poll_s <= 0 or stale_s <= 0:
+            raise ValueError('Source queue poll and recovery intervals must be positive.')
+        self.workflow_for = workflow_for
+        self.store = store
+        self.sources = connectors() if sources is None else sources
+        self.clock = clock
+        self.poll_s = poll_s
+        self.stale_s = stale_s
+
+    async def run(self):
+        await asyncio.to_thread(self.store.recover_source_searches, self.clock() - self.stale_s)
+        # Independent loops ensure a slow provider does not hold up other sources.
+        async with asyncio.TaskGroup() as group:
+            for connector in self.sources.values():
+                group.create_task(self._run_source(connector))
+            group.create_task(self._recover())
+
+    async def _recover(self):
+        while True:
+            await asyncio.sleep(self.stale_s)
+            await asyncio.to_thread(self.store.recover_source_searches,
+                                    self.clock() - self.stale_s)
+
+    async def _run_source(self, connector):
+        while True:
+            if not await self.process_one(connector):
+                await asyncio.sleep(self.poll_s)
+
+    async def process_one(self, connector):
+        return await asyncio.to_thread(self._process, connector)
+
+    def _process(self, connector):
+        network = connector.available()
+        search = self.store.claim_source_search(connector, self.clock(), network=network)
+        if search is None:
+            return False
+        query = search['query']
+        if not network:
+            self.store.finish_source_search(search, 'skipped', self.clock(),
+                                            error=connector.unavailable_reason(),
+                                            deep_link=connector.deep_link(query))
+            return True
+        try:
+            hits = connector.search(query)
+            normalize = getattr(self.store, 'normalize_place', None)
+            records = [(hit, connector.normalize(hit, normalize_place=normalize)) for hit in hits]
+        except RateLimited as exc:
+            self.store.backoff_source_search(search, self.clock() + max(
+                connector.min_interval_s, exc.retry_after))
+        except Exception as exc:
+            # Do not persist provider exceptions: they can include queries or credentials.
+            self.store.finish_source_search(search, 'failed', self.clock(),
+                                            error=f'Source search failed ({type(exc).__name__}).')
+        else:
+            finished = self.store.finish_source_search(search, 'done', self.clock(), hits=records,
+                                                       storage=connector.storage)
+            if finished and records and self.workflow_for is not None:
+                self.on_hits(search, self.store.source_results(
+                    search['tree'], search_id=search['id'])[0]['hits'])
+        return True
+
+    def on_hits(self, search, hits):
+        """Post-commit fit hook; task notes and pending markers already persist atomically."""
+        if not hits or self.workflow_for is None:
+            return
+        try:
+            workflow = self.workflow_for(search['tree'])
+        except LookupError:
+            return
+        judge = getattr(workflow, 'judge_person_fit', None)
+        if judge is None:
+            return
+        candidates = []
+        for hit in hits:
+            names = [person for person in hit['persons']
+                     if person['role'] not in {'author', 'creator'}]
+            candidate = hit.copy()
+            if names:
+                candidate['name'] = names[0]['name']
+                candidate['relatives'] = names[1:]
+            candidates.append(candidate)
+        try:
+            review = judge(xref=search['person_xref'], sources=(), external_hits=candidates,
+                           max_candidates=25, votes=1, record=False)
+        except Exception as exc:
+            log.warning('Source fit review deferred (%s)', type(exc).__name__)
+        else:
+            self.store.save_source_fit(search['id'], review)

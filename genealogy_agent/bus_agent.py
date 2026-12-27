@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import os
+from contextlib import suppress
 from pathlib import Path
 from threading import Lock
 
@@ -13,6 +14,7 @@ from genealogy_agent.evidence_store import _PREDICATES
 from genealogy_agent.forest import TreeForest, load_forest_from_config
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.queries import migration_timeline, person_card, resolve_person
+from genealogy_agent.source_queue import SourceQueue, SourceWorker
 from genealogy_agent.tree_analysis import TreeAnalyzer
 from genealogy_agent.workflow import ResearchWorkflow
 
@@ -131,6 +133,11 @@ _PERSON = dict(
     name=_text("Person's name; use xref when names are ambiguous."),
     xref=_text("Exact GEDCOM person ID, such as @I1@; takes precedence over name."),
 )
+_SOURCE_SUBJECT = dict(
+    **_TREE, person=_text("GEDCOM person ID."),
+    task_id=_integer(0, "Research task ID."),
+)
+_SOURCE_PLAN = dict(**_SOURCE_SUBJECT, sources=_list("Source IDs to consider."))
 _GENERATIONS = _integer(12, "Maximum generations back when a root is specified.")
 _LIMIT = _integer(50, "Maximum results to return.")
 _EVIDENCE_IDS = _list("IDs of supporting evidence.", "integer")
@@ -177,6 +184,24 @@ class GenealogyAgent(BaseAgent):
         self._forest_lock = Lock()
         self._workflows: dict[str, ResearchWorkflow] = {}
         self._workflow_lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        config = self._config.get("source_queue", {})
+        if not config.get("enabled", False):
+            await super().start()
+            return
+        workflow = await self._workflow({})
+        worker = SourceWorker(
+            workflow.store, stale_s=config.get("stale_minutes", 5) * 60,
+            workflow_for=lambda name: workflow.for_tree(self._select_tree(name), name),
+        )
+        task = asyncio.create_task(worker.run(), name="genealogy-source-queue")
+        try:
+            await super().start()
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     def register_skills(self) -> list[Skill]:
         specs = [
@@ -346,11 +371,19 @@ class GenealogyAgent(BaseAgent):
             )),
             ("research_brief", "Prepare a Markdown research brief for a person.", _PERSON),
             ("snapshot_register", "Register the current GEDCOM export in the overlay.", _TREE),
+            ("source_plan", "Preview historical archive searches.", _SOURCE_PLAN),
+            ("source_enqueue", "Queue archive searches for a person, task, or open tasks.",
+             dict(**_SOURCE_PLAN, kinds=_list("Open task kinds."), limit=_LIMIT)),
+            ("source_queue_status", "Show queue counts and source budgets.", _TREE),
+            ("source_hits", "List archive leads and manual links.", dict(
+                **_SOURCE_SUBJECT, search_id=_integer(0, "Search ID."), limit=_LIMIT)),
+            ("source_hit_promote", "Add an archive lead to evidence.", dict(
+                **_TREE, hit_id=_required_id("Lead ID."), note=_NOTE)),
         ]
         mutating = {
             "reload", "verify_tree", "tasks_sync", "task_update", "evidence_add", "external_lookup",
             "assertion_add", "assertion_update", "correction_add", "correction_update",
-            "snapshot_register",
+            "snapshot_register", "source_enqueue", "source_hit_promote",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -809,6 +842,52 @@ class GenealogyAgent(BaseAgent):
     async def snapshot_register(self, args: dict) -> dict:
         workflow = await self._workflow(args)
         return await asyncio.to_thread(workflow.register_snapshot)
+
+
+    @_threaded
+    def _source_action(self, action):
+        queue, name, args = action
+        if name in ("plan", "enqueue"):
+            person = _get_text(args, "person")
+            task_id = _get_integer(args, "task_id", 0)
+            sources = _get_list(args, "sources")
+            if name == "plan":
+                return {"searches": queue.plan_searches(person, task_id=task_id, sources=sources)}
+            return {"search_ids": queue.enqueue(
+                person, task_id=task_id, sources=sources, kinds=_get_list(args, "kinds"),
+                limit=_get_integer(args, "limit", 25))}
+        if name == "status":
+            return {"sources": queue.status()}
+        if name == "hits":
+            return {"searches": queue.hits(
+                person=_get_text(args, "person"), task_id=_get_integer(args, "task_id", 0),
+                search_id=_get_integer(args, "search_id", 0),
+                limit=_get_integer(args, "limit", 50))}
+        return {"evidence_id": queue.promote(_get_id(args, "hit_id"), _get_text(args, "note"))}
+
+    async def _source(self, name, args):
+        queue = SourceQueue(await self._workflow(args))
+        return await self._source_action((queue, name, args))
+
+    @handler("source_plan")
+    async def source_plan(self, args: dict) -> dict:
+        return await self._source("plan", args)
+
+    @handler("source_enqueue")
+    async def source_enqueue(self, args: dict) -> dict:
+        return await self._source("enqueue", args)
+
+    @handler("source_queue_status")
+    async def source_queue_status(self, args: dict) -> dict:
+        return await self._source("status", args)
+
+    @handler("source_hits")
+    async def source_hits(self, args: dict) -> dict:
+        return await self._source("hits", args)
+
+    @handler("source_hit_promote")
+    async def source_hit_promote(self, args: dict) -> dict:
+        return await self._source("promote", args)
 
 
 def main() -> None:

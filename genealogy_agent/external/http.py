@@ -37,7 +37,7 @@ class PoliteClient:
         *,
         cache_ttl_s: float = 3600,
         retry_after_floor_s: int = 0,
-        retry_after_cap_s: int = 3600,
+        retry_after_cap_s: int | None = 3600,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         wall_clock: Callable[[], float] = time.time,
@@ -70,7 +70,8 @@ class PoliteClient:
                 delay = math.ceil(date.timestamp() - self._wall_clock())
             except (ValueError, OverflowError):
                 delay = math.ceil(self.min_interval_s)
-        return min(self.retry_after_cap_s, max(self.retry_after_floor_s, delay))
+        delay = max(self.retry_after_floor_s, delay)
+        return delay if self.retry_after_cap_s is None else min(self.retry_after_cap_s, delay)
 
     def get_json(
         self,
@@ -78,11 +79,14 @@ class PoliteClient:
         *,
         headers: Mapping[str, str] | None = None,
         cache_ttl_s: float | None = None,
+        body: Mapping[str, Any] | None = None,
+        decode: Callable[[requests.Response], Any] | None = None,
     ) -> Any:
-        """GET JSON. On 429, raise immediately and block network calls until cooldown."""
+        """Read an API response; optional search POST and alternate decoder do not cache."""
         ttl = self.cache_ttl_s if cache_ttl_s is None else cache_ttl_s
         cache_path = None
-        if self.cache_dir is not None and ttl > 0 and not headers:
+        use_cache = body is None and decode is None and not headers and ttl > 0
+        if self.cache_dir is not None and use_cache:
             query = urlencode(sorted((params or {}).items()), doseq=True)
             digest = hashlib.sha256(f"{self.base_url}\n{query}".encode()).hexdigest()
             cache_path = self.cache_dir / f"{digest}.json"
@@ -103,8 +107,10 @@ class PoliteClient:
                 self._sleep(self._next_request - now)
             self._next_request = self._clock() + self.min_interval_s
             try:
-                response = self._session.get(
+                send = self._session.get if body is None else self._session.post
+                response = send(
                     self.base_url,
+                    **({} if body is None else {"json": body}),
                     params=params,
                     headers={"User-Agent": self._user_agent, **(headers or {})},
                     timeout=self.timeout,
@@ -121,7 +127,7 @@ class PoliteClient:
                 raise RateLimited(retry_after)
             if not 200 <= status < 300:
                 raise requests.HTTPError(f"External API returned HTTP {status}")
-            data = response.json()
+            data = response.json() if decode is None else decode(response)
             if cache_path is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(

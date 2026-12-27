@@ -1,0 +1,253 @@
+import asyncio
+import json
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+import requests
+
+from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.external.connectors import connectors
+from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.source_queue import SourceQueue, SourceWorker
+from genealogy_agent.workflow import ResearchWorkflow
+
+
+class Response:
+    def __init__(self, payload, status=200, headers=None):
+        self.payload = payload
+        self.status_code = status
+        self.headers = headers or {}
+        self.content = payload.encode() if isinstance(payload, str) else b''
+
+    def json(self):
+        return self.payload
+
+
+@pytest.fixture
+def payloads():
+    return json.loads((Path(__file__).parent / 'fixtures' / 'source_queue.json').read_text())
+
+
+@pytest.fixture
+def queue(tmp_path):
+    tree = GedcomTree()
+    for xref, place, year in [('@NL@', 'Arnhem, Gelderland, Netherlands', 1880),
+                              ('@DE@', 'Berlin, Germany', 1890),
+                              ('@US@', 'Richmond, Virginia, United States', 1850),
+                              ('@GB@', 'York, England', 1780),
+                              ('@OLD@', 'Virginia, United States', 1550),
+                              ('@LIVE@', 'United States', 1990)]:
+        tree.persons[xref] = Person(xref, 'Ada', 'Example', birth_date=str(year),
+                                    birth_place=place)
+    workflow = ResearchWorkflow(tree, EvidenceStore(str(tmp_path / 'queue.db')), 'tree',
+                                current_year=2026)
+    return SourceQueue(workflow, clock=lambda: 1000)
+
+
+def _work(queue, source, *, store=None, clock=None):
+    worker = SourceWorker(store or queue.store, clock=clock or queue.clock)
+    return asyncio.run(worker.process_one(worker.sources[source]))
+
+
+def _job(source, variant=None, *, person='@US@'):
+    query = dict(names=['Ada Example'], variants=['A Example'], record_type='newspaper',
+                 place='Richmond, Virginia', year_from=1900, year_to=1910)
+    if variant is not None:
+        query['variant'] = variant
+    return dict(tree='tree', person_xref=person, source=source, query=query)
+
+
+@pytest.mark.parametrize('source,fixture,kind,identifier,year,country', [
+    ('open_archives', 'open_archives', 'civil', 'synth1', 1905, 'NL'),
+    ('loc_newspapers', 'loc_newspapers', 'newspaper',
+     'https://www.loc.gov/item/synth1/', 1905, 'US'),
+    ('internet_archive', 'internet_archive', 'book', 'test-genealogy', 1905, None),
+    ('internet_archive', 'internet_archive_full_text', 'book_text', 'test-genealogy', 1905, None),
+    ('ddb', 'ddb', 'newspaper', 'SYNTH1-ALTO123_DDB_FULLTEXT', 1905, 'DE'),
+    ('nara', 'nara', 'military', '', None, None),
+    ('delpher', 'delpher', 'newspaper', 'urn:ddd:123:mpeg21:a001', 1905, 'NL'),
+    ('trove', 'trove', 'newspaper', '99', 1905, 'AU'),
+    ('europeana', 'europeana', 'catalog', '/42/test', 1905, None),
+    ('google_books', 'google_books', 'book', 'testvolume', 1905, None),
+])
+def test_provider_normalization(monkeypatch, payloads, source, fixture, kind, identifier, year,
+                                country):
+    for key in ('NARA_API_KEY', 'DDB_API_KEY', 'TROVE_API_KEY', 'EUROPEANA_API_KEY',
+                'DELPHER_ENABLED'):
+        monkeypatch.setenv(key, '1')
+    calls = []
+
+    def request(self, url, **kwargs):
+        calls.append((url, kwargs))
+        return Response(payloads[fixture])
+
+    monkeypatch.setattr(requests.Session, 'get', request)
+    monkeypatch.setattr(requests.Session, 'post', request)
+    connector = connectors()[source]
+    query = _job(source)['query'] | {'record_type': kind}
+    [hit] = connector.search(query)
+
+    def normalize_place(raw, *, hint_country, hint_state, year):
+        city = raw.split(',')[0] if raw else None
+        return dict(country=hint_country, locality=city, admin1=hint_state,
+                    precision='city' if city else 'country')
+
+    normalized = connector.normalize(hit, normalize_place=normalize_place)
+    assert normalized.external_id == identifier
+    assert normalized.year == year
+    assert normalized.country == country
+    assert len(calls) == 1
+    if source == 'open_archives':
+        assert normalized.precise_date == '1905-02-03'
+        assert normalized.persons == ({'name': 'Ada Example', 'role': 'Bride'},
+                                      {'name': 'Sam Example', 'role': 'Father of bride'})
+        assert normalized.state == 'Noord-Brabant'
+    if source == 'loc_newspapers':
+        assert normalized.precision == 'city'
+        assert normalized.city == 'Richmond'
+        assert normalized.place_note == 'Publication place; event place unknown.'
+    if fixture == 'internet_archive_full_text':
+        assert calls[0][1]['json']['scroll'] is False
+    if source == 'delpher':
+        assert calls[0][1]['params']['x-collection'] == 'DDD_artikel'
+
+
+def test_dedup_normalizes_query_and_links_both_tasks(queue):
+    first = queue.store.upsert_task('a', 'parent', '@US@', 'Find A', priority=1,
+                                    tree_name='tree')
+    second = queue.store.upsert_task('b', 'parent', '@US@', 'Find B', priority=1,
+                                     tree_name='tree')
+    job = _job('familysearch') | {'task_id': first}
+    altered = job | {'task_id': second, 'query': job['query'] | {
+        'names': ['  ADA  EXAMPLE '], 'place': ' richmond, VIRGINIA '}}
+    first_id, second_id = queue.store.enqueue_source_searches([job, altered], now=1000)
+    assert first_id == second_id
+    assert _work(queue, 'familysearch')
+    assert 'familysearch.org' in queue.hits(task_id=second)[0]['deep_link']
+    tasks = queue.store.list_tasks()
+    assert all('Manual search:' in task['notes'][0]['note'] for task in tasks)
+
+
+def test_budget_and_interval_survive_restart(queue, tmp_path, monkeypatch, payloads):
+    source = replace(connectors()['loc_newspapers'], daily_budget=2)
+    calls = []
+    now = 1000
+
+    def get(self, url, **kwargs):
+        calls.append(now)
+        return Response(payloads['loc_newspapers'])
+
+    monkeypatch.setattr(requests.Session, 'get', get)
+    queue.store.enqueue_source_searches([_job(source.name, str(i)) for i in range(3)], now=now)
+    worker = SourceWorker(queue.store, clock=lambda: now)
+    assert asyncio.run(worker.process_one(source))
+    reopened = EvidenceStore(str(tmp_path / 'queue.db'))
+    worker = SourceWorker(reopened, clock=lambda: now)
+    assert not asyncio.run(worker.process_one(source))
+    now += source.min_interval_s
+    assert asyncio.run(worker.process_one(source))
+    now += source.min_interval_s
+    assert not asyncio.run(worker.process_one(source))
+    assert reopened.source_queue_status({source.name: source}, now, 'tree')[source.name][
+        'next_run'] == 86400
+    now = 86400
+    assert asyncio.run(worker.process_one(source))
+    assert calls == [1000, 1000 + source.min_interval_s, 86400]
+
+
+def test_429_backoff_is_per_source_and_durable(queue, tmp_path, monkeypatch, payloads):
+    responses = iter([Response({}, 429, {'Retry-After': '42'}),
+                      Response(payloads['google_books'])])
+    monkeypatch.setattr(requests.Session, 'get', lambda *a, **kw: next(responses))
+    one, two = queue.store.enqueue_source_searches(
+        [_job('google_books', 'One'), _job('google_books', 'Two') | {'priority': 2}], now=1000)
+    assert _work(queue, 'google_books')
+    assert queue.hits(search_id=two)[0]['not_before'] == 1042
+    assert queue.hits(search_id=one)[0]['attempts'] == 0
+    reopened = EvidenceStore(str(tmp_path / 'queue.db'))
+    assert not _work(queue, 'google_books', store=reopened, clock=lambda: 1041)
+    assert _work(queue, 'google_books', store=reopened, clock=lambda: 1042)
+    assert queue.hits(search_id=two)[0]['status'] == 'done'
+
+
+def test_missing_key_and_nara_storage_and_promotion(queue, monkeypatch, payloads):
+    monkeypatch.delenv('NARA_API_KEY', raising=False)
+    [first, second] = queue.store.enqueue_source_searches(
+        [_job('nara', 'First'), _job('nara', 'Second')], now=1000)
+    monkeypatch.setattr(requests.Session, 'get', lambda *a, **kw: pytest.fail('unexpected HTTP'))
+    assert _work(queue, 'nara')
+    assert queue.hits(search_id=first)[0]['status'] == 'skipped'
+    assert 'NARA_API_KEY' in queue.hits(search_id=first)[0]['error']
+    assert queue.status()['nara']['budget_used_today'] == 0
+    monkeypatch.setenv('NARA_API_KEY', 'synthetic')
+    monkeypatch.setattr(requests.Session, 'get', lambda *a, **kw: Response(payloads['nara']))
+    assert _work(queue, 'nara')
+    [hit] = queue.hits(search_id=second)[0]['hits']
+    assert hit['raw'] is None and hit['external_id'] == '' and hit['persons'] == []
+    assert 'Do not retain me' not in str(hit)
+    evidence_id = queue.promote(hit['id'], 'Check pension file in person')
+    evidence = queue.store.get_evidence(evidence_id)
+    assert evidence['url'] == 'https://catalog.archives.gov/id/12345'
+    assert evidence['metadata']['note'] == 'Check pension file in person'
+    assert 'not endorsed' in evidence['metadata']['attribution']
+
+
+def test_restart_recovers_only_stale_claim(queue):
+    [old, recent] = queue.store.enqueue_source_searches(
+        [_job('open_archives'), _job('google_books')], now=1000)
+    queue.store.claim_source_search(queue.sources['open_archives'], 1000, network=True)
+    queue.store.claim_source_search(queue.sources['google_books'], 1090, network=True)
+    assert queue.store.recover_source_searches(1050) == 1
+    assert queue.hits(search_id=old)[0]['status'] == 'queued'
+    assert queue.hits(search_id=recent)[0]['status'] == 'running'
+
+
+def test_workers_run_concurrently_at_source_specific_intervals(queue, monkeypatch, payloads):
+    now = 1000
+    barrier = Barrier(2, timeout=2)
+    loc, books = 'loc_newspapers', 'google_books'
+
+    def get(self, url, **kwargs):
+        if now == 1000:
+            barrier.wait()
+        return Response(payloads[loc if 'loc.gov' in url else books])
+
+    monkeypatch.setattr(requests.Session, 'get', get)
+    queue.store.enqueue_source_searches([_job(name, str(i)) for name in (loc, books)
+                                         for i in range(2)], now=now)
+    worker = SourceWorker(queue.store, clock=lambda: now)
+
+    async def tick():
+        return await asyncio.gather(*(worker.process_one(worker.sources[source])
+                                      for source in (loc, books)))
+
+    assert asyncio.run(tick()) == [True, True]
+    assert queue.status()[loc]['done'] == queue.status()[books]['done'] == 1
+    now += 1
+    assert asyncio.run(tick()) == [False, True]
+    now += 5
+    assert asyncio.run(tick()) == [True, False]
+
+
+def test_planner_selects_regions_and_eras_and_excludes_living(queue):
+    def sources(xref):
+        return {job['source'] for job in queue.plan_searches(xref)}
+
+    assert {'open_archives', 'delpher'} <= sources('@NL@')
+    assert {'ddb'} <= sources('@DE@')
+    assert {'loc_newspapers', 'nara'} <= sources('@US@')
+    assert 'internet_archive' in sources('@GB@') and 'nara' not in sources('@GB@')
+    assert 'loc_newspapers' not in sources('@OLD@')
+    assert not sources('@LIVE@')
+
+
+def test_plan_for_tasks_prioritizes_low_confidence(queue):
+    higher = queue.store.upsert_task('higher', 'parent', '@DE@', 'Find parent', priority=20,
+                                     details={'confidence_score': 75}, tree_name='tree')
+    lower = queue.store.upsert_task('lower', 'parent', '@NL@', 'Find parent', priority=1,
+                                    details={'confidence_score': 5}, tree_name='tree')
+    search_ids = queue.plan_for_tasks(kinds=['parent'], limit=1, sources=['open_archives'])
+    assert set(search_ids) == {row['id'] for row in queue.hits(task_id=lower)}
+    assert search_ids and not queue.hits(task_id=higher)
