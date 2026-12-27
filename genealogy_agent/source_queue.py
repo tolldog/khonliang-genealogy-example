@@ -5,34 +5,22 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date
 from functools import cached_property
-from importlib import import_module
 
-from .external.connectors import (
-    _DUTCH_PROVINCES,
-    _GERMAN_STATES,
-    _US_STATES,
-    connectors,
-)
+from .external.connectors import connectors
 from .external.http import RateLimited, RetryableRequestError
 from .external.nara import ATTRIBUTION
-from .gedcom_parser import parse_year
 from .names import given_equivalents
+from .place_queries import rank_sources
+from .places import coverage_overlap
+from .presence import Presence
 from .privacy import classify
 
 
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 5
-
-
-def _optional(module):
-    try:
-        return import_module(f'.{module}', __package__)
-    except ModuleNotFoundError as exc:
-        if exc.name != f'{__package__}.{module}':
-            raise
-        return None
 
 
 def _name_variants(person, surname_aliases):
@@ -53,26 +41,6 @@ def _name_variants(person, surname_aliases):
             if len(variants) == 3:
                 break
     return variants
-
-
-_REGION_LABELS = {
-    label.casefold(): country for country, labels in {
-        'NL': (*_DUTCH_PROVINCES, 'Netherlands', 'Nederland', 'Holland'),
-        'DE': (*_GERMAN_STATES, 'Germany', 'Deutschland', 'Württemberg', 'Palatinate', 'Hesse'),
-        'US': (*_US_STATES, 'United States', 'United States of America', 'USA', 'US'),
-        'GB': ('England', 'United Kingdom', 'UK', 'Great Britain', 'Wales', 'Scotland'),
-        'AU': ('Australia', 'New South Wales', 'NSW'),
-        'CH': ('Switzerland', 'Schweiz', 'Basel-Land', 'Bern'),
-        'BE': ('Belgium', 'België', 'Belgique'), 'FR': ('France',), 'SR': ('Suriname',),
-    }.items() for label in (*labels, country)
-}
-
-
-def _fallback_region(place):
-    for part in reversed(place.split(',')):
-        if region := _REGION_LABELS.get(part.strip().casefold()):
-            return region
-    return ''
 
 
 class SourceQueue:
@@ -114,34 +82,38 @@ class SourceQueue:
         if not (birth or death) or classify(person, self.workflow.tree, today=today) != 'public':
             return []  # Never send private subjects, or search with no usable date window.
         variants = _name_variants(person, lambda: self._recorded_surnames.get(person.xref, ()))
-        events = self._events(person)
-        ranked = getattr(self.workflow, 'rank_sources', None)
-        fits = {name: score for name, score, _ in ranked(person.xref)} if ranked else None
+        events = [Presence.from_row(row) for row in self.workflow.probable_locations(person.xref)]
+        coverages = {name: self.sources[name].coverage for name in selected}
+        fits = {name for name, _, _ in rank_sources(events, coverages)}
         jobs = []
         for source in selected:
             connector = self.sources[source]
-            if fits is not None and not fits.get(source, 0):
+            if source not in fits:
                 continue
             for kind in connector.record_types:
                 if kind == 'military' and birth and death and death - birth < 16:
                     continue
                 grouped = {}
-                for place, year, event, country in events:
-                    if '*' not in connector.regions and country not in connector.regions:
-                        continue
-                    if kind == 'grave' and event not in {'death', 'burial'}:
+                entries = tuple(c for c in coverages[source] if kind in c.record_types)
+                for presence in events:
+                    if kind == 'grave' and presence.event_type not in {'death', 'burial'}:
                         continue
                     wide = kind in {'newspaper', 'book', 'book_text', 'catalog',
                                     'military', 'census'}
+                    year = presence.start_year or presence.end_year or birth or death
                     if wide:
-                        start = birth or (year - 75 if year else death - 75)
-                        end = death + 5 if death else (year or birth) + 95
+                        start = birth or year - 75
+                        end = death + 5 if death else year + 95
                     else:
-                        pivot = year or birth or death
-                        start, end = pivot - 5, pivot + 5
-                    start, end = max(start, connector.years[0]), min(end, connector.years[1])
-                    if start <= end:
-                        grouped[(place, country, start, end)] = None
+                        start = year - 5
+                        end = (presence.end_year or year) + 5
+                    window = replace(presence, start_year=start, end_year=end)
+                    for entry in entries:
+                        if not entry.density or not coverage_overlap(entry, presence):
+                            continue
+                        if overlap := coverage_overlap(entry, window):
+                            lo, hi, _ = overlap
+                            grouped[presence.place.raw, presence.place.country, lo, hi] = None
                 for place, country, start, end in grouped:
                     query = dict(names=[person.full_name], variants=variants, place=place,
                                  country=country, year_from=start, year_to=end, record_type=kind)
@@ -154,35 +126,6 @@ class SourceQueue:
                         jobs.extend(base | {'query': query | {'variant': variant}}
                                     for variant in variants)
         return jobs
-
-    def _events(self, person):
-        rows = [(person.birth_place, person.birth_year, 'birth'),
-                (person.death_place, person.death_year, 'death'),
-                (person.burial_place, person.death_year, 'burial')]
-        rows.extend((r.place, r.year or parse_year(r.date), 'residence') for r in person.residences)
-        represented = {'BIRT', 'DEAT', 'BURI', 'RESI'}
-        rows.extend((event.place, parse_year(event.date), event.tag)
-                    for event in person.events if event.tag not in represented and event.place)
-        families = self.workflow.tree.families
-        rows.extend((families[key].marriage_place, parse_year(families[key].marriage_date),
-                     'marriage') for key in person.family_spouse if key in families)
-        places = _optional('places')
-        if places is None:
-            return [(place, year, event, _fallback_region(place))
-                    for place, year, event in rows if place] or [('', None, '', '')]
-        events = [(place, year, event, self.store.normalize_place(place, year=year).country or '')
-                  for place, year, event in rows if place]
-        for presence in self.workflow.probable_locations(person.xref):
-            if not presence.get('country'):
-                continue
-            place = ', '.join(dict.fromkeys(
-                presence[key] for key in ('locality', 'admin2', 'admin1')
-                if presence.get(key)))
-            year = presence.get('start_year') or presence.get('end_year')
-            candidate = (place, year, 'presence', presence['country'])
-            if not any(loc == place and country == candidate[3] for loc, _, _, country in events):
-                events.append(candidate)
-        return events or [('', None, '', '')]
 
     def enqueue(self, person_xref='', *, task_id=0, sources=None, kinds=None, limit=25):
         if not (person_xref or task_id):
@@ -302,8 +245,8 @@ class SourceWorker:
             return True
         try:
             hits = connector.search(query)
-            normalize = getattr(self.store, 'normalize_place', None)
-            records = [(hit, connector.normalize(hit, normalize_place=normalize)) for hit in hits]
+            records = [(hit, connector.normalize(hit, normalize_place=self.store.normalize_place))
+                       for hit in hits]
         except RateLimited as exc:
             self._retry(connector, search, 'Provider rate limited the search.',
                         retry_after=exc.retry_after)

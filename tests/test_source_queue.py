@@ -12,7 +12,8 @@ from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.connectors import connectors
 from genealogy_agent.fit_judge import LIST_FIELDS, FitJudge
 from genealogy_agent.gedcom_parser import Event, GedcomTree, Person
-from genealogy_agent.source_queue import MAX_ATTEMPTS, SourceQueue, SourceWorker, _fallback_region
+from genealogy_agent.places import parse_place
+from genealogy_agent.source_queue import MAX_ATTEMPTS, SourceQueue, SourceWorker
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -379,8 +380,8 @@ def test_worker_survives_claim_failure_and_uses_its_own_pool(queue, monkeypatch,
     'Holland, Ottawa, Michigan, USA',
     'Zeeland, Ottawa, Michigan',
 ])
-def test_region_fallback_uses_country_or_state_before_town(place):
-    assert _fallback_region(place) == 'US'
+def test_routing_place_uses_country_or_state_before_town(place):
+    assert parse_place(place).country == 'US'
 
 
 def test_planner_selects_regions_and_eras_and_excludes_living(queue):
@@ -393,6 +394,19 @@ def test_planner_selects_regions_and_eras_and_excludes_living(queue):
     assert 'internet_archive' in sources('@GB@') and 'nara' not in sources('@GB@')
     assert 'loc_newspapers' not in sources('@OLD@')
     assert not sources('@LIVE@')
+
+
+def test_source_hit_persists_the_shared_place_identity(queue, monkeypatch, payloads):
+    monkeypatch.setattr(requests.Session, 'get',
+                        lambda *a, **k: Response(payloads['loc_newspapers']))
+    [search_id] = queue.store.enqueue_source_searches([_job('loc_newspapers')], now=1000)
+    assert _work(queue, 'loc_newspapers')
+    [search] = queue.hits(search_id=search_id)
+    [hit] = search['hits']
+    assert hit['country'] == 'US' and hit['city'] == 'richmond'
+    with queue.store._transaction() as db:
+        [place] = db.execute('SELECT locality FROM places WHERE place_id=?', (hit['place_id'],))
+    assert place['locality'] == 'richmond'
 
 
 def test_plan_uses_recorded_alias_and_migration_event(queue):

@@ -4,6 +4,7 @@ import json
 import math
 from collections import defaultdict
 
+from .external.connectors import connectors
 from .places import (
     Coverage, admin1_name, admin2_name, best_coverage, country_code, coverage_overlap,
     distance_km, parse_place, place_name,
@@ -187,26 +188,12 @@ def place_summary(index, ancestors, group, by):
     return [output[key] for key in sorted(output, key=lambda k: (k[0], k[1] or 0))]
 
 
-_BUILTIN_COVERAGE = {
-    'loc_newspapers': (Coverage('US', start_year=1756, end_year=1963,
-                                record_types=('newspaper',), density=0.55),),
-    'nara': (Coverage('US', start_year=1776, record_types=('census', 'military', 'immigration'),
-                      density=0.6),),
-    'wikitree': (Coverage('*', record_types=('tree_profile',), density=0.2),),
-}
-
-
 def source_coverages():
-    # Source queue is independently deployable; its per-connector declarations take precedence.
-    from importlib.util import find_spec
-    if find_spec('genealogy_agent.external.connectors') is None:
-        return _BUILTIN_COVERAGE
-    from .external.connectors import connectors
-    return _BUILTIN_COVERAGE | {key: tuple(source.coverage) for key, source in connectors().items()}
+    return {'wikitree': (Coverage('*', record_types=('tree_profile',), density=0.2),)} | {
+        key: source.coverage for key, source in connectors().items()
+    }
 
-
-def rank_sources(timeline_rows, coverages):
-    presences = tuple(Presence.from_row(row) for row in timeline_rows)
+def rank_sources(presences, coverages):
     ranking = []
     for source, coverage in coverages.items():
         score, matched, presence = best_coverage(coverage, presences)

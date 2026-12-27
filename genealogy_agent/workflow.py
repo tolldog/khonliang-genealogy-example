@@ -20,7 +20,7 @@ from .gedcom_parser import GedcomTree, Person
 from .graph_clusters import TreeGraph
 from . import place_queries, place_spatial
 from .places import graph_location
-from .presence import PresenceIndex, PresenceSettings
+from .presence import Presence, PresenceIndex, PresenceSettings
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
 from .surname_lines import lines_for, surname_lines
@@ -333,9 +333,8 @@ class ResearchWorkflow:
         )
 
     def rank_sources(self, xref):
-        return place_queries.rank_sources(
-            self.probable_locations(xref), place_queries.source_coverages(),
-        )
+        presences = [Presence.from_row(row) for row in self.probable_locations(xref)]
+        return place_queries.rank_sources(presences, place_queries.source_coverages())
 
     def coverage_report(self, ancestors_of=None):
         return place_queries.coverage_report(

@@ -29,7 +29,7 @@ _COUNTRIES = _aliases(
     "AT:Austria|PL:Poland|IT:Italy|ES:Spain|PT:Portugal|SE:Sweden|NO:Norway|"
     "FI:Finland|DK:Denmark|IS:Iceland|RU:Russia|UA:Ukraine|CZ:Czech Republic:Czechia:Bohemia|"
     "HU:Hungary|GR:Greece|TR:Turkey|RO:Romania|NZ:New Zealand|BR:Brazil|AR:Argentina|"
-    "CN:China|JP:Japan|IN:India|PH:Philippines|ZA:South Africa"
+    "CN:China|JP:Japan|IN:India|PH:Philippines|ZA:South Africa|SR:Suriname"
 )
 _ADMINS = {
     "US": _aliases(
@@ -218,9 +218,11 @@ def country_code(value: str) -> str:
 
 def place_with_hints(raw: str, country: str | None = None, state: str | None = None) -> PlaceKey:
     key = parse_place(raw)
-    if not key.parts:
-        return key
     context = country_code(country) if country else ""
+    if not key.parts:
+        if not context and state:
+            return parse_place(state)
+        return PlaceKey(context, admin1_name(context, state) if state else "")
     if context:
         tail = place_name(raw.rsplit(",", 1)[-1])
         if tail in _ADMINS.get(context, {}) and key.country != context:

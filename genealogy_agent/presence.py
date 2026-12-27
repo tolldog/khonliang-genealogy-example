@@ -62,7 +62,8 @@ class Presence:
     @classmethod
     def from_row(cls, row):
         return cls(row['xref'], StoredPlace.from_row(row), row['start_year'], row['end_year'],
-                   row['basis'], row['confidence'], row['source_ref'])
+                   row['basis'], row['confidence'], row['source_ref'], row['event_type'],
+                   row['date_precision'], row['exact_date'], row['site'])
 
 
 _EVENT_TYPES = {

@@ -160,7 +160,8 @@ def test_queries_ranges_and_ranking(work):
     ]
     assert work.neighbourhoods(1870, 1880, radius_km=25) == []
     assert work.graph_clusters(kinds='geo_neighbourhood', decade=1800)
-    assert work.rank_sources('@A@')[0][0] in {'nara', 'loc_newspapers'}
+    ranked = {name: fit for name, fit, _ in work.rank_sources('@A@')}
+    assert ranked['nara'] > ranked['internet_archive'] and 'ddb' not in ranked
     assert any(r['ancestor_years'] for r in work.coverage_report('@A@'))
     a = work.normalize_place(MD)
     presence = Presence('@A@', a, 1800, 1809, 'direct', .8, 'test')
