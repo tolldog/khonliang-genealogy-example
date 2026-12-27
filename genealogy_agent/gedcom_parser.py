@@ -33,6 +33,18 @@ def parse_year(date_str: str) -> Optional[int]:
 
 
 @dataclass
+class Event:
+    """The direct fields of a dated or placed individual event or fact."""
+
+    tag: str
+    type: str = ""
+    date: str = ""
+    place: str = ""
+    age: str = ""
+    note: str = ""
+
+
+@dataclass
 class Residence:
     date: str = ""
     place: str = ""
@@ -145,6 +157,8 @@ class Person:
     source_xrefs: List[str] = field(default_factory=list)
     media_count: int = 0
     citation_details: List[Citation] = field(default_factory=list)
+    events: List[Event] = field(default_factory=list)
+    aliases: List[tuple[str, str]] = field(default_factory=list)
 
     @property
     def birth_year(self) -> Optional[int]:
@@ -491,6 +505,11 @@ class GedcomTree:
         person = Person(xref=xref)
         citations = _RecordCitations("INDI")
         residence = None
+        event = None
+        name = None
+        names = []
+        nicknames = []
+        note_open = False
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -506,14 +525,26 @@ class GedcomTree:
             is_citation = citations.feed(level, tag, value, line)
             if level == "1":
                 residence = None
+                name = None
+                if event is not None and (event.date or event.place):
+                    person.events.append(event)
+                event = (
+                    None if tag in {"NAME", "SOUR", "NOTE", "OBJE", "FAMS", "FAMC"} else Event(tag)
+                )
+                note_open = False
                 if tag == "NAME":
                     # Parse name: "Given /Surname/"
                     name_match = re.match(r"(.+?)\s*/(.+?)/", value)
                     if name_match:
                         person.given_name = name_match.group(1).strip()
                         person.surname = name_match.group(2).strip()
+                        name = (person.given_name, person.surname)
                     else:
                         person.given_name = value.strip("/").strip()
+                        name = (person.given_name, "")
+                    names.append(name)
+                elif tag == "NICK" and value:
+                    nicknames.append((value, ""))
                 elif tag == "SEX":
                     person.sex = value.strip()
                 elif tag == "BIRT":
@@ -558,8 +589,27 @@ class GedcomTree:
                     residence.place = value
                 elif is_citation:
                     residence.citations += 1
+            if level == "2":
+                if tag == "NICK" and name is not None and value:
+                    nicknames.append((value, name[1]))
+                if event is not None:
+                    note_open = tag == "NOTE"
+                    if tag in {"TYPE", "DATE", "PLAC", "AGE"}:
+                        setattr(event, {"PLAC": "place"}.get(tag, tag.lower()), value)
+                    elif note_open:
+                        event.note = f"{event.note}\n{value}" if event.note else value
+            elif level == "3" and note_open and tag in {"CONT", "CONC"}:
+                event.note += ("\n" if tag == "CONT" else "") + _text_value(line)
             i += 1
 
+        if event is not None and (event.date or event.place):
+            person.events.append(event)
+        primary_name = person.given_name, person.surname
+        names = names[:-1] + [
+            (given, surname or person.surname) for given, surname in nicknames
+        ]
+        person.aliases = [alias for alias in dict.fromkeys(names)
+                          if alias != primary_name and any(alias)]
         person.citations = citations.counts
         person.source_xrefs = list(citations.xrefs)
         person.citation_details = citations.finish()

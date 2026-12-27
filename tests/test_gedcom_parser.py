@@ -1,5 +1,52 @@
 """Tests for GEDCOM parser — persons, families, relationships, search."""
 
+from genealogy_agent.gedcom_parser import Event, GedcomTree
+
+
+def test_event_history_and_aliases_preserve_existing_profile_fields(tmp_path):
+    path = tmp_path / "events.ged"
+    path.write_text(
+        "0 @I1@ INDI\n"
+        "1 NAME John /Smythe/\n"
+        "2 NICK Johnny\n"
+        "1 NAME Jon /Smith/\n"
+        "1 NICK Jack\n"
+        "1 BIRT\n2 DATE 1810\n2 PLAC London\n"
+        "1 CHR\n2 DATE 1811\n"
+        "1 CENS\n2 DATE 1850\n2 AGE 38y 6m\n2 PLAC Ohio\n"
+        "1 EMIG\n2 DATE 1840\n2 PLAC Liverpool\n"
+        "1 IMMI\n2 DATE 1841\n2 PLAC New York\n"
+        "1 OCCU Farmer\n"
+        "1 EVEN\n2 TYPE Relocation\n2 DATE BET 1851 AND 1852\n2 PLAC Indiana\n"
+        "2 NOTE By canal\n3 CONT With relatives\n"
+        "1 OCCU Carpenter\n2 PLAC Indiana\n"
+        "1 DEAT\n2 DATE 1880\n2 PLAC Indiana\n"
+        "1 BURI\n2 DATE 1881\n2 PLAC Green Cemetery\n"
+        "1 SOUR @S1@\n2 DATE 1890\n"
+        "0 TRLR\n",
+        encoding="utf-8",
+    )
+    person = GedcomTree.from_file(str(path)).persons["@I1@"]
+
+    assert person.full_name == "Jon Smith"
+    assert person.aliases == [("John", "Smythe"), ("Johnny", "Smythe"), ("Jack", "Smith")]
+    assert person.birth_year == 1810
+    assert person.death_year == 1880
+    assert person.burial_place == "Green Cemetery"
+    assert person.occupation == "Carpenter"
+    assert [(row.year, row.place) for row in person.residences] == [(1850, "Ohio")]
+    assert person.events == [
+        Event("BIRT", date="1810", place="London"),
+        Event("CHR", date="1811"),
+        Event("CENS", date="1850", place="Ohio", age="38y 6m"),
+        Event("EMIG", date="1840", place="Liverpool"),
+        Event("IMMI", date="1841", place="New York"),
+        Event("EVEN", "Relocation", "BET 1851 AND 1852", "Indiana",
+              note="By canal\nWith relatives"),
+        Event("OCCU", place="Indiana"),
+        Event("DEAT", date="1880", place="Indiana"),
+        Event("BURI", date="1881", place="Green Cemetery"),
+    ]
 
 
 class TestGedcomParsing:
