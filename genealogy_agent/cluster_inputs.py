@@ -4,87 +4,45 @@ import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import replace
 from functools import lru_cache
-from importlib import import_module
-from math import asin, cos, radians, sin, sqrt
-from pathlib import Path
 
+from . import places
+from .gazetteer import Gazetteer
 from .names import dm_soundex, given_equivalents, name_match, soundex_codes, usable_name_part
+from .places import StoredPlace
 from .surname_lines import lines_for as _lines_for
-from .verification import _jurisdiction, _place_parts
-
-
-def _optional(module):
-    name = f"{__package__}.{module}"
-    try:
-        return import_module(name)
-    except ModuleNotFoundError as exc:
-        if exc.name != name:
-            raise
-        return None
-
-
-_places = _optional("places")
-
-
-@dataclass(frozen=True, slots=True)
-class StoredPlace:
-    place_id: str = ""
-    country: str = ""
-    state: str = ""
-    county: str = ""
-    city: str = ""
-    precision: str = ""
-    lat: float | None = None
-    lon: float | None = None
-    radius_km: float | None = None
-    match_confidence: float | None = None
-    coord_basis: str = ""
-
-
-_COUNTRY_NAMES = {
-    "usa": "united states", "us": "united states", "gb": "united kingdom", "uk": "united kingdom",
-    "ca": "canada", "au": "australia", "de": "germany", "fr": "france", "nl": "netherlands",
-    "be": "belgium", "ie": "ireland", "sr": "suriname", "ch": "switzerland", "mx": "mexico",
-}
-
-
-def _country(country):
-    if _places is not None and (code := _places.country_code(country)):
-        country = code
-    key = country.strip().casefold()
-    return _COUNTRY_NAMES.get(key, key)
 
 
 def place_label(place):
     if place is None:
         return ""
-    return ", ".join(filter(None, (place.city, place.county, place.state, place.country)))
+    return place.raw or ", ".join(filter(None, (
+        place.locality, place.admin2, place.admin1, place.country,
+    )))
 
 
 @contextmanager
 def place_reader(store):
     """Use the place index's gazetteer without changing overlay state."""
-    gazetteer = _optional("gazetteer") if _places is not None else None
-    path = getattr(store, "gazetteer", None)
-    if gazetteer is None or not path or not Path(path).is_file():
-        yield normalize_place
-        return
-    with gazetteer.Gazetteer(path) as geo:
+    with Gazetteer(store.gazetteer) as geo:
         @lru_cache(32768)
-        def normalized(raw, *, year=None):
-            if not raw:
-                return None
-            key = _places.place_with_hints(raw)
+        def resolve(raw):
+            key = places.place_with_hints(raw)
             result = geo.resolve(key)
+            canonical = replace(key, country=key.country or result.country,
+                                admin1=key.admin1 or result.admin1,
+                                admin2=key.admin2 or result.admin2)
             return StoredPlace(
-                country=_country(key.country or result.country),
-                state=key.admin1 or result.admin1, county=key.admin2 or result.admin2,
-                city=key.locality, precision=_places.precision(key), lat=result.lat,
-                lon=result.lon, radius_km=result.radius_km,
+                country=canonical.country, admin1=canonical.admin1, admin2=canonical.admin2,
+                locality=canonical.locality, precision=places.precision(key),
+                lat=result.lat, lon=result.lon, radius_km=result.radius_km,
                 match_confidence=result.match_confidence, coord_basis=result.coord_basis,
+                raw=raw, normalized=canonical.normalized,
             )
+
+        def normalized(raw, *, year=None):
+            return resolve(raw) if raw else None
 
         yield normalized
 
@@ -93,62 +51,23 @@ def place_reader(store):
 def normalize_place(raw, hint_country=None, hint_state=None, year=None):
     if not raw:
         return None
-    if _places is not None:
-        key = _places.place_with_hints(raw, hint_country, hint_state)
-        return StoredPlace(country=_country(key.country), state=key.admin1, county=key.admin2,
-                           city=key.locality, precision=_places.precision(key))
-    parts = _place_parts(raw)
-    if not parts:
-        return None
-    country, state = _jurisdiction(parts)
-    country = _country(country or hint_country or "")
-    if not country and parts[-1] in {"canada", "england", "scotland", "united kingdom",
-                                     "ireland", "germany", "france", "australia"}:
-        country = parts[-1]
-    rest = parts[:-1] if country and _country(parts[-1]) == country else parts
-    if state and rest and rest[-1] == state:
-        rest = rest[:-1]
-    locality = rest[-2:]
-    if not country and not state:
-        # Unresolved text can be displayed but cannot satisfy geographic blocking by itself.
-        return StoredPlace(city=", ".join(parts), precision="unknown")
-    if not state and len(rest) >= 2:
-        state = rest[-1]
-        locality = rest[:-1][-2:]
-    state = state or hint_state or ""
-    city = locality[0] if locality else ""
-    county = locality[1] if len(locality) == 2 else ""
-    precision = "city" if city else "state" if state else "country"
-    return StoredPlace(raw.casefold(), country, state, county, city, precision)
+    key = places.place_with_hints(raw, hint_country, hint_state)
+    return StoredPlace(country=key.country, admin1=key.admin1, admin2=key.admin2,
+                       locality=key.locality, precision=places.precision(key),
+                       raw=raw, normalized=key.normalized)
 
 
 def locatable(place):
-    return place is not None and place.precision in {"city", "county"}
+    return (place is not None and place.precision in {"city", "county"}
+            and place.coord_basis != "state centroid")
 
 
 def km(a, b):
-    dlat, dlon = radians(b.lat - a.lat), radians(b.lon - a.lon)
-    chord = sin(dlat / 2) ** 2 + cos(radians(a.lat)) * cos(radians(b.lat)) * sin(dlon / 2) ** 2
-    return 12742 * asin(sqrt(min(1, chord)))
+    return places.distance_km(a.lat, a.lon, b.lat, b.lon)
 
 
 def place_proximity(a, b, years_apart):
-    if _places is not None:
-        def convert(p):
-            return _places.StoredPlace(
-                country=p.country, admin1=p.state, admin2=p.county, locality=p.city,
-                precision=p.precision, lat=p.lat, lon=p.lon, radius_km=p.radius_km or 0,
-                coord_basis=p.coord_basis,
-            )
-        return _places.place_proximity(convert(a), convert(b), years_apart=years_apart)
-    if a.lat is not None and b.lat is not None and a.lon is not None and b.lon is not None:
-        gap = max(0, km(a, b) - (a.radius_km or 0) - (b.radius_km or 0))
-        return (1 + gap / (30 + min(years_apart, 30) * 3)) ** -1.5
-    for name, miss in (("country", .03), ("state", .13), ("county", .38), ("city", .67)):
-        x, y = getattr(a, name), getattr(b, name)
-        if x and y and x.casefold() != y.casefold():
-            return miss
-    return 1.0
+    return places.place_proximity(a, b, years_apart=years_apart)
 
 
 @lru_cache(65536)
@@ -358,16 +277,23 @@ def _json(raw, empty):
 
 
 def _record_place(row, year, normalize):
+    country = places.country_code(row.get("country") or "")
     if str(row.get("place_note", "")).startswith("Publication place;"):
-        country = _country(row.get("country") or "")
         return StoredPlace(country=country, precision="country") if country else None
-    if not row.get("country") and row.get("lat") is None:
-        return normalize(row.get("place"), year=year)
-    defaults = StoredPlace()
-    return StoredPlace(**{k: row.get(k) if row.get(k) is not None else getattr(defaults, k)
-                         for k in StoredPlace.__dataclass_fields__} | {
-        "country": _country(row.get("country") or ""),
-    })
+    raw = row.get("place") or ""
+    if not country and row.get("lat") is None:
+        return normalize(raw, year=year)
+    key = places.PlaceKey(country, row.get("state") or "", row.get("county") or "",
+                          row.get("city") or "")
+    precision = row.get("precision") or places.precision(key)
+    coord_basis = row.get("coord_basis") or ("state centroid" if precision == "state" else "none")
+    return StoredPlace(
+        place_id=row.get("place_id"), country=country, admin1=key.admin1,
+        admin2=key.admin2, locality=key.locality, precision=precision,
+        lat=row.get("lat"), lon=row.get("lon"), radius_km=row.get("radius_km") or 0,
+        match_confidence=row.get("match_confidence") or 0, coord_basis=coord_basis,
+        raw=raw, normalized=key.normalized,
+    )
 
 
 def record_inputs(row, kind, people, normalize=normalize_place):

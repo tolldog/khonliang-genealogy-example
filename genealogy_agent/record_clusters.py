@@ -549,18 +549,21 @@ class _Communities:
     def _spatial_edges(self, radius):
         if radius <= 0:
             return
-        # Latitude strips bound the geographic sweep; the final test uses great-circle distance.
+        # Follow PlaceIndex's precision cap before considering overlap of uncertainty circles.
+        max_uncertainty = max(2 * radius, 30)
         samples = sorted(
             ((p.lat, ref, y, p.lon, p) for ref, u in self.units.items()
-             for y, p in u.presence if _coords(p) and p.precision not in {"country", "state"}
-             and (p.radius_km or 0) <= radius), key=lambda row: row[:4],
+             for y, p in u.presence if _coords(p) and inputs.locatable(p)
+             and p.radius_km <= max_uncertainty), key=lambda row: row[:4],
         )
         for i, (lat, ref, year, _, place) in enumerate(samples):
+            # Latitude strips bound the search; great-circle distance tests the actual overlap.
+            lat_delta = (radius + place.radius_km + max_uncertainty) / 110
             j = i + 1
             while j < len(samples):
                 next_lat, target, other_year, _, other = samples[j]
                 j += 1
-                if next_lat - lat > radius / 110:
+                if next_lat - lat > lat_delta:
                     break
                 if ref == target or target in self.edges[ref] or abs(year - other_year) > 10:
                     continue
@@ -568,7 +571,7 @@ class _Communities:
                 if a.period and b.period and interval_gap(a.period, b.period) > 0:
                     continue
                 distance = inputs.km(place, other)
-                if distance <= radius:
+                if distance <= radius + place.radius_km + other.radius_km:
                     left = {r for x in a.persons for r in self.associates[x]}
                     right = {r for x in b.persons for r in self.associates[x]}
                     shared = sorted({(g, s) for g, s, _ in left} & {(g, s) for g, s, _ in right})

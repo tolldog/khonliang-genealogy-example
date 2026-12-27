@@ -9,6 +9,7 @@ from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external import ExternalHit
 from genealogy_agent.external.connectors import Connector
 from genealogy_agent.external.record_normalization import NormalizedRecord
+from genealogy_agent.gazetteer import Gazetteer, ResolvedPlace
 from genealogy_agent.gedcom_parser import GedcomTree
 from genealogy_agent.record_clusters import (
     Observation, Spouse, candidate_pairs, identity_clusters, infer_birth, merged_identity,
@@ -17,9 +18,9 @@ from genealogy_agent.record_clusters import (
 from genealogy_agent.workflow import ResearchWorkflow
 
 
-def _place(city="Riverton", lat=41.0, lon=-84.0, country="united states"):
-    return inputs.StoredPlace(country=country, state="ohio", city=city, precision="city",
-                              lat=lat, lon=lon)
+def _place(city="Riverton", lat=41.0, lon=-84.0, country="US"):
+    return inputs.StoredPlace(country=country, admin1="ohio", locality=city.casefold(),
+                              precision="city", lat=lat, lon=lon, coord_basis="city point")
 
 
 def _observation(id_, name=("William", "Toll"), year=1850, birth=(1813, 1817), place=None,
@@ -34,7 +35,7 @@ def test_score_exposes_independent_spelling_time_place_and_geometric_veto():
     variations = {
         "spelling": _observation("c", ("William", "Tole")),
         "time": _observation("d", birth=(1804, 1807)),
-        "location": _observation("e", place=_place("London", 51.5, -.1, "united kingdom")),
+        "location": _observation("e", place=_place("London", 51.5, -.1, "GB")),
     }
     for key, case in variations.items():
         result = score_pair(profile, case)
@@ -42,10 +43,10 @@ def test_score_exposes_independent_spelling_time_place_and_geometric_veto():
         assert result.score < perfect.score
     assert score_pair(profile, variations["location"]).score < .2
     assert score_pair(profile, _observation("f", year=1930, birth=(1893, 1897))).score == 0
-    for precision in ("country", "state"):
+    for precision, basis in (("country", "none"), ("state", "none"), ("city", "state centroid")):
         compared = score_pair(profile, replace(
             profile, id=precision,
-            place=inputs.StoredPlace(country="united states", precision=precision),
+            place=inputs.StoredPlace(country="US", precision=precision, coord_basis=basis),
         ))
         assert "location" not in compared.components
 
@@ -246,9 +247,12 @@ def test_cluster_rebuild_prunes_old_snapshot_but_keeps_other_current_scopes(tmp_
 
 
 def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
-    workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
+    gedcom = _gedcom_person("I1", "William", "Toll", "M", 1810).replace(
+        "Riverton, Ohio, USA", "Mannheim, Baden-Württemberg, Germany",
+    )
+    workflow = _workflow(tmp_path, gedcom)
     store = workflow.store
-    connector = Connector("fixture", ("birth",), ("US",), (1800, 1900), 10, 0)
+    connector = Connector("fixture", ("birth",), ("DE",), (1800, 1900), 10, 0)
     store.enqueue_source_searches([
         {"tree": tree, "source": connector.name, "person_xref": "@I1@", "query": {}}
         for tree in ("synthetic", "different")
@@ -256,7 +260,7 @@ def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
     url = "https://example.invalid/record"
     hit = ExternalHit(connector.name, "record", "one", "Reference card", url, date="1810")
     normalized = NormalizedRecord(
-        "one", url, "birth", 1810, "", country="US", state="ohio", city="riverton",
+        "one", url, "birth", 1810, "", country="DE", state="baden wurttemberg", city="mannheim",
         precision="city", persons=(
             {"name": "William Toll", "role": "subject"},
             {"name": "William Toll", "role": "creator"},
@@ -270,6 +274,7 @@ def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
     matches = workflow.observation_matches("@I1@")["matches"]
     assert [m["observation"]["id"] for m in matches] == ["source_hit:1:0"]
     assert matches[0]["observation"]["title"] == "Reference card"
+    assert matches[0]["components"]["location"]["score"] == 1
 
 
 def _ancestry(tmp_path):
@@ -296,11 +301,11 @@ def _ancestry(tmp_path):
 
 
 def test_affinal_groups_bridge_distance_and_expose_fragment_path(tmp_path, monkeypatch):
-    def normalize(raw, year=None):
-        if not raw:
-            return None
-        return _place("Hilltown", 43) if "Hilltown" in raw else _place()
-    monkeypatch.setattr(inputs, "normalize_place", normalize)
+    def resolve(self, key):
+        return ResolvedPlace(lat=43 if key.locality == "hilltown" else 41, lon=-84,
+                             coord_basis="city point")
+
+    monkeypatch.setattr(Gazetteer, "resolve", resolve)
     workflow = _ancestry(tmp_path)
     workflow.evidence_add("tree_profile", "Synthetic Thomas pedigree fragment", persons=("@I3@",),
                           date="1840", place="Hilltown, Ohio, USA")
@@ -363,16 +368,21 @@ def test_undated_marriage_uses_children_or_unscoped_surname(tmp_path):
 
 
 def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monkeypatch):
-    coords = {"Riverton": 41.00, "Hilltown": 41.08, "Lakeside": 41.15, "Greentown": 41.30}
+    places = {
+        "riverton": (41.00, 0), "hilltown": (41.08, 0), "lakeside": (41.15, 0),
+        "greentown": (41.30, 0), "broad": (41.05, 55), "moderate": (41.36, 26),
+    }
 
-    def normalize(raw, year=None):
-        return _place(raw.partition(",")[0], coords[raw.partition(",")[0]]) if raw else None
+    def resolve(self, key):
+        lat, radius = places[key.locality or key.admin2]
+        basis = "city point" if key.locality else "county centroid"
+        return ResolvedPlace(lat=lat, lon=-84, radius_km=radius, coord_basis=basis)
 
-    monkeypatch.setattr(inputs, "normalize_place", normalize)
+    monkeypatch.setattr(Gazetteer, "resolve", resolve)
     rows = []
     for i, (city, marriage) in enumerate(
         (("Riverton", 1845), ("Hilltown", 1847), ("Lakeside", 1849), ("Riverton", 1910),
-         ("Greentown", 1848)),
+         ("Greentown", 1848), ("Broad County", 1849), ("Moderate", 1849)),
     ):
         man, woman, child = (f"I{i}{j}" for j in range(3))
         rows.extend((
@@ -383,7 +393,7 @@ def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monke
         ))
     workflow = _workflow(tmp_path, "".join(rows))
     broad = workflow.cluster_records("community", "person", xref="@I00@")["clusters"][0]
-    assert {m["family"] for m in broad["members"]} == {"@F0@", "@F1@", "@F2@"}
+    assert {m["family"] for m in broad["members"]} == {"@F0@", "@F1@", "@F2@", "@F6@"}
     narrow = workflow.cluster_records(
         "community", "person", xref="@I00@", radius_km=5,
     )["clusters"][0]
@@ -391,9 +401,9 @@ def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monke
 
 
 def test_blocking_crosses_a_country_border_only_for_nearby_coordinates():
-    a = _observation("a", place=_place(country="united states"))
-    b = _observation("b", place=_place(lat=42, country="canada"))
-    c = _observation("c", place=_place(lat=46, country="mexico"))
+    a = _observation("a", place=_place(country="US"))
+    b = _observation("b", place=_place(lat=42, country="CA"))
+    c = _observation("c", place=_place(lat=46, country="MX"))
     assert list(candidate_pairs([a, b, c])) == [(0, 1)]
 
 
