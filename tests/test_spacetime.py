@@ -1,0 +1,242 @@
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.gazetteer import SCHEMA
+from genealogy_agent.gedcom_parser import Family, GedcomTree, Person, Residence
+from genealogy_agent.spacetime import build_layers, person_detail, search_roots
+from genealogy_agent.workflow import ResearchWorkflow
+
+HOME = "Asterwick, Loom County, MD"
+AWAY = "Thimbleford, Bobbin County, OH"
+UNKNOWN = "Lostfield, Missing County, MD"
+
+
+@pytest.fixture
+def workflow(tmp_path):
+    gazetteer = tmp_path / "gazetteer.db"
+    with closing(sqlite3.connect(gazetteer)) as db, db:
+        db.executescript(SCHEMA)
+        db.executemany(
+            "INSERT INTO admin_codes VALUES (?,?,?,?,?,?)",
+            [
+                ("US", "MD", "", "Maryland", "Maryland", 101),
+                ("US", "MD", "001", "Loom County", "Loom County", 102),
+                ("US", "OH", "", "Ohio", "Ohio", 103),
+                ("US", "OH", "001", "Bobbin County", "Bobbin County", 104),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO geonames VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    1,
+                    "Asterwick",
+                    "Asterwick",
+                    "",
+                    "US",
+                    "MD",
+                    "001",
+                    "P",
+                    "PPL",
+                    39.0000123,
+                    -77.0000567,
+                    100,
+                ),
+                (2, "Thimbleford", "Thimbleford", "", "US", "OH", "001", "P", "PPL", 40, -83, 100),
+            ],
+        )
+        db.execute("INSERT INTO names(names) VALUES ('rebuild')")
+    tree = GedcomTree()
+    for person in (
+        Person(
+            "@R@",
+            "Pippin",
+            "Quillmere",
+            "M",
+            birth_date="1800",
+            birth_place=HOME,
+            death_date="1870",
+            death_place=AWAY,
+            family_child=["@F@"],
+            residences=[Residence("1820", HOME, 1820), Residence("1830", UNKNOWN, 1830)],
+        ),
+        Person("@FATHER@", "Alder", "Quillmere", "M", birth_date="1774", family_spouse=["@F@"]),
+        Person(
+            "@MOTHER@",
+            "Linden",
+            "Purlgrove",
+            "F",
+            birth_date="1779",
+            family_spouse=["@F@"],
+            residences=[Residence("1801", HOME, 1801)],
+        ),
+        Person(
+            "@S@",
+            "Bramble",
+            "Quillmere",
+            "F",
+            birth_date="1802",
+            birth_place=HOME,
+            family_child=["@F@"],
+        ),
+        Person(
+            "@PRIVATE@",
+            "Kestrel",
+            "Silkwhorl",
+            "F",
+            family_child=["@F@"],
+            residences=[Residence("1801", HOME, 1801), Residence("1850", AWAY, 1850)],
+        ),
+    ):
+        tree.persons[person.xref] = person
+    tree.families["@F@"] = Family(
+        "@F@", "@FATHER@", "@MOTHER@", ["@R@", "@S@", "@PRIVATE@"], marriage_date="1799"
+    )
+    return ResearchWorkflow(
+        tree,
+        EvidenceStore(str(tmp_path / "evidence.db"), gazetteer=gazetteer),
+        "synthetic",
+        current_year=2026,
+    )
+
+
+def test_geojson_coordinates_and_unlocated_presence(workflow):
+    layers = build_layers(workflow, include_inferred=False)
+    [birth] = [
+        point
+        for point in layers["people"]["features"]
+        if point["properties"]["xref"] == "@R@" and point["properties"]["event_type"] == "birth"
+    ]
+    assert birth["geometry"] == {"type": "Point", "coordinates": [-77.0001, 39]}
+    assert set(birth["properties"]) == {
+        "xref",
+        "event_type",
+        "basis",
+        "year_from",
+        "year_to",
+        "confidence",
+        "place",
+        "precision",
+        "radius_km",
+        "site",
+    }
+    pippin = layers["persons"]["@R@"]
+    assert (pippin["name"], pippin["surname"], pippin["sex"]) == (
+        "Pippin Quillmere",
+        "Quillmere",
+        "M",
+    )
+    assert (pippin["birth_year"], pippin["death_year"]) == (1800, 1870)
+    assert set(pippin["groups"]) & layers["meta"]["colors"].keys()
+    [move] = layers["moves"]["features"]
+    assert move["geometry"]["type"] == "LineString"
+    assert move["geometry"]["coordinates"][0] == [-77.0001, 39]
+    assert move["geometry"]["coordinates"][1] == pytest.approx([-83, 40])
+    assert layers["meta"]["unlocated"] == 1
+    json.dumps(layers, allow_nan=False)
+
+
+def test_time_window_filters_by_overlap(workflow):
+    layers = build_layers(workflow, start=1810, end=1810, include_inferred=False)
+    assert layers["people"]["features"] == []
+    ranges = layers["ranges"]["features"]
+    [home] = [row["properties"] for row in ranges if row["properties"]["xref"] == "@R@"]
+    assert (home["year_from"], home["year_to"]) == (1800, 1820)
+    assert layers["moves"]["features"] == []
+    assert all(row["start"] <= 1810 <= row["end"] for row in layers["neighbourhoods"])
+    assert (
+        build_layers(workflow, start=1830, end=1830, include_inferred=False)["meta"]["unlocated"]
+        == 1
+    )
+
+
+def test_inferred_points_can_be_hidden(workflow):
+    inferred = build_layers(workflow)["people"]["features"]
+    direct = build_layers(workflow, include_inferred=False)["people"]["features"]
+    assert any(
+        point["properties"]["xref"] == "@FATHER@" and point["properties"]["basis"] == "child_birth"
+        for point in inferred
+    )
+    assert direct == [point for point in inferred if point["properties"]["basis"] == "direct"]
+
+
+def test_privacy_applies_to_layers_and_details(workflow):
+    public = build_layers(workflow)
+    full = build_layers(workflow, include_private=True)
+    assert public["meta"]["private_excluded"] == 1
+    assert full["meta"]["private_excluded"] == 0
+    for key in ("people", "ranges", "moves"):
+        assert all(f["properties"]["xref"] != "@PRIVATE@" for f in public[key]["features"])
+        assert any(f["properties"]["xref"] == "@PRIVATE@" for f in full[key]["features"])
+    for key in ("groups", "neighbourhoods"):
+        assert all("@PRIVATE@" not in group["members"] for group in public[key])
+        assert all("Silkwhorl" not in group["surnames"] for group in public[key])
+        assert any("@PRIVATE@" in group["members"] for group in full[key])
+    assert "@PRIVATE@" not in json.dumps(public)
+    father = person_detail(workflow, "@FATHER@")
+    assert {"xref": "@R@", "name": "Pippin Quillmere"} in father["children"]
+    assert all(child["xref"] != "@PRIVATE@" for child in father["children"])
+    assert {"xref": "@PRIVATE@", "name": "Kestrel Silkwhorl"} in person_detail(
+        workflow,
+        "@FATHER@",
+        include_private=True,
+    )["children"]
+    with pytest.raises(KeyError):
+        person_detail(workflow, "@PRIVATE@")
+
+
+def test_group_colors_stable_across_distinct_requests(workflow):
+    direct = build_layers(workflow, include_inferred=False)
+    inferred = build_layers(workflow, include_inferred=True)
+    colors = direct["meta"]["colors"]
+    assert colors == inferred["meta"]["colors"]
+    assert colors == {group["id"]: group["color"] for group in direct["groups"]}
+    assert colors and all(
+        len(color) == 7 and color.startswith("#") and int(color[1:], 16) >= 0
+        for color in colors.values()
+    )
+
+
+def test_root_groups_use_junction_metadata(workflow):
+    layers = build_layers(workflow, root="@R@")
+    branches = {(g["kind"], g["generation"], g["side"], g["ahnentafel"]) for g in layers["groups"]}
+    assert ("surname_line", 1, "paternal", 2) in branches
+    assert ("surname_line", 1, "maternal", 3) in branches
+    assert layers["persons"]["@MOTHER@"]["side"] == "maternal"
+
+
+def test_private_root_scopes_public_ancestor_groups(workflow):
+    layers = build_layers(workflow, root="@PRIVATE@")
+    assert layers["meta"]["root"] == "@PRIVATE@"
+    assert layers["meta"]["private_excluded"] == 1
+    families = {(group["side"], tuple(group["members"])) for group in layers["groups"]}
+    assert any(side == "paternal" and "@FATHER@" in members for side, members in families)
+    assert any(side == "maternal" and "@MOTHER@" in members for side, members in families)
+    assert "@PRIVATE@" not in layers["persons"]
+    assert all(
+        "@PRIVATE@" not in group["members"]
+        for key in ("groups", "neighbourhoods")
+        for group in layers[key]
+    )
+    assert all(
+        feature["properties"]["xref"] != "@PRIVATE@"
+        for key in ("people", "ranges", "moves")
+        for feature in layers[key]["features"]
+    )
+
+
+def test_person_detail_unknown_xref(workflow):
+    with pytest.raises(KeyError):
+        person_detail(workflow, "@ABSENT@")
+
+
+def test_root_search_matches_name_without_exposing_private_people(workflow):
+    assert search_roots(workflow, "  QUIllmere pippin ", limit=1) == [
+        {"xref": "@R@", "name": "Pippin Quillmere", "birth": "1800", "death": "1870"},
+    ]
+    assert search_roots(workflow, "silkwhorl") == []
+    assert search_roots(workflow, "silkwhorl", include_private=True)[0]["xref"] == "@PRIVATE@"

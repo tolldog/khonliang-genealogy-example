@@ -34,6 +34,11 @@ source_queue:
   enabled: true
   stale_minutes: 5
 
+visualizer:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8790
+
 matching:
   auto_scan: false
   min_heuristic_score: 0.6
