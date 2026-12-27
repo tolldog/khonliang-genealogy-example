@@ -1,4 +1,5 @@
 import json
+from string import ascii_lowercase
 
 import pytest
 from khonliang.mcp.server import KhonliangMCPServer
@@ -54,6 +55,34 @@ def test_workflow_tools_and_guide_follow_configuration(create_tools, workflow):
     for topic in ("tools", "workflow"):
         guide = basic["genealogy_guide"](topic=topic)
         assert not any(name in guide for name in WORKFLOW_TOOLS)
+
+
+def test_library_dedupe_mcp_preview_does_not_remove_search_results(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    store = workflow.library_store()
+    text = "Quarry " + " ".join(
+        f"synthetic{first}{second}" for first in "abcd" for second in ascii_lowercase
+    )
+    scans = []
+    for external_id in ("earlier", "later"):
+        volume = store.upsert_volume(
+            source="internet_archive",
+            external_id=external_id,
+            title="Synthetic County History",
+            state="Ohio",
+            status="indexed",
+        )
+        store.add_pages(volume, [(0, "1", text)])
+        scans.append(volume)
+
+    preview = json.loads(tools["library_dedupe"](dry_run=True))
+    assert preview["pairs"][0]["duplicate_id"] == scans[1]
+    hits = json.loads(tools["library_search"]("quarry"))
+    assert [row["volume_id"] for row in hits] == scans
+    applied = json.loads(tools["library_dedupe"]())
+    assert applied["pairs"] == preview["pairs"]
+    hits = json.loads(tools["library_search"]("quarry"))
+    assert [row["volume_id"] for row in hits] == scans[:1]
 
 
 def test_verify_tree_returns_markdown_and_filtered_json(create_tools, workflow):

@@ -9,6 +9,12 @@ Build a searchable local collection of historical publications for places where 
 3. Use `library_search` with a page-text query such as `"Ada Example" AND township`. Optional `state`, `county`, and `kind` filters narrow the results. Search results cite the volume and page; OCR errors can cause missed hits.
 4. Call `library_mentions` with a person's `xref` to review ranked passages. Use `library_promote` with `match_id` or both `mention_id` and `xref`, and optionally a `note`, to write document evidence with a link to the original page. This changes the local evidence overlay, not the master tree.
 
+## Duplicate scans
+
+Discovery recognizes histories named for several counties, such as *Blackford and Grant Counties*. When scans of the same book have the same known volume number, the library can skip a repeat download. Otherwise it compares OCR after indexing. Different numbered volumes are kept separate.
+
+For books already in the library, start with `library_dedupe(dry_run=true)`. The preview lists the matching volume IDs, estimated text overlap, and which scan would be kept. Run `library_dedupe` without `dry_run` to apply the changes. A duplicate keeps its catalog entry but no longer appears in page search or mention results. A scan with a promoted or rejected mention is not discarded; if both scans have decisions, both are kept. `library_status` includes the duplicate count.
+
 ## Storage and use rules
 
 The library is stored in `library.db` beside `evidence.db` by default; override its location with `app.library_db`. Keep these databases out of version control. The library holds volume metadata, page text, and matches; promoted citations and snippets go into the separate evidence database.

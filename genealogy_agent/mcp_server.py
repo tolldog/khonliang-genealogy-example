@@ -538,6 +538,11 @@ class GenealogyMCPServer(KhonliangMCPServer):
             return json_result(self.workflow.library_status())
 
         @workflow_tool
+        def library_dedupe(dry_run: bool = False) -> str:
+            """Find and consolidate duplicate scans; set dry_run to preview the changes."""
+            return json_result(self.workflow.library_dedupe(dry_run=dry_run))
+
+        @workflow_tool
         def library_search(query: str, state: str | None = None, county: str | None = None,
                            kind: str | None = None, limit: int = 50) -> str:
             """Search indexed library pages with an FTS expression and optional place filters."""

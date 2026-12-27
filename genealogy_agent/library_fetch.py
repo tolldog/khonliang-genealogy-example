@@ -159,7 +159,7 @@ def _rights_text(value):
 
 
 def check_rights(identifier, year, http):
-    """Check IA metadata and return the OCR formats marked public for this item."""
+    """Return the public OCR formats and catalog metadata from a single IA request."""
     _validate_identifier(identifier)
     response = _get(http, f"https://archive.org/metadata/{identifier}")
     if response is None:
@@ -225,7 +225,7 @@ def check_rights(identifier, year, http):
     }
     if not formats:
         raise RightsRejected("Internet Archive item has no public OCR derivative.")
-    return formats
+    return formats, metadata
 
 
 def fetch_internet_archive(identifier, http, *, formats=("xml", "txt")):

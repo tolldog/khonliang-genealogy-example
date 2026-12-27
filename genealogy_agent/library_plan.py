@@ -6,6 +6,7 @@ import sqlite3
 from collections import defaultdict
 from uuid import uuid4
 
+from .library_dedupe import catalog_identity, catalog_imagecount
 from .place_queries import _all, _union
 from .places import _ADMINS, admin1_name, admin2_name, country_code, place_name
 
@@ -21,9 +22,10 @@ _TITLE_KINDS = tuple(
         (r"\b(?:church\w*|parish\w*|baptism\w*)\b", "church", 0.26),
         (r"\bdirector(?:y|ies)\b", "directory", 0.26),
         (r"\b(?:genealog\w*|family records?)\b", "genealogy", 0.26),
-        (r"\b(?:histor(?:y|ical)|centennial|pioneers?|annals)\b", "history", 0.29),
+        (r"\b(?:histor(?:y|ies|ical)|chronicles?|centennial|pioneers?|annals)\b", "history", 0.29),
     )
 )
+_PLURAL_COUNTIES = re.compile(r"\b(?:counties|parishes)\b", re.IGNORECASE)
 KINDS = frozenset(kind for _, kind, _ in _TITLE_KINDS if kind != "history") | {
     "county_history",
     "state_history",
@@ -116,7 +118,8 @@ def _queries(place, wars):
         name = f"{county.title()} County"
         county_phrase = _phrase(name)
         subject = _phrase(f"{name} ({state_name})")
-        yield f"title:({county_phrase}) AND ({state})"
+        joint = f'title:({_phrase(county.title())} AND ("counties" OR "parishes"))'
+        yield f"(title:({county_phrase}) AND ({state})) OR {joint}"
         yield f"subject:({subject})"
         yield (
             f'(title:("history" OR "biographical" OR "atlas" OR "centennial" OR "pioneer" '
@@ -172,6 +175,28 @@ def _state_matches(state, text):
     )
 
 
+def _county_matches(county, text):
+    if re.search(rf"\b{re.escape(county)} (?:county|parish)\b", place_name(text)):
+        return True
+    for segment in re.split(r"[:;!?()\[\]]", text):
+        marker = _PLURAL_COUNTIES.search(segment)
+        if marker is None:
+            continue
+        tail = segment[marker.end() :]
+        prefix = re.match(r"\s+of\s+", tail, re.IGNORECASE)
+        names = tail[prefix.end() :] if prefix else segment[: marker.start()]
+        parts = [
+            place_name(part)
+            for part in re.split(r",|\band\b|&", names, flags=re.IGNORECASE)
+            if part.strip()
+        ]
+        if len(parts) > 1 and (
+            county in parts or re.search(rf"\bof (?:the )?{re.escape(county)}$", parts[0])
+        ):
+            return True
+    return False
+
+
 def _candidate(place, record, wars):
     identifier = _field(record, "identifier")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in (".", ".."):
@@ -181,18 +206,19 @@ def _candidate(place, record, wars):
     if not date or not 1 <= (year := int(date[1])) <= 1928:
         return None
     title_key = place_name(title)
-    heading = f"{title} {_field(record, 'subject')}"
+    subject = _field(record, "subject")
+    heading = f"{title} {subject}"
     description = _field(record, "description")
     state, county = place["state"], place["county"]
     state_heading = _state_matches(state, heading)
     state_description = _state_matches(state, description)
     if not (state_heading or state_description):
         return None
-    county_heading = county_description = False
+    county_title = county_heading = county_description = False
     if county:
-        county_pattern = rf"\b{re.escape(county)} (?:county|parish)\b"
-        county_heading = bool(re.search(county_pattern, place_name(heading)))
-        county_description = bool(re.search(county_pattern, place_name(description)))
+        county_title = _county_matches(county, title)
+        county_heading = county_title or _county_matches(county, subject)
+        county_description = _county_matches(county, description)
         if not (county_heading or county_description):
             county = None
     named_county_history = county and re.search(
@@ -208,9 +234,17 @@ def _candidate(place, record, wars):
         )
     if kind == "history":
         kind = "county_history" if county else "state_history"
+        if county_title and _PLURAL_COUNTIES.search(title):
+            pattern_weight = 0.33
     if not county and kind == "roster" and (not wars or year < wars[0][0]):
         return None
-    exact_place = state_heading and (not county or county_heading)
+    exact_place = (
+        state_heading
+        and (not county or county_heading)
+        or county_title
+        and county_description
+        and state_description
+    )
     location_weight = 0.55 if exact_place else 0.23 if state_heading or county_heading else 0.12
     if place["county"] and not county:
         location_weight *= 0.5
@@ -225,19 +259,23 @@ def _candidate(place, record, wars):
     downloads = _field(record, "downloads")
     popularity = min(0.04, math.log10(int(downloads) + 1) * 0.008) if downloads.isdecimal() else 0
     relevance = round(min(1, location_weight + pattern_weight + year_weight + popularity), 4)
-    return dict(
-        source="internet_archive",
-        external_id=identifier,
-        title=title,
-        year=year,
-        url=f"https://archive.org/details/{identifier}",
-        kind=kind,
-        country=place["country"],
-        state=state,
-        county=county,
-        relevance=relevance,
-        reason="; ".join(reason) or "publication date",
-    )
+    work_key, volume_no = catalog_identity(title, year, record.get("volume"))
+    return {
+        "source": "internet_archive",
+        "external_id": identifier,
+        "title": title,
+        "year": year,
+        "work_key": work_key,
+        "volume_no": volume_no,
+        "imagecount": catalog_imagecount(record.get("imagecount")),
+        "url": f"https://archive.org/details/{identifier}",
+        "kind": kind,
+        "country": place["country"],
+        "state": state,
+        "county": county,
+        "relevance": relevance,
+        "reason": "; ".join(reason) or "publication date",
+    }
 
 
 def _rank(volume):
@@ -254,7 +292,16 @@ def discover(place, *, http):
         data = http.get_json(
             {
                 "q": f"({query}) AND mediatype:texts AND date:[* TO 1928]",
-                "fl[]": ["identifier", "title", "date", "subject", "description", "downloads"],
+                "fl[]": [
+                    "identifier",
+                    "title",
+                    "date",
+                    "subject",
+                    "description",
+                    "downloads",
+                    "volume",
+                    "imagecount",
+                ],
                 "rows": 50,
                 "output": "json",
             }
@@ -397,6 +444,8 @@ def plan_library(
         for volume in candidates
         if volume["status"] == "indexed" and volume["id"] not in matched
     ]
+    for volume in candidates:
+        volume.pop("fingerprint")
     return {
         "places": priorities,
         "queued_discoveries": queued,

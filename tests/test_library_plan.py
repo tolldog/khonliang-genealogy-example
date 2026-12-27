@@ -79,6 +79,48 @@ def test_discover_ranks_and_deduplicates_archive_hits():
 
 
 @pytest.mark.parametrize(
+    ("title", "county"),
+    [
+        ("Blackford and Grant Counties: a chronicle", "blackford"),
+        ("Blackford and Grant Counties: a chronicle", "grant"),
+        ("History of Jay and Blackford Counties", "blackford"),
+        ("Chronicle of the Counties of Jay, Blackford, and Grant", "jay"),
+        ("Chronicle of the Counties of Jay, Blackford, and Grant", "grant"),
+        ("Chronicle of the Counties of Jay, Blackford, and New Grant", None),
+    ],
+)
+def test_discovery_finds_joint_histories_and_attributes_requested_county(title, county):
+    record = hit(
+        "joint-history", title, subject=["Indiana -- History"], volume=["II"], imagecount=["568"]
+    )
+    http = ArchiveSearch(lambda query: [record] if '"counties"' in query else [])
+    (result,) = discover(dict(COUNTY, county=county or "grant"), http=http)
+    assert result["county"] == county
+    assert result["kind"] == ("county_history" if county else "state_history")
+    assert (result["volume_no"], result["imagecount"]) == ("2", 568)
+
+
+def test_joint_history_ranks_when_one_volume_has_state_only_in_description(workflow, monkeypatch):
+    title = "Blackford and Grant Counties: a chronicle"
+    place = [{"country": "US", "state": "IN", "county": "Blackford"}]
+    records = [
+        hit("joint-one", title, description="Biographies of Blackford County (Ind.)", volume="1"),
+        hit("joint-two", title, subject=["Blackford County (Ind.) -- History"], volume="2"),
+        hit("unrelated", "Indiana Gazetteer", downloads=10000),
+    ]
+    http = ArchiveSearch(lambda query: records if '"counties"' in query else [])
+    monkeypatch.setattr(workflow, "library_http", lambda: http)
+
+    result = workflow.library_plan(places=place, discover_now=True, max_volumes_per_place=2)
+    books = result["existing_candidates"]
+    assert [(book["external_id"], book["county"], book["volume_no"]) for book in books] == [
+        ("joint-one", "blackford", "1"),
+        ("joint-two", "blackford", "2"),
+    ]
+    assert all(book["relevance"] >= 0.9 for book in books)
+
+
+@pytest.mark.parametrize(
     ("title", "kind"),
     [
         ("Portrait and Biographical Record of Adams County", "biographical"),
@@ -191,6 +233,7 @@ def workflow(tmp_path):
         ("library_enqueue", {"volume_ids": [1], "all_candidates_above": 0.6}, "not both"),
         ("library_enqueue", {"volume_ids": [-1]}, "positive integer"),
         ("library_enqueue", {"all_candidates_above": float("nan")}, "number from 0 to 1"),
+        ("library_dedupe", {"dry_run": "true"}, "dry_run must be a boolean"),
         ("library_search", {"query": " "}, "nonempty FTS"),
         ("library_search", {"query": "Adams", "kind": "newspaper"}, "volume kind"),
         ("library_mentions", {"xref": "@I1@", "limit": 0}, "limit"),

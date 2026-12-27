@@ -394,67 +394,105 @@ class SourceWorker:
         else:
             self.store.finish_source_search(search, 'done', self.clock())
 
+    def _finish_catalog_duplicate(self, search, library, volume_id):
+        volume = library.volume(volume_id)
+        keeper = library.volume(volume["duplicate_of"])
+        error = f"Duplicate scan of library volume {volume['duplicate_of']}."
+        if keeper is not None and keeper["status"] == "indexed":
+            self.store.finish_source_search(search, "skipped", self.clock(), error=error)
+        elif keeper is not None and keeper["status"] in ("fetching", "fetched"):
+            # Leave this job runnable if the scan it depends on fails to finish indexing.
+            self.store.retry_source_search(search, self.clock() + 60, error)
+        else:
+            return False
+        return True
+
     def _process_library(self, connector, search):
-        query = search['query']
-        volume_id = query.get('volume_id')
+        query = search["query"]
+        volume_id = query.get("volume_id")
         library = None
         try:
-            path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+            path = query.get("library_db") or Path(self.store._db_path).with_name("library.db")
             library = LibraryStore(path)
             volume = library.volume(volume_id)
             if volume is None:
-                raise FetchError('Unknown library volume.')
-            if volume['source'] != 'internet_archive':
-                raise RightsRejected('Only Internet Archive items can be downloaded.')
-            if volume['status'] not in ('fetched', 'indexed'):
-                identifier = volume['external_id']
+                raise FetchError("Unknown library volume.")
+            if volume["source"] != "internet_archive":
+                raise RightsRejected("Only Internet Archive items can be downloaded.")
+            if volume["status"] == "duplicate" and self._finish_catalog_duplicate(
+                search, library, volume_id
+            ):
+                return
+            if volume["status"] not in ("fetched", "indexed"):
+                identifier = volume["external_id"]
                 with requests.Session() as session:
                     http = ArchiveHTTP(session, self._library_request_reservation(connector))
-                    formats = check_rights(identifier, volume['year'], http)
+                    formats, metadata = check_rights(identifier, volume["year"], http)
+                    if library.prepare_download(volume_id, metadata) is not None:
+                        if not self._finish_catalog_duplicate(search, library, volume_id):
+                            self.store.retry_source_search(
+                                search, self.clock() + 60, "Catalog keeper became unavailable."
+                            )
+                        return
                     pages = connector.fetch(identifier, http, formats=formats)
                 library.add_pages(volume_id, pages)
                 fetched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
-                library.set_status(volume_id, 'fetched', fetched_at=fetched_at, error=None)
+                library.set_status(volume_id, "fetched", fetched_at=fetched_at, error=None)
         except RightsRejected as exc:
             reason = str(exc)
-            library.set_status(volume_id, 'rejected', reason=reason, error=None)
-            self.store.finish_source_search(search, 'skipped', self.clock(), error=reason)
+            library.set_status(volume_id, "rejected", reason=reason, error=None)
+            self.store.finish_source_search(search, "skipped", self.clock(), error=reason)
         except DailyBudgetReached as exc:
+            library.set_status(volume_id, "queued", expected_status="fetching")
             self.store.retry_source_search(
-                search, exc.until, 'Library download daily budget reached.')
+                search, exc.until, "Library download daily budget reached."
+            )
         except (RateLimited, RetryableRequestError) as exc:
             error = str(exc)
-            self._retry(connector, search, error, retry_after=getattr(exc, 'retry_after', None))
-            if search['attempts'] >= MAX_ATTEMPTS:
-                library.set_status(volume_id, 'failed', error=f'{error} Attempts exhausted.')
+            self._retry(connector, search, error, retry_after=getattr(exc, "retry_after", None))
+            if search["attempts"] >= MAX_ATTEMPTS:
+                library.set_status(volume_id, "failed", error=f"{error} Attempts exhausted.")
+            else:
+                library.set_status(volume_id, "queued", expected_status="fetching")
         except Exception as exc:
-            error = (str(exc) if isinstance(exc, FetchError)
-                     else f'Library fetch failed ({type(exc).__name__}).')
-            self.store.finish_source_search(search, 'failed', self.clock(), error=error)
+            error = (
+                str(exc)
+                if isinstance(exc, FetchError)
+                else f"Library fetch failed ({type(exc).__name__})."
+            )
+            self.store.finish_source_search(search, "failed", self.clock(), error=error)
             if library is not None:
-                library.set_status(volume_id, 'failed', error=error)
+                library.set_status(volume_id, "failed", error=error)
         else:
             self._process_library_matches(
-                connector, search, library=library, extract=volume['status'] != 'indexed')
+                connector,
+                search,
+                library=library,
+                extract=volume["status"] != "indexed",
+                dedupe=True,
+            )
 
-    def _process_library_matches(self, connector, search, *, library=None, extract=False):
-        query = search['query']
-        volume_id = query['volume_id']
-        tree = search['tree']
+    def _process_library_matches(
+        self, connector, search, *, library=None, extract=False, dedupe=False
+    ):
+        query = search["query"]
+        volume_id = query["volume_id"]
+        tree = search["tree"]
         try:
             from .library_mentions import extract_and_match, match_volume
 
             if library is None:
-                path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+                path = query.get("library_db") or Path(self.store._db_path).with_name("library.db")
                 library = LibraryStore(path)
                 volume = library.volume(volume_id)
-                if volume is None or volume['status'] != 'indexed':
+                if volume is None or volume["status"] != "indexed":
                     self.store.finish_source_search(
-                        search, 'skipped', self.clock(), error='Library volume is not indexed.')
+                        search, "skipped", self.clock(), error="Library volume is not indexed."
+                    )
                     return
-            if extract or query.get('rematch') or volume_id not in library.matched_volume_ids(tree):
+            if extract or query.get("rematch") or volume_id not in library.matched_volume_ids(tree):
                 if self.workflow_for is None:
-                    raise LookupError('Library mention matching requires a workflow resolver.')
+                    raise LookupError("Library mention matching requires a workflow resolver.")
                 workflow = self.workflow_for(tree)
                 if extract:
                     extract_and_match(volume_id, workflow=workflow, store=library)
@@ -462,12 +500,18 @@ class SourceWorker:
                     match_volume(workflow, library, volume_id, tree)
                 matched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
                 library.mark_volume_matched(volume_id, tree, matched_at, index=extract)
+            if dedupe:
+                library.dedupe(volume_id=volume_id)
         except Exception as exc:
-            log.exception('Library mention indexing failed for volume %s', volume_id)
-            self._retry(connector, search,
-                        f'Library mention indexing failed ({type(exc).__name__}).', durable=True)
+            log.exception("Library mention indexing failed for volume %s", volume_id)
+            self._retry(
+                connector,
+                search,
+                f"Library mention indexing failed ({type(exc).__name__}).",
+                durable=True,
+            )
         else:
-            self.store.finish_source_search(search, 'done', self.clock())
+            self.store.finish_source_search(search, "done", self.clock())
 
     def on_hits(self, search, hits):
         """Post-commit fit hook; task notes and pending markers already persist atomically."""
