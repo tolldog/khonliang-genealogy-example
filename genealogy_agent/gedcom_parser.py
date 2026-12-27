@@ -601,7 +601,8 @@ class GedcomTree:
                     if tag in {"TYPE", "DATE", "PLAC", "AGE"}:
                         setattr(event, {"PLAC": "place"}.get(tag, tag.lower()), value)
                     elif note_open:
-                        event.note = f"{event.note}\n{value}" if event.note else value
+                        note = _text_value(line)
+                        event.note = f"{event.note}\n{note}" if event.note else note
             elif level == "3" and note_open and tag in {"CONT", "CONC"}:
                 event.note += ("\n" if tag == "CONT" else "") + _text_value(line)
             i += 1

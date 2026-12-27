@@ -18,7 +18,7 @@ def test_event_history_and_aliases_preserve_existing_profile_fields(tmp_path):
         "1 IMMI\n2 DATE 1841\n2 PLAC New York\n"
         "1 OCCU Farmer\n"
         "1 EVEN\n2 TYPE Relocation\n2 DATE BET 1851 AND 1852\n2 PLAC Indiana\n"
-        "2 NOTE By canal\n3 CONT With relatives\n"
+        "2 NOTE By \n3 CONC canal\n3 CONT With relatives\n"
         "1 OCCU Carpenter\n2 PLAC Indiana\n"
         "1 DEAT\n2 DATE 1880\n2 PLAC Indiana\n"
         "1 BURI\n2 DATE 1881\n2 PLAC Green Cemetery\n"
