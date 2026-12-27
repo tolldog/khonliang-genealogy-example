@@ -86,7 +86,7 @@ class ResearchWorkflow:
         self, tree: GedcomTree, store: EvidenceStore, tree_name: str = "default", *,
         external: dict | None = None, current_year: int | None = None,
         clients: dict | None = None, forest=None, fit_judge=None,
-        presence_settings: PresenceSettings | None = None,
+        presence_settings: PresenceSettings | None = None, library_db: str | Path | None = None,
     ):
         self.tree = tree
         self.store = store
@@ -96,6 +96,7 @@ class ResearchWorkflow:
                                        self.planner.current_year)
         self._external = dict(external or {})
         self._clients = dict(clients or {})
+        self._library_db_path = library_db
         self.forest = forest
         self.fit_judge = fit_judge or FitJudge(store=store)
 
@@ -111,6 +112,7 @@ class ResearchWorkflow:
             tree, store, tree_name, external=config.get("external"), forest=forest,
             fit_judge=fit_judge or FitJudge.from_config(config, store),
             presence_settings=PresenceSettings(**config["app"].get("presence", {})),
+            library_db=config["app"].get("library_db"),
         )
 
     def for_tree(self, tree: GedcomTree, tree_name: str) -> "ResearchWorkflow":
@@ -119,7 +121,7 @@ class ResearchWorkflow:
             tree, self.store, tree_name, external=self._external,
             current_year=self.planner.current_year, clients=self._clients,
             forest=self.forest, fit_judge=self.fit_judge,
-            presence_settings=self._presence.settings,
+            presence_settings=self._presence.settings, library_db=self._library_db_path,
         )
 
     def _optional_person(self, name, xref):
@@ -333,6 +335,112 @@ class ResearchWorkflow:
         return place_queries.place_summary(
             self._presence, self._place_ancestors(ancestors_of), group, by,
         )
+
+    def library_path(self):
+        path = (Path(self._library_db_path) if self._library_db_path else
+                Path(self.store._db_path).with_name("library.db"))
+        return path.expanduser().resolve()
+
+    def library_store(self):
+        if (store := getattr(self, "_library", None)) is not None:
+            return store
+
+        from .library_store import LibraryStore
+
+        path = self.library_path()
+        if path == Path(self.store._db_path).expanduser().resolve():
+            raise ValueError("library_db must be separate from evidence_db.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return self.__dict__.setdefault("_library", LibraryStore(path))
+
+    def library_http(self):
+        from .library_plan import IA_SEARCH
+
+        if "library_ia" not in self._clients:
+            self._clients["library_ia"] = PoliteClient(IA_SEARCH, 1)
+        return self._clients["library_ia"]
+
+    def library_plan(self, ancestors_of=None, min_people=5, max_volumes_per_place=8, *,
+                     places=None, xref=None, discover_now=False):
+        from .library_plan import plan_library
+
+        return plan_library(self, ancestors_of=ancestors_of, min_people=min_people,
+                            max_volumes_per_place=max_volumes_per_place, places=places,
+                            xref=xref, discover_now=discover_now)
+
+    def library_enqueue(self, volume_ids=None, all_candidates_above=None):
+        from .library_plan import enqueue_library
+
+        return enqueue_library(self, volume_ids, all_candidates_above=all_candidates_above)
+
+    def library_rematch(self, volume_ids=None):
+        from .library_plan import rematch_library
+
+        return rematch_library(self, volume_ids)
+
+    def library_status(self):
+        return self.library_store().stats()
+
+    def library_search(self, query, state=None, county=None, kind=None, limit=50):
+        from .library_plan import KINDS, positive_int
+        from .places import admin1_name, admin2_name
+
+        positive_int(limit, "limit")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query must be a nonempty FTS search expression.")
+        if kind is not None and kind not in KINDS:
+            raise ValueError("Unknown library volume kind.")
+        return self.library_store().search(
+            query.strip(), state=admin1_name("US", state) if state else None,
+            county=admin2_name(county) if county else None, kind=kind, limit=limit,
+        )
+
+    def library_mentions(self, xref, limit=50):
+        from .library_mentions import library_mentions_for
+        from .library_plan import positive_int
+
+        positive_int(limit, "limit")
+        if not isinstance(xref, str) or not xref.strip():
+            raise ValueError("xref must be a person name or GEDCOM xref.")
+        return library_mentions_for(self._person_ref(xref).xref, store=self.library_store(),
+                                    tree=self.tree_name, limit=limit)
+
+    def library_promote(self, match_id=None, mention_id=None, xref=None, note=""):
+        from .library_plan import positive_int
+
+        if match_id is not None:
+            if mention_id is not None or xref is not None:
+                raise ValueError("Provide match_id or mention_id and xref, not both.")
+            positive_int(match_id, "match_id")
+            person = None
+        else:
+            if mention_id is None or not isinstance(xref, str) or not xref.strip():
+                raise ValueError("Provide match_id or mention_id and xref.")
+            positive_int(mention_id, "mention_id")
+            person = self._person_ref(xref).xref
+        if not isinstance(note, str):
+            raise ValueError("note must be a string.")
+        store = self.library_store()
+        match = next((row for row in store.matches(self.tree_name, xref=person)
+                      if (row["match_id"] == match_id if match_id is not None else
+                          row["mention_id"] == mention_id and row["xref"] == person)), None)
+        if match is None:
+            raise LookupError("Unknown library match for this tree.")
+        if match["status"] == "rejected":
+            raise ValueError("Cannot promote a rejected library match.")
+        volume = store.volume(match["volume_id"])
+        label = match["label"] or match["page_no"] + 1
+        title = f'{volume["title"]} ({volume["year"]}), p. {label}'
+        page_id = f'{volume["external_id"]}/page/n{match["page_no"]}'
+        evidence_id = self.store.add_evidence(
+            "document", title, url=f"https://archive.org/details/{page_id}",
+            system="internet_archive", external_id=f'{page_id}#mention-{match["mention_id"]}',
+            date=str(volume["year"]), text=match["snippet"], snippet=match["snippet"],
+            persons=[match["xref"]], tree_name=self.tree_name,
+            metadata={"library_match_id": match["match_id"], "note": note},
+        )
+        store.set_match_status(match["mention_id"], self.tree_name, match["xref"], "promoted")
+        return {"evidence_id": evidence_id}
 
     def rank_sources(self, xref):
         presences = [Presence.from_row(row) for row in self.probable_locations(xref)]

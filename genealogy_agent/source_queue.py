@@ -6,21 +6,52 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timezone
 from functools import cache, cached_property
+from pathlib import Path
 
-from .external.connectors import connectors
-from .external.http import RateLimited, RetryableRequestError
+import requests
+
+from .external.connectors import Connector, connectors
+from .external.http import PoliteClient, RateLimited, RetryableRequestError
 from .external.nara import ATTRIBUTION
+from .library_fetch import (
+    ArchiveHTTP, DailyBudgetReached, FetchError, RightsRejected, check_rights,
+    fetch_internet_archive,
+)
+from .library_plan import IA_SEARCH, discover_job
+from .library_store import LibraryStore
 from .names import given_equivalents
 from .place_queries import rank_sources
 from .places import coverage_overlap
 from .presence import Presence
 from .privacy import classify
+from .source_storage import _allowed_at
 
 
 log = logging.getLogger(__name__)
 MAX_ATTEMPTS = 5
+
+
+def _queue_connectors():
+    sources = connectors()
+    # No person-search coverage: this connector is fed only by explicit volume jobs.
+    sources['library_ia'] = Connector('library_ia', (), (), (1, 1928), 5000, 1,
+                                      fetch=fetch_internet_archive)
+    sources['library_discover'] = Connector('library_discover', (), (), (1, 1928), 5000, 1,
+                                            fetch=discover_job)
+    sources['library_match'] = Connector('library_match', (), (), (1, 1928), 0, 0)
+    return sources
+
+
+class _ArchiveDiscoveryHTTP(PoliteClient):
+    def __init__(self, reserve):
+        super().__init__(IA_SEARCH, 0, retry_after_floor_s=60, retry_after_cap_s=None)
+        self.reserve = reserve
+
+    def get_json(self, params):
+        self.reserve()
+        return super().get_json(params)
 
 
 def _name_variants(person, surname_aliases):
@@ -48,7 +79,7 @@ class SourceQueue:
         self.workflow = workflow
         self.store = workflow.store
         self.tree = workflow.tree_name
-        self.sources = connectors() if sources is None else sources
+        self.sources = _queue_connectors() if sources is None else sources
         self.clock = clock
 
     @cached_property
@@ -213,15 +244,16 @@ class SourceWorker:
             raise ValueError('Source queue poll and recovery intervals must be positive.')
         self.workflow_for = workflow_for
         self.store = store
-        self.sources = connectors() if sources is None else sources
+        self.sources = _queue_connectors() if sources is None else sources
         self.clock = clock
         self.poll_s = poll_s
         self.stale_s = stale_s
 
     async def run(self):
         # Keep network calls out of the bus handler pool. Each source has one active job.
-        network_count = sum(connector.fetch is not None for connector in self.sources.values())
-        pool = ThreadPoolExecutor(max_workers=max(1, network_count),
+        worker_count = sum(connector.fetch is not None or connector.name == 'library_match'
+                           for connector in self.sources.values())
+        pool = ThreadPoolExecutor(max_workers=max(1, worker_count),
                                   thread_name_prefix='source-queue')
         tasks = [asyncio.create_task(self._run_source(connector, pool))
                  for connector in self.sources.values()]
@@ -255,12 +287,12 @@ class SourceWorker:
     async def process_one(self, connector, *, pool=None):
         return await asyncio.get_running_loop().run_in_executor(pool, self._process, connector)
 
-    def _retry(self, connector, search, error, *, retry_after=None):
+    def _retry(self, connector, search, error, *, retry_after=None, durable=False):
         now = self.clock()
         delay = min(86400, 60 * 2 ** min(11, search['attempts'] - 1))
         until = now + max(delay, connector.min_interval_s, retry_after or 0)
         throttle = retry_after is not None
-        if search['attempts'] >= MAX_ATTEMPTS:
+        if not durable and search['attempts'] >= MAX_ATTEMPTS:
             self.store.finish_source_search(
                 search, 'failed', now, error=f'{error} Attempts exhausted.',
                 cooldown_until=until if throttle else None)
@@ -272,6 +304,15 @@ class SourceWorker:
         search = self.store.claim_source_search(connector, self.clock(), network=network)
         if search is None:
             return False
+        if connector.name == 'library_ia':
+            self._process_library(connector, search)
+            return True
+        if connector.name == 'library_discover':
+            self._process_library_discover(connector, search)
+            return True
+        if connector.name == 'library_match':
+            self._process_library_matches(connector, search)
+            return True
         query = search['query']
         if not network:
             self.store.finish_source_search(search, 'skipped', self.clock(),
@@ -299,6 +340,134 @@ class SourceWorker:
                 self.on_hits(search, self.store.source_results(
                     search['tree'], search_id=search['id'])[0]['hits'])
         return True
+
+    def _library_request_reservation(self, connector):
+        first = True
+
+        def reserve():
+            nonlocal first
+            while True:
+                with self.store._transaction(write=True) as db:
+                    now = self.clock()
+                    if first:
+                        # The job claim already consumed the first token. Record the actual
+                        # start so a second request is spaced from it, not from the claim.
+                        first = False
+                        db.execute('UPDATE source_pacing SET last_call=? WHERE source=?',
+                                   (now, connector.name))
+                        return
+                    pace = db.execute('SELECT * FROM source_pacing WHERE source=?',
+                                      (connector.name,)).fetchone()
+                    day = int(now // 86400)
+                    if pace['day'] == day and pace['used'] >= connector.daily_budget:
+                        raise DailyBudgetReached((day + 1) * 86400)
+                    allowed = _allowed_at(pace, connector, now)
+                    if allowed <= now:
+                        used = pace['used'] + 1 if pace['day'] == day else 1
+                        db.execute(
+                            'UPDATE source_pacing SET last_call=?, day=?, used=? WHERE source=?',
+                            (now, day, used, connector.name))
+                        return
+                time.sleep(allowed - now)
+
+        return reserve
+
+    def _process_library_discover(self, connector, search):
+        query = search['query']
+        try:
+            path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+            library = LibraryStore(path)
+            http = _ArchiveDiscoveryHTTP(self._library_request_reservation(connector))
+            connector.fetch(library, query, http=http)
+        except DailyBudgetReached as exc:
+            self.store.retry_source_search(
+                search, exc.until, 'Library discovery daily budget reached.')
+        except RateLimited as exc:
+            self._retry(connector, search, 'Internet Archive rate limited discovery.',
+                        retry_after=exc.retry_after)
+        except RetryableRequestError:
+            self._retry(connector, search, 'Temporary Internet Archive discovery failure.')
+        except Exception as exc:
+            self.store.finish_source_search(
+                search, 'failed', self.clock(),
+                error=f'Library discovery failed ({type(exc).__name__}).')
+        else:
+            self.store.finish_source_search(search, 'done', self.clock())
+
+    def _process_library(self, connector, search):
+        query = search['query']
+        volume_id = query.get('volume_id')
+        library = None
+        try:
+            path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+            library = LibraryStore(path)
+            volume = library.volume(volume_id)
+            if volume is None:
+                raise FetchError('Unknown library volume.')
+            if volume['source'] != 'internet_archive':
+                raise RightsRejected('Only Internet Archive items can be downloaded.')
+            if volume['status'] not in ('fetched', 'indexed'):
+                identifier = volume['external_id']
+                with requests.Session() as session:
+                    http = ArchiveHTTP(session, self._library_request_reservation(connector))
+                    formats = check_rights(identifier, volume['year'], http)
+                    pages = connector.fetch(identifier, http, formats=formats)
+                library.add_pages(volume_id, pages)
+                fetched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
+                library.set_status(volume_id, 'fetched', fetched_at=fetched_at, error=None)
+        except RightsRejected as exc:
+            reason = str(exc)
+            library.set_status(volume_id, 'rejected', reason=reason, error=None)
+            self.store.finish_source_search(search, 'skipped', self.clock(), error=reason)
+        except DailyBudgetReached as exc:
+            self.store.retry_source_search(
+                search, exc.until, 'Library download daily budget reached.')
+        except (RateLimited, RetryableRequestError) as exc:
+            error = str(exc)
+            self._retry(connector, search, error, retry_after=getattr(exc, 'retry_after', None))
+            if search['attempts'] >= MAX_ATTEMPTS:
+                library.set_status(volume_id, 'failed', error=f'{error} Attempts exhausted.')
+        except Exception as exc:
+            error = (str(exc) if isinstance(exc, FetchError)
+                     else f'Library fetch failed ({type(exc).__name__}).')
+            self.store.finish_source_search(search, 'failed', self.clock(), error=error)
+            if library is not None:
+                library.set_status(volume_id, 'failed', error=error)
+        else:
+            self._process_library_matches(
+                connector, search, library=library, extract=volume['status'] != 'indexed')
+
+    def _process_library_matches(self, connector, search, *, library=None, extract=False):
+        query = search['query']
+        volume_id = query['volume_id']
+        tree = search['tree']
+        try:
+            from .library_mentions import extract_and_match, match_volume
+
+            if library is None:
+                path = query.get('library_db') or Path(self.store._db_path).with_name('library.db')
+                library = LibraryStore(path)
+                volume = library.volume(volume_id)
+                if volume is None or volume['status'] != 'indexed':
+                    self.store.finish_source_search(
+                        search, 'skipped', self.clock(), error='Library volume is not indexed.')
+                    return
+            if extract or query.get('rematch') or volume_id not in library.matched_volume_ids(tree):
+                if self.workflow_for is None:
+                    raise LookupError('Library mention matching requires a workflow resolver.')
+                workflow = self.workflow_for(tree)
+                if extract:
+                    extract_and_match(volume_id, workflow=workflow, store=library)
+                else:
+                    match_volume(workflow, library, volume_id, tree)
+                matched_at = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
+                library.mark_volume_matched(volume_id, tree, matched_at, index=extract)
+        except Exception as exc:
+            log.exception('Library mention indexing failed for volume %s', volume_id)
+            self._retry(connector, search,
+                        f'Library mention indexing failed ({type(exc).__name__}).', durable=True)
+        else:
+            self.store.finish_source_search(search, 'done', self.clock())
 
     def on_hits(self, search, hits):
         """Post-commit fit hook; task notes and pending markers already persist atomically."""

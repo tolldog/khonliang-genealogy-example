@@ -507,6 +507,53 @@ class GenealogyMCPServer(KhonliangMCPServer):
             """Add a selected archive lead and its citation to the evidence overlay."""
             return json_result({"evidence_id": SourceQueue(self.workflow).promote(hit_id, note)})
 
+        @workflow_tool
+        def library_plan(ancestors_of: str | None = None, min_people: int = 5,
+                         max_volumes_per_place: int = 8,
+                         places: list[dict[str, str | None]] | None = None,
+                         xref: str | None = None, discover_now: bool = False) -> str:
+            """Queue book discovery by density, person and line, or explicit places.
+
+            A place has country, state, and optional county. Only explicit lists of
+            up to five places can use discover_now to search immediately.
+            """
+            return json_result(self.workflow.library_plan(
+                ancestors_of, min_people, max_volumes_per_place,
+                places=places, xref=xref, discover_now=discover_now))
+
+        @workflow_tool
+        def library_enqueue(volume_ids: list[int] | None = None,
+                            all_candidates_above: float | None = None) -> str:
+            """Queue selected volumes or candidates meeting a score threshold (default 0.6)."""
+            return json_result(self.workflow.library_enqueue(volume_ids, all_candidates_above))
+
+        @workflow_tool
+        def library_rematch(volume_ids: list[int] | None = None) -> str:
+            """Refresh matches after a tree reload without downloading or re-extracting pages."""
+            return json_result(self.workflow.library_rematch(volume_ids))
+
+        @workflow_tool
+        def library_status() -> str:
+            """Report local library volume, page, and mention counts."""
+            return json_result(self.workflow.library_status())
+
+        @workflow_tool
+        def library_search(query: str, state: str | None = None, county: str | None = None,
+                           kind: str | None = None, limit: int = 50) -> str:
+            """Search indexed library pages with an FTS expression and optional place filters."""
+            return json_result(self.workflow.library_search(query, state, county, kind, limit))
+
+        @workflow_tool
+        def library_mentions(xref: str, limit: int = 50) -> str:
+            """List ranked library mention matches for a tree person."""
+            return json_result(self.workflow.library_mentions(xref, limit))
+
+        @workflow_tool
+        def library_promote(match_id: int | None = None, mention_id: int | None = None,
+                            xref: str | None = None, note: str = "") -> str:
+            """Promote a library match to evidence using match_id or mention_id and xref."""
+            return json_result(self.workflow.library_promote(match_id, mention_id, xref, note))
+
         def validate_format(format: str) -> None:
             if format not in ("markdown", "json"):
                 raise ValueError("Format must be 'markdown' or 'json'.")

@@ -485,12 +485,44 @@ class GenealogyAgent(BaseAgent):
                 **_SOURCE_SUBJECT, search_id=_integer(0, "Search ID."), limit=_LIMIT)),
             ("source_hit_promote", "Add an archive lead to evidence.", dict(
                 **_TREE, hit_id=_required_id("Lead ID."), note=_NOTE)),
+            ("library_plan", "Queue discovery of public-domain-era books.", dict(
+                **_ANCESTOR_PLACE,
+                min_people=_integer(5, "Minimum distinct people.") | {"minimum": 1},
+                max_volumes_per_place=_integer(8, "Volumes per place.") | {"minimum": 1},
+                places=_records("Explicit places with country, state, and optional county."),
+                xref=_text("Person name or xref; include places for this person and their lines."),
+                discover_now=_boolean(False, "Search now for up to five explicit places."),
+            )),
+            ("library_enqueue", "Queue selected volumes or candidates meeting a threshold.", dict(
+                **_TREE, volume_ids=_list("Positive library volume IDs.", "integer"),
+                all_candidates_above={"type": "number", "minimum": 0, "maximum": 1,
+                                      "description": "Defaults to 0.6 if no IDs are supplied."},
+            )),
+            ("library_rematch", "Refresh matches for a reloaded tree without downloading.", dict(
+                **_TREE, volume_ids=_list("Positive volume IDs; omit to rematch all.", "integer"),
+            )),
+            ("library_status", "Report local library counts.", _TREE),
+            ("library_search", "Search indexed library pages.", dict(
+                **_TREE, query=_text("FTS search expression.", required=True),
+                state=_text("Filter by state."), county=_text("Filter by county."),
+                kind=_text("Filter by publication kind."),
+                limit=_integer(50, "Maximum pages.") | {"minimum": 1},
+            )),
+            ("library_mentions", "List ranked library mentions for a tree person.", dict(
+                **_XREF_PLACE, limit=_integer(50, "Maximum matches.") | {"minimum": 1},
+            )),
+            ("library_promote", "Promote a library match to evidence.", dict(
+                **_TREE, match_id={"type": "integer", "minimum": 1},
+                mention_id={"type": "integer", "minimum": 1},
+                xref=_text("Person GEDCOM xref or name; required with mention_id."), note=_NOTE,
+            )),
         ]
         mutating = {
             "reload", "verify_tree", "tasks_sync", "task_update", "evidence_add", "external_lookup",
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register", "source_enqueue", "source_hit_promote",
             "cluster_records", "cluster_tasks",
+            "library_plan", "library_enqueue", "library_rematch", "library_promote",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -499,7 +531,7 @@ class GenealogyAgent(BaseAgent):
             "home_ranges", "migrations", "neighbourhoods", "place_summary", "rank_sources",
             "coverage_report",
             "cluster_records", "cluster_tasks", "observation_matches", "family_groups",
-            "ancestral_groups",
+            "ancestral_groups", "library_plan",
         }
         skills = []
         for name, description, parameters in specs:
@@ -1107,6 +1139,61 @@ class GenealogyAgent(BaseAgent):
     @handler("source_hit_promote")
     async def source_hit_promote(self, args: dict) -> dict:
         return await self._source("promote", args)
+
+
+    @handler("library_plan")
+    @_threaded(workflow=True)
+    def library_plan(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_plan(
+            _get_text(args, "ancestors_of"), _get_integer(args, "min_people", 5),
+            _get_integer(args, "max_volumes_per_place", 8),
+            places=_get_record_list(args, "places") if "places" in args else None,
+            xref=_get_text(args, "xref") if "xref" in args else None,
+            discover_now=_get_boolean(args, "discover_now", False),
+        )
+
+    @handler("library_enqueue")
+    @_threaded(workflow=True)
+    def library_enqueue(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        threshold = args.get("all_candidates_above")
+        if "all_candidates_above" in args and type(threshold) not in (int, float):
+            raise ValueError("all_candidates_above must be a number from 0 to 1.")
+        return workflow.library_enqueue(_get_list(args, "volume_ids", int), threshold)
+
+    @handler("library_rematch")
+    @_threaded(workflow=True)
+    def library_rematch(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_rematch(_get_list(args, "volume_ids", int))
+
+    @handler("library_status")
+    @_threaded(workflow=True)
+    def library_status(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_status()
+
+    @handler("library_search")
+    @_threaded(workflow=True)
+    def library_search(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return {"results": workflow.library_search(
+            _get_text(args, "query"), _get_text(args, "state") or None,
+            _get_text(args, "county") or None, _get_text(args, "kind") or None,
+            _get_integer(args, "limit", 50),
+        )}
+
+    @handler("library_mentions")
+    @_threaded(workflow=True)
+    def library_mentions(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return {"results": workflow.library_mentions(
+            _get_text(args, "xref"), _get_integer(args, "limit", 50),
+        )}
+
+    @handler("library_promote")
+    @_threaded(workflow=True)
+    def library_promote(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_promote(
+            _get_id(args, "match_id") if "match_id" in args else None,
+            _get_id(args, "mention_id") if "mention_id" in args else None,
+            _get_text(args, "xref") if "xref" in args else None, _get_text(args, "note"),
+        )
 
 
 def main() -> None:
