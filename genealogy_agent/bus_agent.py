@@ -4,6 +4,7 @@ import asyncio
 import functools
 import os
 from pathlib import Path
+from threading import Lock
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
@@ -153,6 +154,7 @@ class GenealogyAgent(BaseAgent):
             config_path or os.environ.get("CONFIG_FILE", "config.yaml")
         ).absolute().parent
         self._forest: TreeForest | None = None
+        self._forest_lock = Lock()
         self._workflows: dict[str, ResearchWorkflow] = {}
         self._workflow_lock = asyncio.Lock()
 
@@ -320,8 +322,19 @@ class GenealogyAgent(BaseAgent):
     @property
     def _trees(self) -> TreeForest:
         if self._forest is None:
-            self._forest = self._load_forest()
+            with self._forest_lock:
+                if self._forest is None:
+                    self._forest = self._load_forest()
         return self._forest
+
+    def _reload_forest(self, name: str) -> bool:
+        """Reload under the same lock as the lazy loader; return whether all trees changed."""
+        with self._forest_lock:
+            if not name or self._forest is None:
+                self._forest = self._load_forest()
+                return True
+            self._forest.load(name, self._select_tree(name).source_file)
+            return False
 
     def _select_tree(self, name: str) -> GedcomTree:
         forest = self._trees
@@ -339,9 +352,7 @@ class GenealogyAgent(BaseAgent):
     async def _workflow_for(self, name: str) -> ResearchWorkflow:
         """Get or create a workflow while holding the workflow lock."""
         if self._forest is None:
-            forest = await asyncio.to_thread(self._load_forest)
-            if self._forest is None:
-                self._forest = forest
+            await asyncio.to_thread(lambda: self._trees)
         tree = self._select_tree(name)
         tree_name = name or self._trees.default_name
         workflow = self._workflows.get(tree_name)
@@ -497,12 +508,9 @@ class GenealogyAgent(BaseAgent):
     async def reload(self, args: dict) -> dict:
         name = _get_text(args, "tree")
         async with self._workflow_lock:
-            if not name or self._forest is None:
-                self._forest = await asyncio.to_thread(self._load_forest)
+            if await asyncio.to_thread(self._reload_forest, name):
                 self._workflows.clear()
             else:
-                tree = self._select_tree(name)
-                await asyncio.to_thread(self._forest.load, name, tree.source_file)
                 self._workflows.pop(name, None)
             trees = self._list_trees(name)
             for tree_info in trees:

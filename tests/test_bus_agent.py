@@ -175,6 +175,30 @@ async def test_invalid_arguments_raise_value_errors(harness):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_cold_tree_and_workflow_calls_parse_once(harness, monkeypatch):
+    import asyncio
+    import time
+
+    load = GenealogyAgent._load_forest
+    calls = []
+
+    def slow_load(agent):
+        calls.append(agent)
+        time.sleep(0.05)
+        return load(agent)
+
+    monkeypatch.setattr(GenealogyAgent, "_load_forest", slow_load)
+    summary, forest, verification = await asyncio.gather(
+        harness.call("tree_summary"),
+        harness.call("forest_list"),
+        harness.call("verify_tree", {"record": False}),
+    )
+    assert summary["persons"] == forest["trees"][0]["persons"]
+    assert verification["total_edges"] > 0
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_slow_tree_work_does_not_block_the_event_loop(harness, monkeypatch):
     import asyncio
     import time
