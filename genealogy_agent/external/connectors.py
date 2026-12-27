@@ -151,7 +151,8 @@ def _open_archives(q):
         name=name, number_show=LIMIT, lang='en', country_code=q.get('country', 'NL').lower(),
         eventplace=q.get('place', '').split(',')[0]))
     hits = {}
-    for row in payload['response']['docs']:
+    # A search with no matches returns {"number_found": 0} without a "docs" key.
+    for row in payload['response'].get('docs', []):
         if not row.get('identifier') or not row.get('url'):
             continue
         external_id = row['identifier']

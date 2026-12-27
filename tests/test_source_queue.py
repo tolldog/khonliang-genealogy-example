@@ -120,6 +120,13 @@ def test_provider_normalization(monkeypatch, payloads, source, fixture, kind, id
         assert 'l-decade' not in calls[0][1]['params']
 
 
+def test_open_archives_no_matches_is_an_empty_result(monkeypatch):
+    monkeypatch.setattr(requests.Session, 'get', lambda self, url, **kwargs: Response(
+        {'query': {'name': 'Nobody Example'}, 'response': {'number_found': 0}}))
+    query = _job('open_archives')['query'] | {'record_type': 'civil'}
+    assert connectors()['open_archives'].search(query) == []
+
+
 def test_dedup_normalizes_query_and_links_both_tasks(queue):
     first = queue.store.upsert_task('a', 'parent', '@US@', 'Find A', priority=1,
                                     tree_name='tree')
