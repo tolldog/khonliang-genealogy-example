@@ -26,7 +26,7 @@ where = ["."]
 include = ["genealogy_agent*"]
 
 [tool.setuptools.package-data]
-genealogy_agent = ["dmrules*.txt"]
+genealogy_agent = ["dmrules*.txt", "web/*.html", "web/spacetime/*"]
 
 [tool.ruff]
 target-version = "py310"

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Family Space–Time Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous">
+  <link rel="stylesheet" href="app.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main id="map" aria-label="Family history map"></main>
+  <aside id="filters" class="panel" aria-label="Map filters">
+    <h1>Family Space–Time</h1>
+    <p id="status" role="status">Loading map…</p>
+    <form id="root-form" role="search">
+      <label for="root-query">Find a root person</label>
+      <div class="row"><input id="root-query" type="search" autocomplete="off" required><button>Search</button></div>
+    </form>
+    <button id="clear-root" type="button" hidden>Clear root</button>
+    <div id="root-results" aria-live="polite"></div>
+    <div id="data-options">
+      <label><input id="private" type="checkbox"> Include private (this machine only)</label>
+      <label>Group mode <select id="group-mode"><option value="lines">Surname lines</option><option value="community">Communities</option></select></label>
+    </div>
+    <h2>Map layers</h2>
+    <div id="layer-toggles">
+      <label><input type="checkbox" value="people" checked> People</label>
+      <label><input type="checkbox" value="ranges" checked> Home ranges</label>
+      <label><input type="checkbox" value="moves" checked> Moves</label>
+      <label><input type="checkbox" value="neighbourhoods" checked> Neighbourhoods</label>
+      <label><input type="checkbox" value="groups" checked> Family groups</label>
+    </div>
+    <label><input id="imprecise-ranges" type="checkbox"> Show imprecise ranges</label>
+    <p id="move-hint" role="status" hidden></p>
+    <h2>Groups</h2>
+    <div id="focus-chip" class="row" hidden><span id="focus-name"></span><button id="clear-focus" type="button">Clear</button></div>
+    <div class="row group-actions">
+      <button id="check-none" type="button">Check none</button>
+      <button id="check-all" type="button">Check all</button>
+    </div>
+    <input id="group-query" type="search" placeholder="Filter groups" aria-label="Filter groups">
+    <p id="group-count" aria-live="polite"></p>
+    <ul id="group-list"></ul>
+  </aside>
+  <aside id="details" class="panel" aria-label="Person details" hidden>
+    <button id="close-details" type="button" aria-label="Close person details">Close</button>
+    <div id="detail-content" aria-live="polite"></div>
+  </aside>
+  <section id="time" class="panel" aria-label="Time controls">
+    <div class="row time-options">
+      <label>Mode <select id="mode"><option value="window">Year window</option><option value="play">Playback</option></select></label>
+      <output id="window-label" for="start end current width"></output>
+      <div class="row" id="play-options" hidden>
+        <button id="prev" type="button" aria-label="Previous year">−1</button>
+        <button id="play" type="button">Play</button>
+        <button id="next" type="button" aria-label="Next year">+1</button>
+        <label>± <input id="width" type="number" min="0" max="200" value="10" aria-label="Years either side of current year"></label>
+        <label>Speed <select id="speed"><option value="1">1 yr/s</option><option value="4" selected>4 yr/s</option><option value="12">12 yr/s</option></select></label>
+      </div>
+    </div>
+    <div id="window-sliders" class="slider dual">
+      <input id="start" type="range" aria-label="Start year">
+      <input id="end" type="range" aria-label="End year">
+    </div>
+    <div id="play-slider" class="slider" hidden><input id="current" type="range" aria-label="Current year"></div>
+    <div class="row endpoints"><span id="first-year"></span><span id="last-year"></span></div>
+    <canvas id="histogram" height="34" role="img" aria-label="People points per decade in the selected year window"></canvas>
+  </section>
+</body>
+</html>

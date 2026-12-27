@@ -213,30 +213,52 @@ class GenealogyAgent(BaseAgent):
 
     async def start(self) -> None:
         config = self._config.get("source_queue", {})
-        if not config.get("enabled", False):
-            await super().start()
-            return
-        workflow = await self._workflow({})
-        local_judge = FitJudge.from_config(
-            {"ollama": self._config.get("ollama", {})}, workflow.store,
-        )
-
-        def workflow_for_source(tree_name):
-            selected = workflow.for_tree(self._select_tree(tree_name), tree_name)
-            selected.fit_judge = local_judge
-            return selected
-
-        worker = SourceWorker(
-            workflow.store, stale_s=config.get("stale_minutes", 5) * 60,
-            workflow_for=workflow_for_source,
-        )
-        task = asyncio.create_task(worker.run(), name="genealogy-source-queue")
-        task.add_done_callback(_source_worker_done)
+        task = None
+        visualizer = None
         try:
+            if config.get("enabled", False):
+                workflow = await self._workflow({})
+                local_judge = FitJudge.from_config(
+                    {"ollama": self._config.get("ollama", {})}, workflow.store,
+                )
+
+                def workflow_for_source(tree_name):
+                    selected = workflow.for_tree(self._select_tree(tree_name), tree_name)
+                    selected.fit_judge = local_judge
+                    return selected
+
+                worker = SourceWorker(
+                    workflow.store, stale_s=config.get("stale_minutes", 5) * 60,
+                    workflow_for=workflow_for_source,
+                )
+                task = asyncio.create_task(worker.run(), name="genealogy-source-queue")
+                task.add_done_callback(_source_worker_done)
+
+            if self._config.get("visualizer", {}).get("enabled", False):
+                from genealogy_agent.spacetime_server import start_visualizer
+
+                loop = asyncio.get_running_loop()
+
+                def current_workflow():
+                    return asyncio.run_coroutine_threadsafe(self._workflow({}), loop).result()
+
+                try:
+                    visualizer = start_visualizer(current_workflow, self._config)
+                except OSError:
+                    log.exception("Space-time visualizer failed to start; continuing without it")
+
             await super().start()
         finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if task is not None:
+                task.cancel()
+            try:
+                if visualizer is not None:
+                    await asyncio.to_thread(visualizer.shutdown)
+            finally:
+                if visualizer is not None:
+                    visualizer.server_close()
+                if task is not None:
+                    await asyncio.gather(task, return_exceptions=True)
 
     def register_skills(self) -> list[Skill]:
         specs = [
