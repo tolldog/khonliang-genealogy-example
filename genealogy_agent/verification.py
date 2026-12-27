@@ -259,15 +259,31 @@ class TreeVerifier:
             family_xref = family.xref if family else ""
 
         evidence = _Evidence()
+        era_basis = ""
         if kind == "parent_child":
             self._parent_child(a, b, family, evidence)
             year = b.birth_year
+            if year is None:
+                if a.birth_year is not None:
+                    year, era_basis = a.birth_year + 12, "parent birth year plus 12"
+                elif a.death_year is not None:
+                    year, era_basis = a.death_year, "parent death year"
+                elif b.death_year is not None:
+                    year, era_basis = b.death_year, "child death year"
         else:
             self._spouses(a, b, family, evidence)
             year = min((y for y in (a.birth_year, b.birth_year) if y is not None), default=None)
+            if year is None:
+                marriage = parse_year(family.marriage_date) if family else None
+                if marriage is not None:
+                    year, era_basis = marriage, "marriage year"
+                else:
+                    year = min((y for y in (a.death_year, b.death_year) if y is not None),
+                               default=None)
+                    era_basis = "earlier known death year"
         self._shared_records(a, b, evidence)
         assertion_id = self._overlay_research(kind, a_xref, b_xref, evidence)
-        maximum = self._era_standard(year, evidence)
+        maximum = self._era_standard(year, evidence, era_basis)
         evidence.questions = list(dict.fromkeys(evidence.questions))
         logit = log(_PRIOR / (1 - _PRIOR))
         logit += sum(signal.value * signal.weight for signal in evidence.signals)
@@ -332,9 +348,9 @@ class TreeVerifier:
             evidence.documents[("adjudication", "")] = "derivative"
 
     @staticmethod
-    def _era_standard(year: int | None, evidence: _Evidence) -> float:
+    def _era_standard(year: int | None, evidence: _Evidence, basis: str = "") -> float:
         if year is None:
-            evidence.add("era_standard", 0, "Unknown birth year: no era standard applied.")
+            evidence.add("era_standard", 0, "No related year: no era standard applied.")
             return 1.0
         minimum, label, required, required_premium = next(
             rule for rule in ERA_STANDARDS if rule[0] is None or year >= rule[0]
@@ -346,6 +362,8 @@ class TreeVerifier:
         detail = (f"{label}: standard {'met' if met else 'not met'} "
                   f"({points}/{required} documentary points, "
                   f"{premium} original or scholarly source(s), {required_premium} required).")
+        if basis:
+            detail += f" Era estimated from {basis} ({year})."
         evidence.add("era_standard", 0 if met else -1, detail)
         if minimum is None and not premium:
             return 0.59

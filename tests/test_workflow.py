@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -32,14 +33,14 @@ def cited_workflow(workflow):
 @pytest.fixture
 def graph_workflow(workflow):
     tree = GedcomTree()
-    county = "Somerset, Maryland"
+    county = "Somerset County, Maryland"
     people = [
         Person("@P@", "Nora", "Ross", birth_date="1860", residences=[Residence("1884", county)]),
         Person("@D1@", "Jamie", "Ross", birth_date="1885", birth_place=county,
                citation_details=[Citation("BIRT", "@S@", "Birth 1")]),
         Person("@D2@", "Jamie", "Ross", birth_date="1886", birth_place=county,
                citation_details=[Citation("BIRT", "@S@", "Birth 2")]),
-        Person("@G1@", "Joan", "Clark", birth_date="1900", birth_place="York, Virginia"),
+        Person("@G1@", "Joan", "Clark", birth_date="1900", birth_place="York County, Virginia"),
         Person("@G2@", "Drew", "Clark", birth_date="1880", birth_place=county),
     ]
     for group, pages in (
@@ -93,23 +94,27 @@ def test_sync_graph_tasks_use_confidence_before_anomaly_strength(graph_workflow)
     workflow.sync_tasks()
     first = workflow.task_list(origin="graph", limit=None)
     assert [task["key"] for task in first] == [
-        "graph:kin_place_gap:@G1@,@G2@",
-        "graph:shared_record_split:@X1@,@X2@,@X3@",
-        "graph:shared_record_split:@C1@,@C2@,@C3@",
-        "graph:duplicate_profile:@D1@,@D2@",
+        "graph:kin_place_gap:@G1@",
+        "graph:kin_place_gap:@G2@",
+        "graph:shared_record_split:@X1@",
+        "graph:shared_record_split:@C1@",
+        "graph:duplicate_profile:@F1@|@D1@|@D2@",
     ]
-    gap, more_records, fewer_records, duplicate = first
+    gap, child_gap, more_records, fewer_records, duplicate = first
     assert gap["details"]["confidence_grade"] == "conflicted"
     assert duplicate["details"]["confidence_grade"] == "strong"
     assert gap["details"]["score"] < duplicate["details"]["score"]
-    assert gap["priority"] > duplicate["priority"]
+    conflict, = workflow.task_list(kind="verify_conflicted")
+    assert conflict["priority"] > gap["priority"] > duplicate["priority"]
+    assert gap["priority"] == pytest.approx(conflict["priority"] * 0.85)
     assert more_records["priority"] == fewer_records["priority"]
     assert more_records["details"]["score"] > fewer_records["details"]["score"]
     assert gap["details"]["persons"] == ["@G1@", "@G2@"]
     assert "county and decade" in gap["details"]["detail"]
     place_cluster, = workflow.graph_clusters("place_decade", place="Somerset")
-    assert gap["details"]["search_keys"] == duplicate["details"]["search_keys"]
-    assert gap["details"]["search_keys"] == place_cluster["search_keys"]
+    assert not gap["details"]["search_keys"]
+    assert child_gap["details"]["search_keys"] == duplicate["details"]["search_keys"]
+    assert child_gap["details"]["search_keys"] == place_cluster["search_keys"]
     assert fewer_records["details"]["search_keys"] == []
 
     workflow.task_update(gap["id"], "in_progress", "Checking the locations.")
@@ -124,9 +129,122 @@ def test_sync_graph_tasks_use_confidence_before_anomaly_strength(graph_workflow)
 
 def test_branch_sync_queues_only_touching_anomalies_with_full_edge_confidence(graph_workflow):
     graph_workflow.sync_tasks(xref="@G2@", generations=0)
-    gap, = graph_workflow.task_list(origin="graph")
-    assert gap["key"] == "graph:kin_place_gap:@G1@,@G2@"
-    assert gap["details"]["confidence_grade"] == "conflicted"
+    gaps = graph_workflow.task_list(origin="graph")
+    assert [task["key"] for task in gaps] == [
+        "graph:kin_place_gap:@G1@", "graph:kin_place_gap:@G2@",
+    ]
+    assert all(task["details"]["confidence_grade"] == "conflicted" for task in gaps)
+
+
+def test_graph_task_ids_survive_changes_to_the_member_list(graph_workflow):
+    workflow = graph_workflow
+    workflow.sync_tasks()
+    before = {row["key"]: row for row in workflow.task_list(origin="graph")}
+    workflow.tree.persons["@G3@"] = Person(
+        "@G3@", "Dale", "Clark", birth_date="1881", birth_place="York County, Virginia",
+    )
+    workflow.tree.families["@F2@"].children.append("@G3@")
+    workflow.tree.persons["@X4@"] = Person(
+        "@X4@", citation_details=[Citation("INDI", "@S@", "Record 5")],
+    )
+
+    workflow.sync_tasks()
+    after = {row["key"]: row for row in workflow.task_list(origin="graph")}
+    for key, added in (
+        ("graph:kin_place_gap:@G1@", "@G3@"), ("graph:shared_record_split:@X1@", "@X4@"),
+    ):
+        assert after[key]["id"] == before[key]["id"]
+        assert added not in before[key]["details"]["persons"]
+        assert added in after[key]["details"]["persons"]
+
+
+def test_duplicate_task_id_uses_the_family_match_not_its_current_members(workflow):
+    tree = GedcomTree()
+    names = ("Alec", "Nora", "Jamie")
+    for family in (1, 2):
+        refs = [f"@D{family}{i}@" for i in range(3)]
+        for xref, name in zip(refs, names, strict=True):
+            tree.persons[xref] = Person(xref, name, "Sample")
+        family_xref = f"@F{family}@"
+        tree.families[family_xref] = Family(family_xref, refs[0], refs[1], [refs[2]])
+    workflow = workflow.for_tree(tree, "duplicates")
+    workflow.sync_tasks()
+    before, = workflow.task_list(kind="duplicate_profile")
+    assert before["key"] == "graph:duplicate_profile:@F1@|@F2@"
+
+    tree.persons["@D13@"] = Person("@D13@", "Chase", "Sample")
+    tree.families["@F1@"].children.append("@D13@")
+    workflow.sync_tasks()
+    after, = workflow.task_list(kind="duplicate_profile")
+    assert after["id"] == before["id"]
+    assert "@D13@" in after["details"]["persons"]
+
+
+def test_kin_gaps_need_a_low_confidence_subject_and_respect_their_cap(graph_workflow):
+    workflow = graph_workflow
+    workflow.tree.persons["@D1@"].birth_place = "York County, Virginia"
+    assert any(row["persons"][0] == "@D1@" for row in workflow.graph_anomalies("kin_place_gap"))
+    workflow.sync_tasks(kin_place_gap_limit=1)
+    gap, = workflow.task_list(kind="kin_place_gap")
+    assert gap["person_xref"] in {"@G1@", "@G2@"}
+
+    workflow.sync_tasks(kin_place_gap_limit=0)
+    assert not workflow.task_list(kind="kin_place_gap")
+    superseded, = workflow.task_list(kind="kin_place_gap", status="wontfix")
+    assert superseded["id"] == gap["id"]
+    workflow.sync_tasks(kin_place_gap_limit=2)
+    gaps = workflow.task_list(kind="kin_place_gap")
+    assert {row["person_xref"] for row in gaps} == {"@G1@", "@G2@"}
+    assert any(row["id"] == gap["id"] for row in gaps)
+
+
+def test_sync_supersedes_stale_tasks_without_touching_research_history(graph_workflow):
+    workflow = graph_workflow
+    legacy = "graph:kin_place_gap:@G1@,@G2@"
+    missing_edge = "verify:parent_child:@G2@>@D2@"
+    protected = {
+        "graph:duplicate_profile:working": ("in_progress", ""),
+        "graph:duplicate_profile:blocked": ("blocked", ""),
+        "graph:duplicate_profile:noted": ("open", "I checked the register."),
+    }
+    for key in (legacy, missing_edge, *protected):
+        kind = "verify_weak" if key.startswith("verify:") else "kin_place_gap"
+        task_id = workflow.store.upsert_task(
+            key, kind, "@G2@", "Old lead", priority=0.5, tree_name=workflow.tree_name,
+        )
+        if key in protected:
+            workflow.task_update(task_id, *protected[key])
+    workflow.sync_tasks()
+    rows = {row["key"]: row for row in workflow.task_list(status="", limit=None)}
+    for key in (legacy, missing_edge):
+        row = rows[key]
+        assert row["status"] == "wontfix"
+        note, = row["notes"]
+        assert note["note"] == f"superseded by sync {row['updated_at']}"
+    assert rows[legacy]["updated_at"] == rows[missing_edge]["updated_at"]
+    for key, (status, note) in protected.items():
+        assert rows[key]["status"] == status
+        assert [row["note"] for row in rows[key]["notes"]] == ([note] if note else [])
+
+
+def test_large_sync_queues_about_two_thousand_tasks_under_five_seconds(workflow):
+    tree = GedcomTree()
+    for i in range(700):
+        parent, child, family = f"@P{i}@", f"@C{i}@", f"@F{i}@"
+        county = f"District {i % 25} County, Ohio"
+        tree.persons[parent] = Person(
+            parent, "Parent", f"Sample{i}", birth_date="1860", birth_place=county,
+        )
+        tree.persons[child] = Person(
+            child, "Child", f"Sample{i}", birth_date="1890", birth_place=county,
+        )
+        tree.families[family] = Family(family, parent, children=[child])
+    large = workflow.for_tree(tree, "large")
+    start = perf_counter()
+    result = large.sync_tasks(limit=1400)
+    elapsed = perf_counter() - start
+    assert result["created"] == result["total_open"] == 2100
+    assert elapsed < 5
 
 
 def test_register_snapshot_is_idempotent(workflow):
@@ -256,20 +374,45 @@ def test_sync_queues_confident_grades_after_conflicted_regardless_of_distance(wo
     assert any(row["kind"] == "verify_moderate" for row in rows)
 
 
-def test_completed_tasks_do_not_block_later_strong_verification_passes(workflow):
+def test_unlinked_avenue_uses_weak_confidence_band(workflow):
+    avenues = workflow.research_avenues(kinds=["unsourced_vital"])["avenues"]
+    unlinked = next(row for row in avenues if row["person_xref"] == "@I5@")
+    assert unlinked["metadata"]["confidence_grade"] == "weak"
+    assert unlinked["metadata"]["confidence_score"] == 0.55
+    workflow.sync_tasks()
+    tasks = workflow.task_list(limit=None)
+    leaf = next(row for row in tasks if row["key"] == "avenue:unsourced_vital:@I5@")
+    moderate = next(row for row in tasks if row["kind"] == "verify_moderate")
+    assert leaf["priority"] == unlinked["priority"] > moderate["priority"]
+
+
+@pytest.mark.parametrize("predicate,obj", [
+    ("child_of", "John Smith"), ("spouse_of", "@i1@"), ("same_as", "John Smith"),
+])
+def test_relationship_assertion_resolves_the_object(workflow, predicate, obj):
+    row = workflow.assertion_add("@I3@", predicate, obj, 0.9, note="Check the register")
+    assert row["obj"] == "@I1@"
+    if predicate == "child_of":
+        workflow.assertion_update(row["id"], "refuted")
+        scores = workflow.verify_tree(xref="@I3@", record=False)["edges"]
+        assert scores[0]["grade"] == "conflicted"
+        assert scores[0]["a_xref"] == "@I1@"
+
+
+def test_small_sync_limit_still_queues_confident_verification_grades(workflow):
     source = Source("@S1@", "County birth register")
     workflow.tree.sources[source.xref] = source
     workflow.tree.persons["@I3@"].citation_details.append(Citation("BIRT", source.xref))
 
-    for _ in range(10):
-        result = workflow.sync_tasks(xref="@I3@", limit=1, grades=["strong"])
-        assert result == {"created": 1, "updated": 0, "total_open": 1}
-        task, = workflow.task_list()
-        if task["kind"] == "verify_strong":
-            break
-        workflow.task_update(task["id"], "done")
-    else:
-        pytest.fail("Completed record leads blocked the strong verification pass.")
+    _assertion(workflow, "@I2@", "spouse_of", "@I1@", status="refuted")
+    workflow.sync_tasks(xref="@I3@", limit=1)
+    tasks = workflow.task_list(origin="verifier")
+    assert [task["kind"] for task in tasks] == [
+        "verify_conflicted", "verify_strong",
+    ]
+    workflow.sync_tasks(xref="@I5@", limit=1)
+    tasks = workflow.task_list(origin="verifier")
+    assert "verify_moderate" in [task["kind"] for task in tasks]
 
 
 def test_frontier_breaks_equal_confidence_task_ties(workflow):

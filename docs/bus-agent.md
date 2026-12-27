@@ -66,7 +66,7 @@ unless otherwise stated.
 | `graph_clusters` | `kinds`, `min_size=3`, `place`, `decade`, `limit=50` | Research clusters with FAN search keys |
 | `graph_anomalies` | `kinds`, `limit=100` | Possible duplicate profiles, kin location gaps, and record splits |
 | `person_support` | `name` or `xref` (required) | Person, relationship scores, citations, evidence, assertions, and open tasks |
-| `tasks_sync` | `name` or `xref`, `generations=12`, `limit=200`, `include_verifier=true`, `grades` | Queue graph anomaly, relationship, and record checks; omit `grades` to verify all grades |
+| `tasks_sync` | `name` or `xref`, `generations=12`, `limit=200`, `include_verifier=true`, `grades`, `kin_place_gap_limit=150` | Queue graph anomaly, relationship, and record checks. `limit` applies per verification kind and to research avenues as a group. |
 | `task_list` | `status=open`, `person`, `kind`, `origin`, `limit=50` | Matching tasks |
 | `task_update` | `task_id`, `status` (both required); `note`, `evidence_ids` | Updated task |
 | `evidence_add` | `kind`, `title` (both required); `persons`, `url`, `system`, `external_id`, `date`, `place`, `text`, `snippet`, `metadata` | Saved evidence and its person links |

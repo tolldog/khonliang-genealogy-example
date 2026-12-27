@@ -17,7 +17,7 @@ from .source_quality import classify_source
 from .verification import _fold, _place_parts
 
 KINDS = ("place_decade", "shared_record", "name_set")
-_Name = tuple[str, str]
+_Name = tuple[str, str, str]  # folded given name, folded surname, recorded sex
 _Location = tuple[str, int]
 _Edge = tuple[str, str, str]
 _PLACEHOLDERS = {"n", "nn", "n n", "unknown", "unnamed", "unidentified", "vrouw"}
@@ -28,8 +28,12 @@ _GIVEN_VARIANTS = {
     "jakob": "jacob", "maria": "mary", "catharina": "catherine",
     "elisabetha": "elizabeth", "georg": "george",
 }
-_DOUBLE_LETTER = re.compile(r"([^\W\d_])\1+")
-_SURNAME_ENDING = re.compile(r"e(?:r)?$")
+_SURNAME_VARIANTS = {
+    "smyth": "smith", "mueller": "muller", "mulle": "muller",
+    "bruk": "bruck", "rucke": "rucker", "ruke": "rucker",
+}
+_COUNTY_LABEL = re.compile(r"\b(?:county|parish|borough|census area)\b", re.IGNORECASE)
+_KNOWN_SEXES = frozenset({"M", "F"})
 
 
 @dataclass
@@ -87,8 +91,15 @@ def _overlay_rows(overlay: VerificationOverlay):
                        confidence=assertion.confidence, source=assertion.source)
 
 
-def _location_parts(place: str) -> tuple[str, ...]:
-    return tuple(part for part in _place_parts(place) if part != "united states")[-2:]
+def _location_parts(place: str, *, query: bool = False) -> tuple[str, ...]:
+    parts = _place_parts(place)
+    if parts and parts[-1] == "united states":
+        local = parts[:-1]
+        if (len(local) == 2 and not query
+                and not _COUNTY_LABEL.search(place.split(",", 1)[0])):
+            return local[-1:]  # A bare city–state pair does not establish a county.
+        return local[-2:]
+    return parts[-3:-1] if len(parts) >= 4 else parts[-2:]
 
 
 def _name_part(value: str) -> str:
@@ -107,36 +118,36 @@ def _fold_given(given: str) -> str:
 
 
 def _fold_surname(surname: str) -> str:
-    words = []
-    for word in surname.split():
-        word = _DOUBLE_LETTER.sub(r"\1", word.replace("ue", "u").replace("ck", "k"))
-        stripped = _SURNAME_ENDING.sub("", word)
-        words.append(stripped if len(stripped) >= 2 else word)
-    return " ".join(words)
+    return _SURNAME_VARIANTS.get(surname, surname)
 
 
 def _name_variants(names: set[_Name]) -> dict[_Name, set[_Name]]:
-    """Index one-letter substitutions, insertions and deletions in either name part."""
+    """Index exact normalized names and one-letter given-name edits of the same known sex."""
+    exact = defaultdict(list)
     substitutions = defaultdict(list)
     variants = {name: {name} for name in names}
     for name in names:
-        for part, word in enumerate(name):
-            if len(word) < 4:
+        given, surname, sex = name
+        for other in exact[given, surname]:
+            if not sex or not other[2]:
+                variants[name].add(other)
+                variants[other].add(name)
+        exact[given, surname].append(name)
+        if sex not in _KNOWN_SEXES or len(given) < 4:
+            continue
+        for pos, char in enumerate(given):
+            if not char.isalpha():
                 continue
-            for pos, char in enumerate(word):
-                if not char.isalpha():
-                    continue
-                short = word[:pos] + word[pos + 1:]
-                other = name[1 - part]
-                shorter = (short, other) if part == 0 else (other, short)
-                if shorter in names:
-                    variants[name].add(shorter)
-                    variants[shorter].add(name)
-                bucket = substitutions[part, other, pos, short]
-                for variant in bucket:
-                    variants[name].add(variant)
-                    variants[variant].add(name)
-                bucket.append(name)
+            short = given[:pos] + given[pos + 1:]
+            shorter = (short, surname, sex)
+            if shorter in names:
+                variants[name].add(shorter)
+                variants[shorter].add(name)
+            bucket = substitutions[surname, sex, pos, short]
+            for variant in bucket:
+                variants[name].add(variant)
+                variants[variant].add(name)
+            bucket.append(name)
     return variants
 
 
@@ -373,8 +384,11 @@ class TreeGraph:
 
     @cached_property
     def _name_matches(self) -> list[_NameMatch]:
-        folded = {p: (self._given[p], _fold_surname(surname))
-                  for p, (_, surname) in self._names.items()}
+        folded = {
+            xref: (self._given[xref], _fold_surname(surname),
+                   sex if (sex := self._tree.persons[xref].sex) in _KNOWN_SEXES else "")
+            for xref, (_, surname) in self._names.items()
+        }
         families = []
         index = defaultdict(set)
         matches = []
@@ -486,7 +500,7 @@ class TreeGraph:
         self, kinds=None, min_size=3, *, place="", decade=None, limit=None,
     ) -> list[Cluster]:
         chosen = _selected_kinds(kinds, KINDS)
-        place_parts = _location_parts(place)
+        place_parts = _location_parts(place, query=True)
         place_filter = ", ".join(place_parts)
         decade = decade // 10 * 10 if decade is not None else None
 
@@ -537,7 +551,7 @@ class TreeGraph:
                                   detail=detail, score=0.75 if located else 0.60))
         if "name_set_duplicate" in chosen:
             items.extend(dict(kind="name_set_duplicate", persons=sorted(match.members),
-                              detail=match.detail, score=round(match.score, 3))
+                              match_key=match.key, detail=match.detail, score=round(match.score, 3))
                          for match in self._name_matches)
         if "shared_record_split" in chosen:
             items.extend(self._record_anomalies())

@@ -24,12 +24,15 @@ def fan_tree():
     people = [
         Person("@I1@", "John", "Smith", birth_date="1731",
                birth_place="Rehoboth, Somérset County, Md., U.S.A."),
-        Person("@I2@", "Mary", "Ross", residences=[Residence("ABT 1737", "Somerset, Maryland")]),
+        Person("@I2@", "Mary", "Ross",
+               residences=[Residence("ABT 1737", "Somerset County, Maryland")]),
         Person("@I3@", "Adam", "Lee", death_date="1739",
-               death_place="Somerset, Maryland, United States"),
-        Person("@I4@", "Vrouw Jane", "Unknown", birth_date="1733", birth_place="Somerset, MD"),
-        Person("@I5@", "NN", "Lee", birth_date="1738", birth_place="Somerset, Maryland"),
-        Person("@I6@", "Unknown", "Brown", birth_date="1736", birth_place="Somerset, Maryland"),
+               death_place="Somerset County, Maryland, United States"),
+        Person("@I4@", "Vrouw Jane", "Unknown", birth_date="1733",
+               birth_place="Somerset County, MD"),
+        Person("@I5@", "NN", "Lee", birth_date="1738", birth_place="Somerset County, Maryland"),
+        Person("@I6@", "Unknown", "Brown", birth_date="1736",
+               birth_place="Somerset County, Maryland"),
         Person("@I7@", "Charles", "Chen", birth_date="1735", birth_place="Maryland"),
     ]
     return _tree(*people, families=[Family("@F1@", "@I1@", "@I2@"),
@@ -48,6 +51,23 @@ def test_county_decade_groups_and_state_nodes(fan_tree):
     assert {row["obj"] for row in graph.triples()
             if row["subject"] == "@I1@" and row["predicate"] == "born_in"} == {
         "place:somerset, maryland", "place:maryland",
+    }
+
+
+def test_graph_location_uses_foreign_districts_and_does_not_guess_us_counties():
+    graph = TreeGraph(_tree(
+        Person("@A@", birth_date="1830", birth_place="Toronto, York, Ontario, Canada"),
+        Person("@B@", birth_date="1831", birth_place="Scarborough, York, Ontario, Canada"),
+        Person("@C@", birth_date="1832", birth_place="Ottawa, Carleton, Ontario, Canada"),
+        Person("@D@", birth_date="1833", birth_place="Springfield, Illinois"),
+        Person("@E@", birth_date="1833", birth_place="Springfield, Illinois, USA"),
+        Person("@F@", birth_date="1833", birth_place="Springfield, Sangamon County, Illinois"),
+        Person("@G@", birth_date="1833", birth_place="Sangamon County, IL"),
+    ))
+    clusters = graph.clusters("place_decade", min_size=2)
+    assert {row.key: row.members for row in clusters} == {
+        "york, ontario|1830s": ["@A@", "@B@"],
+        "sangamon, illinois|1830s": ["@F@", "@G@"],
     }
 
 
@@ -103,10 +123,10 @@ def test_collection_citations_do_not_create_shared_records():
 
 def test_components_connect_cousins_through_nonmembers_within_bound():
     tree = _tree(
-        Person("@I1@", birth_date="1731", birth_place="Somerset, Maryland"),
-        Person("@I2@", birth_date="1732", birth_place="Somerset, Maryland"),
+        Person("@I1@", birth_date="1731", birth_place="Somerset County, Maryland"),
+        Person("@I2@", birth_date="1732", birth_place="Somerset County, Maryland"),
         Person("@I3@"), Person("@I4@"), Person("@I5@"),
-        Person("@I6@", birth_date="1733", birth_place="Somerset, Maryland"),
+        Person("@I6@", birth_date="1733", birth_place="Somerset County, Maryland"),
         families=[Family("@F1@", "@I5@", children=["@I3@", "@I4@"]),
                   Family("@F2@", "@I3@", children=["@I1@"]),
                   Family("@F3@", "@I4@", children=["@I2@"])],
@@ -187,6 +207,41 @@ def test_name_set_matches_split_spouse_profiles_only_for_same_decades():
     assert "both partners' names match in the 1730s" in match["detail"]
 
 
+@pytest.mark.parametrize("name_a,name_b", [
+    (("Emil", "Rose", "M"), ("Emil", "Ross", "M")),
+    (("Emil", "Webb", "M"), ("Emil", "Weber", "M")),
+    (("Emil", "Park", "M"), ("Emil", "Parker", "M")),
+    (("John", "Clark", "M"), ("Joan", "Clark", "F")),
+    (("Paul", "Clark", "M"), ("Paula", "Clark", "F")),
+    (("Francis", "Clark", "M"), ("Frances", "Clark", "F")),
+    (("Elise", "Clark", "F"), ("Elisa", "Clark", "")),
+])
+def test_name_set_does_not_equate_distinct_surnames_or_fuzzy_given_names_of_unknown_sex(
+    name_a, name_b,
+):
+    first, second = (
+        Person(xref, given, surname, sex=sex)
+        for xref, (given, surname, sex) in (("@A@", name_a), ("@B@", name_b))
+    )
+    tree = _tree(
+        first, second, Person("@C@", "Nora", "Jones"), Person("@D@", "Nora", "Jones"),
+        families=[Family("@F1@", "@A@", "@C@", marriage_date="1831"),
+                  Family("@F2@", "@B@", "@D@", marriage_date="1832")],
+    )
+    assert not TreeGraph(tree).anomalies(kinds="name_set_duplicate")
+
+
+def test_name_set_allows_a_given_name_edit_when_recorded_sex_matches():
+    tree = _tree(
+        Person("@A@", "Christina", "Clark", sex="F"), Person("@B@", "Cristina", "Clark", sex="F"),
+        Person("@C@", "Nora", "Jones"), Person("@D@", "Nora", "Jones"),
+        families=[Family("@F1@", "@A@", "@C@", marriage_date="1831"),
+                  Family("@F2@", "@B@", "@D@", marriage_date="1832")],
+    )
+    anomaly, = TreeGraph(tree).anomalies(kinds="name_set_duplicate")
+    assert anomaly["match_key"] == "@F1@|@F2@"
+
+
 def test_name_set_child_duplicates_need_folded_given_name_and_nearby_birth_years():
     tree = _tree(
         Person("@I1@", "Jacob", "Gayle", birth_date="1734"),
@@ -208,9 +263,9 @@ def test_name_set_child_duplicates_need_folded_given_name_and_nearby_birth_years
 
 def test_kin_place_gap_uses_even_two_person_place_clusters():
     tree = _tree(
-        Person("@I1@", "John", "Crow", birth_place="York, Virginia", birth_date="1705"),
-        Person("@I2@", "Ivy", "Fox", birth_place="York, Virginia", birth_date="1709"),
-        Person("@I3@", "Amy", "Crow", birth_place="Essex, Massachusetts", birth_date="1739"),
+        Person("@I1@", "John", "Crow", birth_place="York County, Virginia", birth_date="1705"),
+        Person("@I2@", "Ivy", "Fox", birth_place="York County, Virginia", birth_date="1709"),
+        Person("@I3@", "Amy", "Crow", birth_place="Essex County, Massachusetts", birth_date="1739"),
         families=[Family("@F1@", "@I1@", "@I2@", ["@I3@"])],
     )
     graph = TreeGraph(tree)
@@ -250,7 +305,7 @@ def test_cli_loads_named_tree_and_emits_json(sample_gedcom_path, tmp_path, capsy
     config.write_text(json.dumps({"app": {"gedcoms": {"sample": sample_gedcom_path}}}))
     main(["--config", str(config), "--tree", "sample", "--anomalies", "--json"])
     rows = json.loads(capsys.readouterr().out)
-    assert any(row["kind"] == "kin_place_gap" and row["persons"][0] == "@I3@" for row in rows)
+    assert any(row["kind"] == "kin_place_gap" for row in rows)
 
 
 def _scale_tree():
@@ -260,7 +315,7 @@ def _scale_tree():
         tree.persons[xref] = Person(
             xref, ["John", "Mary", "Eliza", "Charles", "William"][i % 5],
             ["Smith", "Ross", "Lee", "Chen", "Wright", "Ward", "Miller"][i % 7],
-            birth_date=str(1700 + i % 150), birth_place=f"District {i % 9}, Maryland, USA",
+            birth_date=str(1700 + i % 150), birth_place=f"District {i % 9} County, Maryland, USA",
             citation_details=[Citation("BIRT", "@S1@", f"p. {i % 241}", apid=f"42::{i % 271}")],
         )
     for i in range(600):

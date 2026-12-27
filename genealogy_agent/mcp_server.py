@@ -492,6 +492,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         @workflow_tool
         def tasks_sync(
             name: str = "", generations: int = 12, limit: int = 200, grades: str = "",
+            kin_place_gap_limit: int = 150,
         ) -> str:
             """Queue research avenues and relationship checks, least confident first.
 
@@ -499,6 +500,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             """
             return json_result(self.workflow.sync_tasks(
                 name=name, generations=generations, limit=limit, grades=csv(grades) or None,
+                kin_place_gap_limit=kin_place_gap_limit,
             ))
 
         @workflow_tool

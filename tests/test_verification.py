@@ -268,6 +268,29 @@ def test_same_scholarly_citation_meets_later_but_not_earlier_era_standard(verifi
         assert era.detail.startswith(expected)
 
 
+@pytest.mark.parametrize("kind,parent_birth,parent_death,marriage,basis", [
+    ("parent_child", 1450, None, None, "parent birth year plus 12 (1462)"),
+    ("parent_child", None, 1499, None, "parent death year (1499)"),
+    ("spouse", None, None, 1480, "marriage year (1480)"),
+])
+def test_missing_birth_uses_related_year_for_era_standard(
+    verifier, tmp_path, kind, parent_birth, parent_death, marriage, basis,
+):
+    relation = f"1 WIFE @B@\n1 MARR\n2 DATE {marriage}\n" if marriage else "1 CHIL @B@\n"
+    tree = verifier(
+        person("A", "First /Sample/", parent_birth, parent_death) + person("B", "Second /Sample/")
+        + "0 @F@ FAM\n1 HUSB @A@\n" + relation
+    ).tree
+    store = EvidenceStore(tmp_path / "overlay.db")
+    predicate = "child_of" if kind == "parent_child" else "spouse_of"
+    store.add_assertion("@B@", predicate, "@A@", confidence=1, status="confirmed", tree_name="test")
+    scored, = TreeVerifier(tree, overlay=store.verification_overlay("test")).verify()
+    assert scored.grade == "weak"
+    era = next(item.detail for item in scored.signals if item.name == "era_standard")
+    assert era.startswith("before 1600: standard not met")
+    assert basis in era
+
+
 def test_pre_1600_user_tree_support_cannot_grade_higher_than_weak(verifier, tmp_path):
     tree = verifier(
         person("P", "Lee /Sample/", 1420)

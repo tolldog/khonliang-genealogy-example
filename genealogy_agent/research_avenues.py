@@ -327,10 +327,9 @@ class ResearchPlanner:
             frontier, distance = confidence.person_location(avenue.person_xref)
             avenue.metadata.update(frontier=frontier, anchor_distance=distance)
             edge = confidence.weakest_parent_links.get(avenue.person_xref)
-            if edge is not None:
-                avenue.priority = verification_priority(edge.grade, edge.score)
-                edge_score = edge.score
-                avenue.metadata.update(confidence_grade=edge.grade, confidence_score=edge.score)
+            grade, edge_score = (edge.grade, edge.score) if edge is not None else ("weak", 0.55)
+            avenue.priority = verification_priority(grade, edge_score)
+            avenue.metadata.update(confidence_grade=grade, confidence_score=edge_score)
         return (-avenue.priority, edge_score, *location_order(frontier, distance),
                 -base_priority, avenue.generation or 0, avenue.person_xref,
                 AVENUE_KINDS.index(avenue.kind))

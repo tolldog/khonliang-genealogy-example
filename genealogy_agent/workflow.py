@@ -1,5 +1,6 @@
 """Coordinate repeatable research without modifying the master tree."""
 
+import json
 from collections import Counter
 from dataclasses import asdict, dataclass
 from itertools import chain, islice
@@ -27,10 +28,10 @@ def _limit(limit):
 _GRADES = frozenset(GRADE_ORDER)
 _CONFIDENT_GRADES = frozenset({"moderate", "strong"})
 _CONFIDENT_TASKS = frozenset(f"verify_{grade}" for grade in _CONFIDENT_GRADES)
-_FINISHED_TASKS = frozenset({"done", "wontfix"})
+_KIN_PLACE_GAP = "kin_place_gap"
 _GRAPH_TASK_KINDS = {
     "name_set_duplicate": "duplicate_profile",
-    "kin_place_gap": "kin_place_gap",
+    _KIN_PLACE_GAP: _KIN_PLACE_GAP,
     "shared_record_split": "shared_record_split",
 }
 
@@ -107,6 +108,11 @@ class ResearchWorkflow:
     def _person_ref(self, value):
         value = value.strip()
         if value.startswith("@"):
+            if value not in self.tree.persons:
+                folded = value.casefold()
+                matches = [xref for xref in self.tree.persons if xref.casefold() == folded]
+                if len(matches) == 1:
+                    value = matches[0]
             return resolve_person(self.tree, xref=value)
         return resolve_person(self.tree, name=value)
 
@@ -258,17 +264,18 @@ class ResearchWorkflow:
 
     def _graph_candidates(
         self, graph: TreeGraph, verifier: TreeVerifier, scores: list[EdgeScore],
-        confidence: ConfidenceMap, root_xref: str, finished: set[str],
+        confidence: ConfidenceMap, scope: set[str] | None, finished: set[str], *,
+        include_kin_gaps: bool,
     ) -> dict[str, _TaskCandidate]:
-        scope = ({root_xref, *(xref for edge in scores for xref in (edge.a_xref, edge.b_xref))}
-                 if root_xref else None)
         anomalies = {}
-        for anomaly in graph.anomalies(limit=None):
+        kinds = None if include_kin_gaps else ("name_set_duplicate", "shared_record_split")
+        for anomaly in graph.anomalies(limit=None, kinds=kinds):
             persons = anomaly["persons"]
             if scope is not None and scope.isdisjoint(persons):
                 continue
             kind = _GRAPH_TASK_KINDS[anomaly["kind"]]
-            key = f"graph:{kind}:{','.join(sorted(persons))}"
+            identity = anomaly["match_key"] if kind == "duplicate_profile" else persons[0]
+            key = f"graph:{kind}:{identity}"
             if key not in finished and key not in anomalies:
                 # Anomalies arrive in descending anomaly score; keep the strongest duplicate.
                 anomalies[key] = anomaly
@@ -277,7 +284,7 @@ class ResearchWorkflow:
 
         people = {person for anomaly in anomalies.values() for person in anomaly["persons"]}
         relevant = scores
-        if root_xref:
+        if scope is not None:
             # A cross-branch lead inherits confidence from its weakest incident edge, even
             # if that edge was outside the requested ancestor branch.
             indexed = {(e.kind, e.a_xref, e.b_xref, e.family_xref) for e in scores}
@@ -296,15 +303,23 @@ class ResearchWorkflow:
             persons = anomaly["persons"]
             kind = _GRAPH_TASK_KINDS[anomaly["kind"]]
             person_xref = persons[0]
-            rank = min((weakest[xref] for xref in persons if xref in weakest), default=None)
+            if kind == _KIN_PLACE_GAP:
+                rank = weakest.get(person_xref)
+                if rank is None or GRADE_ORDER[rank[0]] in _CONFIDENT_GRADES:
+                    continue  # Location gaps alone do not warrant a verification task.
+            else:
+                rank = min((weakest[xref] for xref in persons if xref in weakest), default=None)
             # Unlinked profiles have no relationship evidence to grade.
             grade, score = (GRADE_ORDER[rank[0]], rank[1]) if rank is not None else ("weak", 0.55)
+            priority = verification_priority(grade, score)
+            if kind == _KIN_PLACE_GAP:
+                priority *= 0.85
             distance = min((confidence.anchor_distances[xref] for xref in persons
                             if xref in confidence.anchor_distances), default=None)
             frontier = any(confidence.anchor_distances.get(xref) == 1 for xref in persons)
             title = f"Review {kind.replace('_', ' ')}: {self.tree.persons[person_xref].full_name}"
             candidates[key] = _TaskCandidate(
-                kind, person_xref, title, verification_priority(grade, score),
+                kind, person_xref, title, priority,
                 anomaly | {"confidence_grade": grade, "confidence_score": score,
                            "frontier": frontier, "anchor_distance": distance},
                 "graph",
@@ -332,19 +347,24 @@ class ResearchWorkflow:
 
     def sync_tasks(
         self, name="", xref="", generations=12, limit=200, include_verifier=True, grades=None,
+        kin_place_gap_limit=150,
     ) -> dict:
         root = self._optional_person(name, xref)
         root_xref = root.xref if root else ""
         selected = _selected_grades(grades)
-        verifier = self._verifier() if limit else None
-        scores, confidence = (self._confidence(root_xref, generations, verifier)
-                              if verifier else ([], None))
+        if min(generations, limit, kin_place_gap_limit) < 0:
+            raise ValueError("Generations and task limits must be non-negative.")
+        existing = self.store.task_sync_state(self.tree_name)
+        if not limit:
+            return {"created": 0, "updated": 0,
+                    "total_open": sum(task["status"] == "open" for task in existing.values())}
+        finished = {key for key, task in existing.items() if task["status"] == "done"
+                    or (task["status"] == "wontfix" and not task["superseded"])}
+        verifier = self._verifier()
+        scores, confidence = self._confidence(root_xref, generations, verifier)
         avenues = self.planner.avenues(
-            root_xref=root_xref, generations=generations,
-            limit=None if limit > 0 else limit, confidence=confidence,
+            root_xref=root_xref, generations=generations, limit=None, confidence=confidence,
         )
-        existing = {task["key"]: task for task in self.task_list(status="", limit=None)}
-        finished = {key for key, task in existing.items() if task["status"] in _FINISHED_TASKS}
         candidates = {
             key: _TaskCandidate(
                 avenue.kind, avenue.person_xref, avenue.title, avenue.priority,
@@ -355,8 +375,12 @@ class ResearchWorkflow:
             for avenue in avenues
             if (key := f"avenue:{avenue.kind}:{avenue.person_xref}") not in finished
         }
-        closed = set()
-        if include_verifier and limit:
+        confirmed = {}
+        scope = None
+        if include_verifier:
+            if root_xref:
+                scope = {root_xref}
+                scope.update(xref for edge in scores for xref in (edge.a_xref, edge.b_xref))
             by_key = {}
             for edge in scores:
                 key = f"verify:{edge.kind}:{edge.a_xref}>{edge.b_xref}"
@@ -367,13 +391,9 @@ class ResearchWorkflow:
                 assertion_id = edge.supporting_assertion_id
                 if (task and task["kind"] in _CONFIDENT_TASKS and edge.grade in _CONFIDENT_GRADES
                         and key not in finished and assertion_id is not None
-                        and assertion_id != task["details"].get("supporting_assertion_id")):
-                    existing[key] = self.task_update(
-                        task["id"], "done", f"confirmed by assertion {assertion_id}",
-                    )
-                    closed.add(key)
-                    finished.add(key)
-                if edge.grade not in selected or (key in finished and key not in closed):
+                        and assertion_id != task["supporting_id"]):
+                    confirmed[key] = assertion_id
+                if edge.grade not in selected or key in finished:
                     continue
                 relation = "parent of" if edge.kind == "parent_child" else "spouse of"
                 title = f"Verify {edge.a_name} as {relation} {edge.b_name}"
@@ -388,29 +408,61 @@ class ResearchWorkflow:
 
             graph = TreeGraph(self.tree, verifier.overlay)
             candidates.update(
-                self._graph_candidates(graph, verifier, scores, confidence, root_xref, finished),
+                self._graph_candidates(
+                    graph, verifier, scores, confidence, scope, finished,
+                    include_kin_gaps=bool(kin_place_gap_limit),
+                ),
             )
 
-        created = 0
-        updated = len(closed)
-        keys = sorted(candidates, key=lambda key: candidates[key].order())
-        queued = islice((key for key in keys if key not in finished), limit)
-        for key in chain((key for key in closed if key in candidates), queued):
-            task = candidates[key]
+        counts = Counter()
+        queued = []
+        for key, task in sorted(candidates.items(), key=lambda item: item[1].order()):
+            group = "avenue" if task.origin == "avenue" else task.kind
+            cap = min(limit, kin_place_gap_limit) if group == _KIN_PLACE_GAP else limit
+            if key not in confirmed:
+                if counts[group] >= cap:
+                    continue
+                counts[group] += 1
             if task.origin == "graph":
-                task.details["search_keys"] = graph.place_search_keys(task.details["persons"])
-            self.store.upsert_task(
-                key, task.kind, task.person_xref, task.title, priority=task.priority,
-                details=task.details, origin=task.origin, tree_name=self.tree_name,
-            )
-            if key not in existing:
-                created += 1
-            elif key not in closed:
-                updated += 1
-        return {
-            "created": created, "updated": updated,
-            "total_open": created + sum(task["status"] == "open" for task in existing.values()),
-        }
+                persons = task.details["persons"] if task.kind == "duplicate_profile" else (
+                    task.person_xref,
+                )
+                task.details["search_keys"] = graph.place_search_keys(persons)
+            queued.append({"key": key, "kind": task.kind, "person_xref": task.person_xref,
+                           "title": task.title, "priority": task.priority, "details": task.details,
+                           "origin": task.origin})
+
+        superseded = set()
+        if include_verifier:
+            regenerated = {task["key"] for task in queued} | confirmed.keys()
+            scoped_children = set()
+            if scope is not None and generations:
+                scoped_children.add(root_xref)
+                for edge in scores:
+                    if edge.kind == "parent_child":
+                        scoped_children.add(edge.b_xref)
+                        if edge.generation < generations:
+                            scoped_children.add(edge.a_xref)
+            for key, task in existing.items():
+                if task["status"] != "open" or key in regenerated:
+                    continue
+                if key.startswith("verify:") and task["kind"].removeprefix("verify_") in selected:
+                    person_xref = task["b_xref"] or task["person_xref"]
+                    if (scope is None or person_xref in scoped_children
+                            or (key.startswith("verify:spouse:") and person_xref in scope
+                                and person_xref != root_xref)):
+                        superseded.add(key)
+                elif key.startswith("graph:"):
+                    if scope is None:
+                        superseded.add(key)
+                        continue
+                    persons = (json.loads(task["persons"]) if task["persons"]
+                               else [task["person_xref"]])
+                    if not scope.isdisjoint(persons):
+                        superseded.add(key)
+        return self.store.upsert_tasks(
+            queued, tree_name=self.tree_name, confirmed=confirmed, superseded=superseded,
+        )
 
     def task_list(self, status="open", person="", kind="", origin="", limit=50) -> list[dict]:
         xref = self._person_ref(person).xref if person.strip() else ""
@@ -536,6 +588,8 @@ class ResearchWorkflow:
 
     def assertion_add(self, subject, predicate, obj, confidence, evidence_ids=(), note="") -> dict:
         xref = self._person_ref(subject).xref
+        if predicate in {"child_of", "spouse_of", "same_as"}:
+            obj = self._person_ref(obj).xref
         assertion_id = self.store.add_assertion(
             xref, predicate, obj, confidence=confidence, evidence_ids=evidence_ids, note=note,
             tree_name=self.tree_name,

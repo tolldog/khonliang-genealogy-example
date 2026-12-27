@@ -55,7 +55,7 @@ Use `genealogy_guide` with `topic="workflow"` for the research loop or `topic="i
 | `graph_clusters` | `kinds = "", min_size = 3, place = "", decade = None, limit = 50` | Find [research clusters](graph-clusters.md) and FAN search keys. |
 | `graph_anomalies` | `kinds = "", limit = 100` | Find possible duplicate profiles, kin location gaps, and record splits. |
 | `person_support` | `name = "", xref = "", format = "json"` | Inspect the citations, scored relationships, evidence, claims, tasks, and links for a person. Use `format = "markdown"` for a research brief. |
-| `tasks_sync` | `name = "", generations = 12, limit = 200, grades = ""` | Create or refresh record, relationship, and graph anomaly tasks, least confident first. An empty grade filter includes every grade. |
+| `tasks_sync` | `name = "", generations = 12, limit = 200, grades = "", kin_place_gap_limit = 150` | Queue record, relationship, and graph checks. `limit` applies per verification kind and to research avenues as a group. |
 | `task_list` | `status = "open", person = "", kind = "", origin = "", limit = 30` | Filter research tasks. |
 | `task_update` | `task_id, status, note = "", evidence_ids = ""` | Record progress and link evidence to a task. |
 | `evidence_add` | `kind, title, persons = "", url = "", system = "manual", external_id = "", date = "", place = "", text = "", snippet = ""` | Save evidence and link it to one or more GEDCOM person xrefs. |

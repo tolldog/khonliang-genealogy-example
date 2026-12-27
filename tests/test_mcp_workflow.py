@@ -77,11 +77,13 @@ def test_confidence_report_renders_branch_as_json_and_markdown(create_tools, wor
 
 
 def test_graph_tools_filter_clusters_and_anomalies(create_tools, workflow):
+    for xref in ("@I1@", "@I2@"):
+        workflow.tree.persons[xref].birth_place = "Springfield, Sangamon County, Illinois"
     tools = create_tools(workflow=workflow)
     row, = json.loads(tools["graph_clusters"](
-        kinds="place_decade", place="Springfield", decade=1850, min_size=2,
+        kinds="place_decade", place="Sangamon", decade=1850, min_size=2,
     ))
-    assert row["key"] == "springfield, illinois|1850s"
+    assert row["key"] == "sangamon, illinois|1850s"
     assert row["kin_components"] == 1
     anomaly, = json.loads(tools["graph_anomalies"](kinds="kin_place_gap", limit=1))
     assert anomaly["kind"] == "kin_place_gap"

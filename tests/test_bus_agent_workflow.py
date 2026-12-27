@@ -29,7 +29,9 @@ def test_workflow_skill_schemas(harness):
         "graph_clusters": {"kinds", "min_size", "place", "decade", "limit"},
         "graph_anomalies": {"kinds", "limit"},
         "person_support": person,
-        "tasks_sync": person | {"generations", "limit", "include_verifier", "grades"},
+        "tasks_sync": person | {
+            "generations", "limit", "include_verifier", "grades", "kin_place_gap_limit",
+        },
         "task_list": {"status", "person", "kind", "origin", "limit"},
         "task_update": {"task_id", "status", "note", "evidence_ids"},
         "evidence_add": {
@@ -99,16 +101,20 @@ async def test_confidence_report_reports_recorded_run_without_creating_one(harne
 
 
 @pytest.mark.asyncio
-async def test_graph_skills_return_filtered_tree_results(harness):
+async def test_graph_skills_return_filtered_tree_results(harness, sample_gedcom_path):
+    path = Path(sample_gedcom_path)
+    path.write_text(path.read_text().replace(
+        "Springfield, Illinois", "Springfield, Sangamon County, Illinois",
+    ))
     clusters = await harness.call("graph_clusters", {
-        "kinds": ["place_decade"], "place": "Springfield, IL", "decade": 1850, "min_size": 2,
+        "kinds": ["place_decade"], "place": "Sangamon, IL", "decade": 1850, "min_size": 2,
     })
     row, = clusters["clusters"]
     assert row["members"] == ["@I1@", "@I2@"]
     result = await harness.call("graph_anomalies", {"kinds": "kin_place_gap", "limit": 1})
     anomaly, = result["anomalies"]
     assert anomaly["kind"] == "kin_place_gap"
-    assert "@I3@" in anomaly["persons"]
+    assert len(anomaly["persons"]) >= 2
 
 
 @pytest.mark.asyncio

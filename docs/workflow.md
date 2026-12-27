@@ -21,7 +21,10 @@ proof and do not change the GEDCOM or the Ancestry tree.
    frontier links break ties between equally confident leads. Resync after reviewing assertions:
    newly supported or confirmed moderate and strong verification tasks can close automatically.
    Weaker tasks require manual closure. Resync preserves task IDs, notes, and evidence links.
-   Finished tasks do not fill the next sync's limit.
+   Finished tasks do not fill the next sync's limit. Each verification kind has its own limit, so
+   confident links can be queued even when there are many weaker ones. Resync marks open verification
+   and graph tasks it no longer queues as `wontfix`, with a timestamped note, unless they have
+   research notes or linked evidence. In-progress and blocked work is left alone by this cleanup.
 4. **Look up leads.** Use `external_lookup` for local citation links or public API searches.
    Supply a person to use that person's name and available dates and places. Use `attach=true`
    with a person to save WikiTree or Chronicling America leads. Review the sources before

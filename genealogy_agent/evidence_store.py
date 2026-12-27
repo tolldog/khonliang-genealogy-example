@@ -136,6 +136,17 @@ CREATE TABLE IF NOT EXISTS corrections (
 );
 """
 
+_UPSERT_TASK = """
+INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
+                   tree_name, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (tree_name, key) DO UPDATE SET kind = excluded.kind,
+    person_xref = excluded.person_xref, title = excluded.title,
+    priority = excluded.priority, details = excluded.details,
+    origin = excluded.origin, updated_at = excluded.updated_at
+"""
+
+
 _SCORE_RESULT = """
 SELECT e.id, e.run_id, e.payload, r.snapshot_id, r.run_label, r.created_at
 FROM edge_scores AS e JOIN score_runs AS r ON r.id = e.run_id
@@ -464,18 +475,79 @@ class EvidenceStore:
                     tree_name="") -> int:
         now = _now()
         with self._transaction(write=True) as db:
-            db.execute("""
-                INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
-                                   tree_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (tree_name, key) DO UPDATE SET kind = excluded.kind,
-                    person_xref = excluded.person_xref, title = excluded.title,
-                    priority = excluded.priority, details = excluded.details,
-                    origin = excluded.origin, updated_at = excluded.updated_at
-            """, (key, kind, person_xref, title, priority,
-                  json.dumps({} if details is None else details), origin, tree_name, now, now))
+            db.execute(_UPSERT_TASK, (key, kind, person_xref, title, priority,
+                                     json.dumps({} if details is None else details),
+                                     origin, tree_name, now, now))
             return db.execute("SELECT id FROM tasks WHERE tree_name = ? AND key = ?",
                               (tree_name, key)).fetchone()["id"]
+
+    def task_sync_state(self, tree_name: str) -> dict:
+        """Load only fields that reconciliation needs; do not decode each score payload."""
+        with self._transaction() as db:
+            return {row["key"]: dict(row) for row in db.execute("""
+                SELECT key, kind, status, person_xref,
+                       status = 'wontfix' AND
+                           json_extract(notes, '$[#-1].source') = 'sync' AND
+                           json_extract(notes, '$[#-1].created_at') = updated_at AS superseded,
+                       json_extract(details, '$.supporting_assertion_id') AS supporting_id,
+                       json_extract(details, '$.b_xref') AS b_xref,
+                       json_extract(details, '$.persons') AS persons
+                FROM tasks WHERE tree_name = ?
+            """, (tree_name,))}
+
+    def upsert_tasks(self, tasks, *, tree_name: str, confirmed=None, superseded=()) -> dict:
+        """Apply one sync atomically, preserving manual history and task IDs."""
+        now = _now()
+        rows = {
+            task["key"]: (task["key"], task["kind"], task["person_xref"], task["title"],
+                          task["priority"], json.dumps(task["details"]), task["origin"],
+                          tree_name, now, now)
+            for task in tasks
+        }
+        with self._transaction(write=True) as db:
+            existing = {row["key"]: row for row in db.execute("""
+                SELECT id, key, kind, status, notes, evidence_ids, updated_at
+                FROM tasks WHERE tree_name = ?
+            """, (tree_name,))}
+            changes = {}
+            for key in rows.keys() & existing.keys():
+                row = existing[key]
+                if row["status"] == "wontfix":
+                    notes = json.loads(row["notes"])
+                    if (notes and notes[-1].get("source") == "sync"
+                            and notes[-1]["created_at"] == row["updated_at"]):
+                        changes[key] = ("open", row["notes"])
+            for key, assertion_id in (confirmed or {}).items():
+                row = existing[key]
+                if ((row["status"] in {"open", "in_progress", "blocked"} or key in changes)
+                        and row["kind"] in {"verify_moderate", "verify_strong"}):
+                    notes = json.loads(row["notes"])
+                    notes.append({"note": f"confirmed by assertion {assertion_id}",
+                                  "status": "done", "evidence_ids": [], "created_at": now})
+                    changes[key] = ("done", json.dumps(notes))
+            for key in superseded:
+                row = existing[key]
+                if row["status"] != "open" or json.loads(row["evidence_ids"]):
+                    continue
+                notes = json.loads(row["notes"])
+                if any(note.get("source") != "sync" for note in notes):
+                    continue
+                notes.append({"note": f"superseded by sync {now}", "source": "sync",
+                              "status": "wontfix", "evidence_ids": [], "created_at": now})
+                changes[key] = ("wontfix", json.dumps(notes))
+
+            db.executemany("UPDATE tasks SET status = ?, notes = ?, updated_at = ? WHERE id = ?",
+                           ((status, notes, now, existing[key]["id"])
+                            for key, (status, notes) in changes.items()))
+            db.executemany(_UPSERT_TASK, rows.values())
+            total_open, = db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE tree_name = ? AND status = 'open'", (tree_name,),
+            ).fetchone()
+            return {
+                "created": len(rows.keys() - existing.keys()),
+                "updated": len((rows.keys() & existing.keys()) | changes.keys()),
+                "total_open": total_open,
+            }
 
     def update_task(self, task_id, status, note="", evidence_ids=(), tree_name="") -> dict:
         _validate(status, _TASK_STATUSES, "task status")

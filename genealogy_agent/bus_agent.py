@@ -222,7 +222,8 @@ class GenealogyAgent(BaseAgent):
             ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
                 **_PERSON,
                 generations=_GENERATIONS,
-                limit=_integer(200, "Maximum research leads to process."),
+                limit=_integer(200, "Maximum leads per verification kind or avenues overall."),
+                kin_place_gap_limit=_integer(150, "Maximum kin location gaps to queue per sync."),
                 include_verifier=_boolean(True, "Include relationship and graph verification."),
                 grades=_list("Verification grades to queue; omit to include all grades."),
             )),
@@ -589,6 +590,7 @@ class GenealogyAgent(BaseAgent):
             xref=_get_text(args, "xref"),
             generations=_get_integer(args, "generations", 12),
             limit=_get_integer(args, "limit", 200),
+            kin_place_gap_limit=_get_integer(args, "kin_place_gap_limit", 150),
             include_verifier=_get_boolean(args, "include_verifier", True),
             grades=_get_list(args, "grades"),
         )
