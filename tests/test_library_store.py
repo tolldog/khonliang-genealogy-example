@@ -1,6 +1,8 @@
 import asyncio
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -94,6 +96,52 @@ def test_opening_existing_store_preserves_volume_pages_and_index(tmp_path):
     assert second.search("quarry")[0]["title"] == "Revised title"
     assert _volume(second, expected_status="candidate", county="union") == volume_id
     assert second.volume(volume_id)["county"] == "knox"
+
+
+def test_vacuum_after_volume_deletion_keeps_search_page_identity(tmp_path):
+    path = tmp_path / "library.db"
+    store = LibraryStore(path)
+    if not store._fts:
+        pytest.skip("SQLite lacks FTS5")
+    deleted = _volume(store, "deleted")
+    kept = _volume(store, "kept")
+    store.add_pages(deleted, [(0, "i", "Discarded quarry.")])
+    store.add_pages(kept, [(0, "ii", "The quarry at Eagle Hill.")])
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        with db:
+            db.execute("DELETE FROM volumes WHERE id=?", (deleted,))
+        db.execute("VACUUM")
+
+    assert store.search("quarry") == [
+        {
+            "volume_id": kept,
+            "title": "Synthetic County History",
+            "page_no": 0,
+            "label": "ii",
+            "snippet": "The <b>quarry</b> at Eagle Hill.",
+            "url": URL,
+        },
+    ]
+
+
+def test_reader_uses_committed_snapshot_while_writer_holds_lock(tmp_path):
+    path = tmp_path / "library.db"
+    store = LibraryStore(path)
+    volume_id = _volume(store)
+    store.add_pages(volume_id, [(0, "i", "The quarry opened.")])
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(path)
+
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE volumes SET title='Uncommitted edit' WHERE id=?", (volume_id,))
+        reader = LibraryStore(alias)
+        assert reader.search("quarry")[0]["title"] == "Synthetic County History"
+        writer.commit()
+
+    assert reader.search("quarry")[0]["title"] == "Uncommitted edit"
 
 
 def test_replacing_pages_removes_old_terms_and_counts(tmp_path):

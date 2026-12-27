@@ -342,13 +342,16 @@ class ResearchWorkflow:
         return path.expanduser().resolve()
 
     def library_store(self):
+        if (store := getattr(self, "_library", None)) is not None:
+            return store
+
         from .library_store import LibraryStore
 
         path = self.library_path()
         if path == Path(self.store._db_path).expanduser().resolve():
             raise ValueError("library_db must be separate from evidence_db.")
         path.parent.mkdir(parents=True, exist_ok=True)
-        return LibraryStore(path)
+        return self.__dict__.setdefault("_library", LibraryStore(path))
 
     def library_http(self):
         from .library_plan import IA_SEARCH

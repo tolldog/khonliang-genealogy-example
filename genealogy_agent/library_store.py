@@ -4,6 +4,8 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from pathlib import Path
+from threading import Lock
 
 from .names import fold
 from .places import place_name
@@ -18,11 +20,12 @@ CREATE TABLE IF NOT EXISTS volumes (
     UNIQUE(source, external_id)
 );
 CREATE TABLE IF NOT EXISTS pages (
-    volume_id INTEGER REFERENCES volumes(id), page_no INTEGER, label TEXT, text TEXT,
-    PRIMARY KEY(volume_id, page_no)
+    id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
+    page_no INTEGER, label TEXT, text TEXT, UNIQUE(volume_id, page_no)
 );
 CREATE TABLE IF NOT EXISTS mentions (
-    id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id), page_no INTEGER,
+    id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
+    page_no INTEGER,
     surname TEXT, given TEXT, surname_folded TEXT, soundex TEXT, dm TEXT,
     start INTEGER, end INTEGER, snippet TEXT
 );
@@ -38,14 +41,14 @@ CREATE INDEX IF NOT EXISTS mention_matches_tree ON mention_matches(tree, xref);
 """
 
 _FTS = """CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
-    text, content='pages', content_rowid='rowid', tokenize='porter unicode61 remove_diacritics 2'
+    text, content='pages', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2'
 )"""
 _FTS_TRIGGERS = {
     "pages_fts_insert": """CREATE TRIGGER IF NOT EXISTS pages_fts_insert AFTER INSERT ON pages BEGIN
-        INSERT INTO pages_fts(rowid, text) VALUES (new.rowid, new.text);
+        INSERT INTO pages_fts(rowid, text) VALUES (new.id, new.text);
     END""",
     "pages_fts_delete": """CREATE TRIGGER IF NOT EXISTS pages_fts_delete AFTER DELETE ON pages BEGIN
-        INSERT INTO pages_fts(pages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+        INSERT INTO pages_fts(pages_fts, rowid, text) VALUES ('delete', old.id, old.text);
     END""",
 }
 
@@ -54,6 +57,8 @@ _VOLUME_FIELDS = set(
     "reason pages bytes discovered_at fetched_at error".split()
 )
 _MENTION_COLUMNS = "page_no surname given surname_folded soundex dm start end snippet".split()
+_INITIALIZED = {}
+_SCHEMA_LOCK = Lock()
 
 
 def _volume_fields(fields, *, identity=False):
@@ -92,7 +97,16 @@ def _page_snippet(text, query):
 
 class LibraryStore:
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path).expanduser().resolve()
+        fts = _INITIALIZED.get(self.path)
+        if fts is None:
+            with _SCHEMA_LOCK:
+                fts = _INITIALIZED.get(self.path)
+                if fts is None:
+                    fts = _INITIALIZED[self.path] = self._initialize()
+        self._fts = fts
+
+    def _initialize(self):
         with self._transaction() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
@@ -107,20 +121,19 @@ class LibraryStore:
             except sqlite3.OperationalError as exc:
                 if "no such module: fts5" not in str(exc).lower():
                     raise
-                self._fts = False
                 if existing:
                     for name in _FTS_TRIGGERS:
                         db.execute(f"DROP TRIGGER IF EXISTS {name}")
-            else:
-                self._fts = True
-                for statement in _FTS_TRIGGERS.values():
-                    db.execute(statement)
-                if existing != 1 + len(_FTS_TRIGGERS):
-                    db.execute("INSERT INTO pages_fts(pages_fts) VALUES ('rebuild')")
+                return False
+            for statement in _FTS_TRIGGERS.values():
+                db.execute(statement)
+            if existing != 1 + len(_FTS_TRIGGERS):
+                db.execute("INSERT INTO pages_fts(pages_fts) VALUES ('rebuild')")
+            return True
 
     @contextmanager
     def _transaction(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             yield db
@@ -190,7 +203,9 @@ class LibraryStore:
             return [
                 dict(row)
                 for row in db.execute(
-                    "SELECT * FROM pages WHERE volume_id=? ORDER BY page_no", (volume_id,)
+                    "SELECT volume_id, page_no, label, text FROM pages "
+                    "WHERE volume_id=? ORDER BY page_no",
+                    (volume_id,),
                 )
             ]
 
@@ -204,7 +219,7 @@ class LibraryStore:
             join = "JOIN volumes v ON v.id=p.volume_id"
             if self._fts:
                 sql = f"""{select}, snippet(pages_fts, 0, '<b>', '</b>', '…', 24) AS snippet
-                    FROM pages_fts JOIN pages p ON p.rowid=pages_fts.rowid {join}
+                    FROM pages_fts JOIN pages p ON p.id=pages_fts.rowid {join}
                     WHERE pages_fts MATCH ?{where}
                     ORDER BY bm25(pages_fts), v.id, p.page_no LIMIT ?"""
                 try:
