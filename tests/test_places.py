@@ -312,6 +312,26 @@ def test_neighbourhoods_do_not_chain_through_neighbours(tmp_path, gazetteer):
     ]
 
 
+def test_neighbourhoods_exclude_imprecise_ranges(tmp_path, gazetteer):
+    tree = GedcomTree()
+    with closing(sqlite3.connect(gazetteer)) as db, db:
+        for code, name, radius in (('003', 'Middle County', 45), ('004', 'Wide County', 80)):
+            db.execute('INSERT INTO admin_codes VALUES (?,?,?,?,?,?)',
+                       ('US', 'MD', code, name, name, 1000 + int(code)))
+            db.execute('INSERT INTO centroids VALUES (?,?,?,?,?,?)',
+                       ('US', 'MD', code, 39, -77, radius))
+    for xref, place in (('city', MD), ('near', NEAR), ('county', 'Test County, MD'),
+                        ('middle', 'Middle County, MD'), ('wide', 'Wide County, MD'),
+                        ('state', 'Maryland')):
+        tree.persons[xref] = Person(xref, birth_date='1850', birth_place=place)
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db', gazetteer=gazetteer))
+    assert work.normalize_place('Maryland').coord_basis == 'state centroid'
+    [near] = work.neighbourhoods(1850, 1850, radius_km=10)
+    assert near['members'] == ['city', 'county', 'near']
+    [wider] = work.neighbourhoods(1850, 1850, radius_km=25)
+    assert wider['members'] == ['city', 'county', 'middle', 'near']
+
+
 def test_higher_schema_version_still_installs_presence_tables(tmp_path):
     path = tmp_path / 'newer.db'
     with closing(sqlite3.connect(path)) as db, db:

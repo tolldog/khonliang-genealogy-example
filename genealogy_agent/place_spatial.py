@@ -196,8 +196,10 @@ def _seeded_groups(points, start, end, radius, minimum):
 def neighbourhoods(index, start, end, radius=25, minimum=3):
     if start > end or not math.isfinite(radius) or radius < 0 or minimum < 2:
         raise ValueError('Use ordered years, nonnegative radius, and at least two people.')
+    max_uncertainty = max(2 * radius, 30)
     points = [(xref, r) for xref, ranges in _ranges(index, None, neighbours=True) for r in ranges
-              if r['start_year'] <= end and r['end_year'] >= start]
+              if r['start_year'] <= end and r['end_year'] >= start
+              and r['radius_km'] <= max_uncertainty]
 
     results = []
     for seed, group, members in _seeded_groups(points, start, end, radius, minimum):

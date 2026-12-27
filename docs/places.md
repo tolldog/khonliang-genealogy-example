@@ -55,7 +55,9 @@ range when residential evidence is available. `migrations` reports dated jumps
 whose centers are more than 150 km apart after accounting for uncertainty.
 `neighbourhoods` allows nearby observations from different years to overlap.
 Each member must be near a common seed and overlap it in time; chains of
-nearby towns cannot link distant ranges into one group. Results include
+nearby towns cannot link distant ranges into one group. Ranges with uncertainty
+above twice the search radius (or 30 km, whichever is larger) cannot seed or
+join a neighbourhood. Results include
 surnames, kin components, and search keys for friends,
 associates, and neighbours (FAN). You can also request it as the opt-in
 `geo_neighbourhood` kind in `graph_clusters`.
