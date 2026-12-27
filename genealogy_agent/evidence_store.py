@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from .gedcom_parser import parse_year
 from .overlay import VerificationOverlay
-from .place_store import PlaceIngestion, gazetteer_path, initialize as initialize_places
+from .place_store import PlaceCache, PlaceIngestion, gazetteer_path, initialize as initialize_places
 from .source_storage import MIGRATION, SourceStorage
 
 _EVIDENCE_KINDS = frozenset({
@@ -202,6 +202,7 @@ class EvidenceStore(SourceStorage):
     def __init__(self, db_path: str, *, gazetteer=None):
         self._db_path = db_path
         self.gazetteer = gazetteer_path(db_path, gazetteer)
+        self._place_cache = PlaceCache()
         with closing(self._connect()) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(_SCHEMA)
@@ -235,12 +236,19 @@ class EvidenceStore(SourceStorage):
             self.presence_rtree = initialize_places(db)
             db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (5,))
 
+    @contextmanager
+    def place_session(self):
+        """Read cached places without a write lock; reuse one lookup session for a batch."""
+        with closing(self._connect()) as db, db, PlaceIngestion(
+            db, self.gazetteer, shared=self._place_cache,
+        ) as places:
+            yield places.normalize_place
+        self._place_cache.update(places.generation, places.requests)
+
     def normalize_place(self, raw, *, hint_country=None, hint_state=None, year=None):
         """Resolve and cache a place using the same rules as GEDCOM ingestion."""
-        with self._transaction(write=True) as db, PlaceIngestion(db, self.gazetteer) as places:
-            return places.normalize_place(
-                raw, hint_country=hint_country, hint_state=hint_state, year=year,
-            )
+        with self.place_session() as normalize:
+            return normalize(raw, hint_country=hint_country, hint_state=hint_state, year=year)
 
     def _connect(self):
         db = sqlite3.connect(self._db_path, timeout=30)

@@ -47,7 +47,8 @@ def people_by_place(index, *, country=None, admin1=None, admin2=None, locality=N
                     ancestors=None, sort='confidence', limit=50, events=False, event_type=None):
     order = {
         'confidence': 'confidence DESC, start_year IS NULL, start_year, xref',
-        'year': 'start_year IS NULL, start_year, exact_date, confidence DESC, xref',
+        'year': 'coalesce(start_year,end_year) IS NULL, coalesce(start_year,end_year), '
+                'exact_date, confidence DESC, xref',
         'grade': 'grade_rank IS NULL, grade_rank, confidence DESC, xref',
     }.get(sort)
     if order is None:
@@ -69,9 +70,10 @@ def people_by_place(index, *, country=None, admin1=None, admin2=None, locality=N
         if value:
             filters.append(f"p.{field} = ?")
             args.append(value)
-    for op, year, field in (('>=', start, 'end_year'), ('<=', end, 'start_year')):
+    for op, year, field, other in (('>=', start, 'end_year', 'start_year'),
+                                   ('<=', end, 'start_year', 'end_year')):
         if year is not None:
-            filters.append(f"p.{field} {op} ?")
+            filters.append(f"(p.{field} {op} ? OR (p.{field} IS NULL AND p.{other} IS NOT NULL))")
             args.append(year)
     if min_confidence:
         filters.append("p.confidence >= ?")
@@ -128,7 +130,8 @@ def timeline(index, xref):
     with index.store._transaction() as db:
         return [public_presence(row) for row in db.execute(_SELECT + """
             WHERE (p.tree,p.snapshot_hash,p.xref) = (?,?,?)
-            ORDER BY p.start_year IS NULL,p.start_year,p.confidence DESC,p.presence_id
+            ORDER BY coalesce(p.start_year,p.end_year) IS NULL,
+                     coalesce(p.start_year,p.end_year),p.confidence DESC,p.presence_id
         """, (*index.scope, xref))]
 
 
@@ -164,7 +167,7 @@ def place_summary(index, ancestors, group, by):
         if not path[-1]:
             continue
         key = path, row['xref'], row['basis'] == 'direct'
-        if row['start_year'] is None:
+        if row['start_year'] is None or row['end_year'] is None:
             grouped[key]
         else:
             grouped[key].append((row['start_year'], row['end_year']))
@@ -211,7 +214,7 @@ def coverage_report(index, ancestors, coverages):
     covered = {source: defaultdict(list) for source in coverages}
     for row in _all(index, ancestors):
         p = Presence.from_row(row)
-        if p.start_year is None:
+        if p.start_year is None or p.end_year is None:
             continue
         for source, entries in coverages.items():
             for entry in entries:

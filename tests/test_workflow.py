@@ -263,8 +263,8 @@ def test_verify_counts_and_records_every_edge_before_filtering(workflow, monkeyp
     scored = []
     score_edge = TreeVerifier.score_edge
 
-    def track_edge(verifier, *edge):
-        score = score_edge(verifier, *edge)
+    def track_edge(verifier, *edge, **kwargs):
+        score = score_edge(verifier, *edge, **kwargs)
         scored.append(score)
         return score
 

@@ -2,6 +2,7 @@
 
 import sqlite3
 from dataclasses import dataclass
+from math import sqrt
 from pathlib import Path
 
 from .places import PlaceKey, admin1_name, admin2_name, place_name
@@ -102,30 +103,29 @@ class Gazetteer:
             country, a1, a2 = row['country'], row['admin1'], row['admin2']
             admin1 = self.admin_ids.get((country, a1, ""), ("", None))[0]
             admin2 = self.admin_ids.get((country, a1, a2), ("", None))[0] if a2 else ""
-            if (place.admin1 and not a1s and place.admin1 != admin1
-                    or a2s.get(a1) and a2 not in a2s[a1]):
+            if place.admin1 and not a1s and place.admin1 != admin1:
                 continue
-            rank = (bool(place.admin2 and (a2 in a2s.get(a1, ()) or admin2 == place.admin2)),
-                    primary, row['feature_code'] not in ('PPLX', 'PPLQ', 'PPLH'))
+            if place.admin2 and admin2 != place.admin2 and a2 not in a2s.get(a1, ()):
+                continue
+            rank = (primary, row['feature_code'] not in ('PPLX', 'PPLQ', 'PPLH'))
             hits.append((rank, row['population'], ResolvedPlace(
                 row['geonames_id'], row['lat'], row['lon'], a1, a2, 0.0,
-                radius_km=1.0, coord_basis='city point', country=country,
+                radius_km=max(1.0, min(25.0, sqrt(row['population'] / 2200))),
+                coord_basis='city point', country=country,
                 admin1=admin1, admin2=admin2,
             )))
         if not hits:
             return self._centroid(place, a1s, a2s)
         hits.sort(key=lambda item: (item[0], item[1], -item[2].geonames_id), reverse=True)
         best, _, result = hits[0]
-        confidence = 0.98 if best[1] else 0.88
+        confidence = 0.98 if best[0] else 0.88
         if not place.admin1:
             confidence -= 0.10
-        if place.admin2 and not best[0]:
-            confidence -= 0.18
         alternatives = tuple(ResolvedPlace(
             r.geonames_id, r.lat, r.lon, r.admin1_id, r.admin2_id, round(confidence * 0.6, 3),
             radius_km=r.radius_km, coord_basis=r.coord_basis, country=r.country,
             admin1=r.admin1, admin2=r.admin2,
-        ) for rank, _, r in hits[:8] if rank[:2] == best[:2])
+        ) for rank, _, r in hits[:8] if rank == best)
         if len(alternatives) > 1:
             return ResolvedPlace(match_confidence=alternatives[0].match_confidence,
                                  candidates=alternatives)

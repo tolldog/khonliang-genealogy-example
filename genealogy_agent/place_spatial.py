@@ -4,7 +4,7 @@ import math
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
-from itertools import pairwise
+from itertools import islice, pairwise
 
 from .place_queries import _all, _bounds, _longitude
 from .places import distance_km
@@ -39,12 +39,19 @@ def _range(points):
     }
 
 
+_RANGE_OUTLIERS = {'emigration', 'immigration', 'military', 'probate', 'burial'}
+_UNANCHORED = {'extrapolated', 'migration_window', 'interpolated'}
+
+
 def home_ranges(rows, radius):
-    usable = [r for r in rows if r['start_year'] is not None and r['lat'] is not None
+    usable = [r for r in rows if r['start_year'] is not None and r['end_year'] is not None
+              and r['lat'] is not None
               and r['coord_basis'] in ('city point', 'county centroid')
-              and r['basis'] not in ('extrapolated', 'migration_window', 'interpolated')]
-    direct = [p for p in usable if p['basis'] == 'direct']
-    usable = sorted(direct or usable,
+              and r['basis'] not in _UNANCHORED]
+    residential = [p for p in usable if p['event_type'] not in _RANGE_OUTLIERS]
+    anchors = residential or usable
+    direct = [p for p in anchors if p['basis'] == 'direct']
+    usable = sorted(direct or anchors,
                     key=lambda p: (p['start_year'], -p['confidence'], p['normalized']))
     if not usable:
         return []
@@ -59,13 +66,45 @@ def home_ranges(rows, radius):
     return [_range(group) for group in groups]
 
 
-def _ranges(index, ancestors):
+def _ranges(index, ancestors, *, neighbours=False):
     by_person = defaultdict(list)
     for row in _all(index, ancestors):
         if row['lat'] is not None:
             by_person[row['xref']].append(row)
     for xref, rows in sorted(by_person.items()):
-        yield xref, home_ranges(rows, index.settings.home_radius_km)
+        ranges = home_ranges(rows, index.settings.home_radius_km)
+        if neighbours:
+            p = index.tree.persons[xref]
+            years = index.settings.extrapolation_years
+            if years:
+                for r in ranges:
+                    if r['start_year'] == r['end_year']:
+                        year = r['start_year']
+                        r['start_year'] = min(year, max(year - years, p.birth_year or year - years))
+                        r['end_year'] = max(year, min(year + years, p.death_year or year + years))
+            anchored = len(ranges)
+            for row in rows:
+                if row['basis'] != 'interpolated' or not row['admin1']:
+                    continue
+                matches = [r for r in islice(ranges, anchored)
+                           if (r['country'], r['admin1']) == (row['country'], row['admin1'])]
+                if len(matches) == 1:
+                    [anchor] = matches
+                    # A region-wide interpolation can extend dates, not supply a city point.
+                    if (row['start_year'] <= anchor['end_year'] + 1
+                            and row['end_year'] >= anchor['start_year'] - 1):
+                        ranges.append(anchor | {'start_year': row['start_year'],
+                                                'end_year': row['end_year'],
+                                                'basis': 'interpolated'})
+            ranges.extend(
+                _range((row,)) for row in rows
+                if row['basis'] == 'extrapolated'
+                and row['start_year'] is not None
+                and row['coord_basis'] in ('city point', 'county centroid')
+                and any(_distance(row, r) <= row['radius_km'] + r['radius_km']
+                        for r in islice(ranges, anchored))
+            )
+        yield xref, ranges
 
 
 def migrations(index, ancestors):
@@ -128,7 +167,7 @@ def _region_points(db, points, radius):
 def neighbourhoods(index, start, end, radius=25, minimum=3):
     if start > end or not math.isfinite(radius) or radius < 0 or minimum < 2:
         raise ValueError('Use ordered years, nonnegative radius, and at least two people.')
-    points = [(xref, r) for xref, ranges in _ranges(index, None) for r in ranges
+    points = [(xref, r) for xref, ranges in _ranges(index, None, neighbours=True) for r in ranges
               if r['start_year'] <= end and r['end_year'] >= start]
     components = _Components(range(len(points)))
     with closing(sqlite3.connect(':memory:')) as db:

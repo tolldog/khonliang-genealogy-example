@@ -34,6 +34,7 @@ The era standard limits high grades when corroboration is insufficient.
 
 import re
 from collections import Counter, defaultdict, deque
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import date
 from html import escape
@@ -122,10 +123,11 @@ class TreeVerifier:
 
     def __init__(
         self, tree: GedcomTree, current_year: Optional[int] = None,
-        overlay: VerificationOverlay | None = None, *, normalize_place=None,
+        overlay: VerificationOverlay | None = None, *, normalize_place=None, place_session=None,
     ):
         self.tree = tree
-        self._normalize_place = normalize_place or (lambda raw, **_: text_place(raw))
+        normalize = normalize_place or (lambda raw, **_: text_place(raw))
+        self._place_session = place_session or (lambda: nullcontext(normalize))
         self.overlay = overlay
         self.current_year = current_year if current_year is not None else date.today().year
         self._source_classes = {
@@ -189,8 +191,15 @@ class TreeVerifier:
         depths = self._edge_depths(root_name, root_xref, generations)
         return sorted(depths, key=lambda edge: (depths[edge], edge))
 
-    def score_edge(self, kind: str, a_xref: str, b_xref: str, family_xref: str = '') -> EdgeScore:
+    def score_edge(self, kind: str, a_xref: str, b_xref: str, family_xref: str = '', *,
+                   normalize_place=None) -> EdgeScore:
         """Score one edge; infer its family if the caller omits the family xref."""
+        if normalize_place is not None:
+            return self._score_edge(kind, a_xref, b_xref, family_xref, normalize_place)
+        with self._place_session() as normalize:
+            return self._score_edge(kind, a_xref, b_xref, family_xref, normalize)
+
+    def _score_edge(self, kind, a_xref, b_xref, family_xref, normalize_place):
         if kind not in {"parent_child", "spouse"}:
             raise ValueError(f"Unknown relationship kind: {kind}")
         a, b = self.tree.persons[a_xref], self.tree.persons[b_xref]
@@ -210,7 +219,7 @@ class TreeVerifier:
         evidence = _Evidence()
         era_basis = ""
         if kind == "parent_child":
-            self._parent_child(a, b, family, evidence)
+            self._parent_child(a, b, family, evidence, normalize_place)
             year = b.birth_year
             if year is None:
                 if a.birth_year is not None:
@@ -339,7 +348,7 @@ class TreeVerifier:
                 and self._era_standard(person.birth_year, evidence) >= 0.8)
 
     def _parent_child(self, parent: Person, child: Person, family: Optional[Family],
-                      evidence: _Evidence) -> None:
+                      evidence: _Evidence, normalize_place) -> None:
         pname, cname = parent.full_name, child.full_name
         father = family.husband == parent.xref if family else parent.sex == "M"
         mother = family.wife == parent.xref if family else parent.sex == "F"
@@ -372,7 +381,7 @@ class TreeVerifier:
                               f"Do a death record for {pname} and a birth or baptism record for "
                               f"{cname} confirm these dates, or do they name a different {role}?")
 
-        self._place_evidence(evidence, parent, child, born, died, birth)
+        self._place_evidence(evidence, parent, child, born, died, birth, normalize_place)
         if father and name_part(parent.surname) and name_part(child.surname):
             variants = self.overlay.name_variants if self.overlay else {}
             match = surname_match(
@@ -409,11 +418,13 @@ class TreeVerifier:
                         f"Which birth, baptism, or household record identifies {pname} as "
                         f"{cname}'s {role}?")
 
-    def _place_evidence(self, evidence: _Evidence, parent: Person, child: Person,
-                        born: Optional[int], died: Optional[int], birth: Optional[int]) -> None:
+    @staticmethod
+    def _place_evidence(evidence: _Evidence, parent: Person, child: Person,
+                        born: Optional[int], died: Optional[int], birth: Optional[int],
+                        normalize_place) -> None:
         if birth is None or not child.birth_place:
             return
-        child_place = self._normalize_place(child.birth_place, year=birth)
+        child_place = normalize_place(child.birth_place, year=birth)
         positive = negative = 0.0
         comparable = []
         dated_places = chain(((born, parent.birth_place), (died, parent.death_place)),
@@ -421,7 +432,7 @@ class TreeVerifier:
         for year, raw in dated_places:
             if year is None or abs(year - birth) > 15 or not raw:
                 continue
-            place = self._normalize_place(raw, year=year)
+            place = normalize_place(raw, year=year)
             proximity = place_proximity(child_place, place, years_apart=abs(year - birth))
             if child_place.lat is not None and place.lat is not None:
                 value = proximity if proximity > 0.5 else (proximity - 0.5) * 0.7
@@ -429,6 +440,8 @@ class TreeVerifier:
                 child_place.admin1 == place.admin1
             ):
                 value = 1.0
+            elif child_place.admin1 and place.admin1 and child_place.admin1 != place.admin1:
+                value = -0.35
             elif proximity == 0.5:
                 if not child_place.country or not place.country:
                     continue
@@ -555,13 +568,14 @@ class TreeVerifier:
         depths = self._edge_depths(root_name, root_xref, generations)
         selected = {grades} if isinstance(grades, str) else None if grades is None else set(grades)
         scores = []
-        for edge, depth in depths.items():
-            score = self.score_edge(*edge)
-            score.generation = depth
-            if ((min_score is None or score.score >= min_score)
-                    and (max_score is None or score.score <= max_score)
-                    and (selected is None or score.grade in selected)):
-                scores.append(score)
+        with self._place_session() as normalize_place:
+            for edge, depth in depths.items():
+                score = self.score_edge(*edge, normalize_place=normalize_place)
+                score.generation = depth
+                if ((min_score is None or score.score >= min_score)
+                        and (max_score is None or score.score <= max_score)
+                        and (selected is None or score.grade in selected)):
+                    scores.append(score)
         scores.sort(key=lambda s: (s.score, s.generation, s.kind, s.a_xref, s.b_xref,
                                    s.family_xref))
         return scores if limit is None else scores[:max(0, limit)]

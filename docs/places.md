@@ -22,7 +22,9 @@ scope excludes the starting person. Direct and inferred summary counts are
 separate: overlapping years are counted once per person, region, and category,
 so do not add both categories to estimate unique person-years. Undated results
 are included only without year filters; summaries use a null period for
-undated-only observations and do not assign them years.
+undated-only observations and do not assign them years. One-sided dates such as
+`BEF 1850` match the correct side of the boundary, but do not supply a point
+year for interpolation or count as open-ended spans of ancestor-years.
 
 ## Documented places and hypotheses
 
@@ -48,10 +50,12 @@ is refreshed lazily per tree and GEDCOM snapshot and invalidated by changes to
 place data, assertions, or settings.
 
 `home_ranges` groups dated, spatially precise places into approximate centers
-and radii. `migrations` reports dated jumps whose centers are more than 150 km
-apart after accounting for both ranges' uncertainty. `neighbourhoods` groups
-overlapping ranges into geographically connected sets within the requested
-period and gives surnames, kin components, and search keys for friends,
+and radii. Travel, military, probate, and burial events do not define a home
+range when residential evidence is available. `migrations` reports dated jumps
+whose centers are more than 150 km apart after accounting for uncertainty.
+`neighbourhoods` allows nearby observations from different years to overlap;
+it groups geographically connected sets within the requested period and gives
+surnames, kin components, and search keys for friends,
 associates, and neighbours (FAN). You can also request it as the opt-in
 `geo_neighbourhood` kind in `graph_clusters`.
 
@@ -59,7 +63,11 @@ associates, and neighbours (FAN). You can also request it as the opt-in
 record density, and presence confidence. The score measures where it makes
 sense to look, not whether a record exists. `coverage_report` counts distinct
 person-years and people covered by each source, excluding uncertain hierarchy
-matches and undated presences. No remote search is performed by either function.
+matches and undated presences. No remote search is performed by either
+function. When planning a remote search, the queue uses a relative's inferred
+place only if that relative is public, and omits the site name. A public
+person without an eligible place can still get
+name-only plans for sources with worldwide coverage.
 
 ## Install the offline gazetteer
 

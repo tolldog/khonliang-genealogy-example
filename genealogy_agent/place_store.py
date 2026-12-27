@@ -2,10 +2,12 @@
 
 import json
 import sqlite3
+from collections import OrderedDict
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 from .gazetteer import DB_NAME, Gazetteer
 from .places import StoredPlace, place_with_hints, precision
@@ -107,24 +109,61 @@ def gazetteer_version(path):
     try:
         stat = path.stat()
     except FileNotFoundError:
-        return "offline"
-    return f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+        return "v3:offline"
+    return f"v3:{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+class PlaceCache:
+    """Bounded cache of committed results, scoped to gazetteer and county history versions."""
+
+    def __init__(self, size=8192):
+        self._size = size
+        self._entries = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, key):
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+            return None
+
+    def update(self, prefix, entries):
+        with self._lock:
+            for key, value in entries.items():
+                scoped = prefix, key
+                self._entries[scoped] = value
+                self._entries.move_to_end(scoped)
+            while len(self._entries) > self._size:
+                self._entries.popitem(last=False)
 
 
 class PlaceIngestion(ExitStack):
     """Amortize cache, historical alias, and gazetteer lookup over one transaction."""
 
-    def __init__(self, db, path, version=None):
+    def __init__(self, db, path, version=None, *, shared=None):
         super().__init__()
         self.db = db
         self.path = path
         self.version = gazetteer_version(path) if version is None else version
         self.gazetteer = None
         self.cache = {}
+        self.requests = {}
         self.historical = None
+        self.shared = shared
+        self.generation = None
+        if shared is not None:
+            row = db.execute("SELECT revision FROM place_revisions WHERE tree='*'").fetchone()
+            self.generation = self.version, row[0] if row is not None else 0
 
     def normalize_place(self, raw, *, hint_country=None, hint_state=None, year=None):
-        raw = raw.strip()
+        request = raw.strip(), hint_country, hint_state, year
+        if request not in self.requests:
+            result = self.shared.get((self.generation, request)) if self.shared else None
+            self.requests[request] = result if result is not None else self._normalize(*request)
+        return self.requests[request]
+
+    def _normalize(self, raw, hint_country, hint_state, year):
         key = place_with_hints(raw, hint_country, hint_state)
         if not key.parts:
             return StoredPlace(raw=raw)
@@ -159,17 +198,25 @@ class PlaceIngestion(ExitStack):
                                 admin2=key.admin2 or resolved.admin2)
             fields = (canonical.country, canonical.admin1, canonical.admin2, canonical.locality)
             coords = resolved.lat, resolved.lon, resolved.radius_km, resolved.coord_basis
-            place_id = self.db.execute("""
+            cursor = self.db.execute("""
                 INSERT INTO places (raw,parse_key,gazetteer_version,normalized,country,admin1,
                     admin2,locality,extra,precision,geonames_id,lat,lon,radius_km,coord_basis,
                     match_confidence,candidates,resolved_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(raw,parse_key,gazetteer_version) DO NOTHING
             """, (*identity, self.version, canonical.normalized, *fields, canonical.extra,
                   precision(key), resolved.geonames_id, *coords, resolved.match_confidence,
                   json.dumps([asdict(candidate) for candidate in resolved.candidates]),
-                  datetime.now(timezone.utc).isoformat())).lastrowid
-            result = StoredPlace(place_id, *fields, precision(key), *coords[:3],
-                                 resolved.match_confidence, coords[3], raw, canonical.normalized)
+                  datetime.now(timezone.utc).isoformat()))
+            if cursor.rowcount:
+                result = StoredPlace(
+                    cursor.lastrowid, *fields, precision(key), *coords[:3],
+                    resolved.match_confidence, coords[3], raw, canonical.normalized,
+                )
+            else:
+                result = StoredPlace.from_row(self.db.execute("""
+                    SELECT * FROM places WHERE (raw,parse_key,gazetteer_version) = (?,?,?)
+                """, (*identity, self.version)).fetchone())
         self.cache[identity] = result
         return result
 

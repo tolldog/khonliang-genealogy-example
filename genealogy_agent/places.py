@@ -279,13 +279,12 @@ def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def place_proximity(a: StoredPlace, b: StoredPlace, *, years_apart=0) -> float:
     """Coarse/undocumented comparisons are neutral; distance discounts uncertainty."""
-    if a.precision not in ("city", "county") or b.precision not in ("city", "county"):
+    if (a.precision not in ("city", "county") or b.precision not in ("city", "county")
+            or "state centroid" in (a.coord_basis, b.coord_basis)):
         return 0.5
     if a.lat is not None and b.lat is not None:
         gap = max(0.0, distance_km(a.lat, a.lon, b.lat, b.lon) - a.radius_km - b.radius_km)
         score = exp(-max(0, gap - 15) / (90 + max(0, years_apart) * 4))
-        if "state centroid" in (a.coord_basis, b.coord_basis):
-            return 0.5 + (score - 0.5) * 0.5
         return score
     if a.country and b.country and a.country != b.country:
         return 0.0
@@ -297,8 +296,6 @@ def place_proximity(a: StoredPlace, b: StoredPlace, *, years_apart=0) -> float:
         return 1.0
     if a.admin2 and a.admin2 == b.admin2:
         return 0.9
-    if a.admin1 and a.admin1 == b.admin1:
-        return 0.7
     return 0.5
 
 

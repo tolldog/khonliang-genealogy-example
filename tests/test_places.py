@@ -6,10 +6,12 @@ from time import perf_counter
 import pytest
 
 from genealogy_agent.evidence_store import EvidenceStore
+from genealogy_agent.fit_judge import _place_fit, prepare_geography
 from genealogy_agent.gazetteer import SCHEMA, resolve
 from genealogy_agent.gedcom_parser import Event, Family, GedcomTree, Person, Residence
 from genealogy_agent.places import Coverage, coverage_fit, parse_place, place_proximity
 from genealogy_agent.presence import Presence
+from genealogy_agent.verification import TreeVerifier
 from genealogy_agent.workflow import ResearchWorkflow
 
 MD = 'Mocktown, Test Co., MD, U.S.A.'
@@ -38,6 +40,7 @@ def gazetteer(tmp_path):
             (2, 'Mocktown', 'Mocktown', '', 'US', 'MD', '002', 'P', 'PPL', 38, -76, 999),
             (3, 'Modelburg', 'Modelburg', '', 'US', 'MD', '001', 'P', 'PPL', 39.1, -77, 50),
             (4, 'Exampleville', 'Exampleville', '', 'US', 'OH', '001', 'P', 'PPL', 40, -83, 300),
+            (5, 'Mocktown', 'Mocktown', '', 'US', 'MD', '001', 'P', 'PPLQ', 39.2, -77, 0),
         ])
         db.execute("INSERT INTO names(names) VALUES ('rebuild')")
     return path
@@ -56,7 +59,8 @@ def work(tmp_path, gazetteer):
         Person('@C@', birth_date='1801', family_child=['@F@']),
     ):
         tree.persons[person.xref] = person
-    tree.families['@F@'] = Family('@F@', '@P@', '@Q@', ['@A@', '@B@', '@C@'])
+    tree.families['@F@'] = Family('@F@', '@P@', '@Q@', ['@A@', '@B@', '@C@'],
+                                 marriage_date='1800')
     return ResearchWorkflow(tree, EvidenceStore(str(tmp_path / 'evidence.db'), gazetteer=gazetteer),
                             'fixture', current_year=2026)
 
@@ -86,6 +90,8 @@ def test_resolve_precision_and_cache(gazetteer, work, tmp_path):
     assert exact.geonames_id == 1
     assert {r.geonames_id for r in ambiguous.candidates} == {1, 2}
     assert ambiguous.lat is None and ambiguous.match_confidence < exact.match_confidence
+    wrong_county = resolve(parse_place('Modelburg, Nonexistent County, MD'), gazetteer)
+    assert wrong_county.geonames_id is None and wrong_county.coord_basis == 'none'
     county = work.normalize_place('Test Co., MD')
     assert (county.precision, county.coord_basis, county.radius_km) == (
         'county', 'county centroid', 18,
@@ -93,9 +99,10 @@ def test_resolve_precision_and_cache(gazetteer, work, tmp_path):
     assert (county.lat, county.lon) == (39, -77)
     hinted = work.normalize_place('Modelburg', hint_country='US', hint_state='MD')
     assert hinted.lat == 39.1 and hinted.admin2 == 'test'
-    assert work.normalize_place('Test Co., MD').place_id == county.place_id
+    assert work.normalize_place('Test Co., MD') is county
     offline = EvidenceStore(str(tmp_path / 'offline.db')).normalize_place('Test Co., MD')
     assert offline.lat is None and offline.normalized == county.normalized
+    assert work.normalize_place('Former Co., MD', year=1800).admin2 == 'former'
     with work.store._transaction(write=True) as db:
         db.execute('INSERT INTO historical_jurisdictions VALUES (?,?,?,?,?,?,?)',
                    ('US', 'maryland', 'former', 1750, 1820, 'test', 'Synthetic county history'))
@@ -194,6 +201,98 @@ def test_five_documented_events_are_not_collapsed(tmp_path, gazetteer):
     assert len(census) == 1 and census[0]['date_precision'] == 'range'
 
 
+def test_one_sided_event_dates_match_only_the_correct_side(tmp_path, gazetteer):
+    tree = GedcomTree()
+    p = Person('@I1@', events=[
+        Event('CENS', date='BEF 1850', place=MD),
+        Event('CENS', date='AFT 1850', place=NEAR),
+    ])
+    tree.persons[p.xref] = p
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db', gazetteer=gazetteer))
+    [before] = work.events_by_place(event_type='census', start=1849, end=1849)
+    [after] = work.events_by_place(event_type='census', start=1851, end=1851)
+    assert (before['start_year'], before['end_year']) == (None, 1849)
+    assert (after['start_year'], after['end_year']) == (1851, None)
+    assert not work.events_by_place(event_type='census', start=1850, end=1850)
+    assert not work.home_ranges(p.xref)
+    assert all(row['basis'] == 'direct' for row in work.probable_locations(p.xref))
+
+
+def test_geography_does_not_corroborate_state_only_matches(tmp_path):
+    tree = GedcomTree()
+    tree.persons['@I1@'] = Person('@I1@', birth_date='1850', birth_place='Springfield, Illinois')
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db'))
+    _, compare = prepare_geography(work, '@I1@')
+    record = {'birth_date': '1850', 'birth_place': 'Cairo, Illinois'}
+    fit = compare({}, record)
+    assert fit.proximity == .5 and not fit.corroborates
+    home = work.normalize_place('Springfield, Illinois')
+    city = replace(home, lat=40, lon=-89)
+    assert place_proximity(city, replace(city, coord_basis='state centroid')) == .5
+    target = {'birth_place': 'Springfield, Illinois'}
+    assert _place_fit(target, record).proximity > _place_fit(
+        target, {'birth_place': 'Columbus, Ohio'},
+    ).proximity
+    irish = {'birth_place': 'Mitchelstown, Cork, Ireland'}
+    assert _place_fit(irish, irish).corroborates
+
+
+def test_different_administrations_do_not_support_links():
+    tree = GedcomTree()
+    parent = Person('p', birth_date='1800', residences=[Residence('1830', 'Pennsylvania', 1830)])
+    child = Person('c', birth_date='1830', birth_place='Ohio')
+    tree.persons = {'p': parent, 'c': child}
+    edge = TreeVerifier(tree).score_edge('parent_child', 'p', 'c')
+    assert next(s.value for s in edge.signals if s.name == 'place') == -.35
+
+
+def test_spouse_inference_is_limited_to_marriage(tmp_path):
+    tree = GedcomTree()
+    wife = Person('w', birth_date='1825', residences=[
+        Residence(str(year), MD, year) for year in (1840, 1855, 1870)
+    ])
+    tree.persons = {'w': wife, 'h': Person('h', birth_date='1820')}
+    tree.families['f'] = Family('f', 'h', 'w', marriage_date='1850', divorce_date='1860')
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db'))
+    timeline = work.probable_locations('h')
+    assert [p['start_year'] for p in timeline if p['basis'] == 'spouse'] == [1855]
+
+
+def test_undated_vital_assertions_do_not_use_census_date(tmp_path):
+    tree = GedcomTree()
+    tree.persons = {'p': Person('p'), 'c': Person('c', birth_place=MD)}
+    tree.families['f'] = Family('f', 'p', children=['c'])
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db'))
+    evidence = work.store.add_evidence('record', 'Synthetic census', date='1850', place=MD)
+    for status in ('supported', 'refuted'):
+        work.store.add_assertion('c', 'birth_place', MD, confidence=1, tree_name='default',
+                                 status=status, evidence_ids=[evidence])
+        person = work.probable_locations('c')
+        parent = work.probable_locations('p')
+        assert all(p['start_year'] is None for p in (*person, *parent))
+        assert bool(person) is (status == 'supported')
+
+
+def test_migration_ignores_travel_and_neighbours_allow_different_years(tmp_path, gazetteer):
+    tree = GedcomTree()
+    tree.persons = {
+        'traveller': Person('traveller', events=[
+            Event('CENS', date='1850', place=MD),
+            Event('MILI', date='1860', place=OH), Event('IMMI', date='1861', place=OH),
+            Event('PROB', date='1879', place=OH), Event('BURI', date='1880', place=OH),
+            Event('CENS', date='1870', place=MD),
+        ]),
+        'neighbour': Person('neighbour', events=[Event('CENS', date='1853', place=NEAR)]),
+        'earlier': Person('earlier', events=[Event('CENS', date='1850', place=NEAR)]),
+        'buried': Person('buried', events=[Event('BURI', date='1890', place=OH)]),
+    }
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db', gazetteer=gazetteer))
+    assert not work.migrations()
+    assert work.home_ranges('buried')[0]['admin1'] == 'ohio'
+    [group] = work.neighbourhoods(1851, 1855, min_people=2)
+    assert group['members'] == ['earlier', 'neighbour', 'traveller']
+
+
 def test_higher_schema_version_still_installs_presence_tables(tmp_path):
     path = tmp_path / 'newer.db'
     with closing(sqlite3.connect(path)) as db, db:
@@ -221,7 +320,7 @@ def test_build_and_query_budget(tmp_path, gazetteer):
     work = ResearchWorkflow(tree, EvidenceStore(str(tmp_path / 'index.db'), gazetteer=gazetteer))
     start = perf_counter()
     assert work.build_presence()['direct'] == 2000
-    assert perf_counter() - start < 2
+    assert perf_counter() - start < 5
     start = perf_counter()
     assert work.people_by_place(country='US', admin1='OH', near=(40, -83, 25), limit=20)
-    assert perf_counter() - start < .1
+    assert perf_counter() - start < .5

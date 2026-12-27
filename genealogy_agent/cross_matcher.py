@@ -14,6 +14,7 @@ Scoring weights:
 
 import re
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -101,22 +102,23 @@ class CrossMatcher:
                     surname_index_b[key].add(person.xref)
 
         candidates: List[MatchCandidate] = []
-        for person_a in ta.persons.values():
-            a_variants = aliases_a.get(person_a.xref, ())
-            xrefs = {xref for surname in (person_a.surname, *a_variants)
-                     for key in surname_keys(surname) for xref in surname_index_b.get(key, ())}
-            for xref in sorted(xrefs):
-                person_b = tb.persons[xref]
-                b_variants = aliases_b.get(xref, ())
-                if surname_match(person_a.surname, person_b.surname,
-                                 a_variants=a_variants, b_variants=b_variants).score < .7:
-                    continue
-                match = self.score_pair(
-                    person_a, person_b, ta, tb, tree_a, tree_b,
-                    name_variants=(a_variants, b_variants),
-                )
-                if match.score >= min_score:
-                    candidates.append(match)
+        with self._place_session() as normalize_place:
+            for person_a in ta.persons.values():
+                a_variants = aliases_a.get(person_a.xref, ())
+                xrefs = {xref for surname in (person_a.surname, *a_variants)
+                         for key in surname_keys(surname) for xref in surname_index_b.get(key, ())}
+                for xref in sorted(xrefs):
+                    person_b = tb.persons[xref]
+                    b_variants = aliases_b.get(xref, ())
+                    if surname_match(person_a.surname, person_b.surname,
+                                     a_variants=a_variants, b_variants=b_variants).score < .7:
+                        continue
+                    match = self.score_pair(
+                        person_a, person_b, ta, tb, tree_a, tree_b,
+                        name_variants=(a_variants, b_variants), normalize_place=normalize_place,
+                    )
+                    if match.score >= min_score:
+                        candidates.append(match)
 
         # Sort by score descending
         candidates.sort(key=lambda m: -m.score)
@@ -145,7 +147,7 @@ class CrossMatcher:
         self,
         a: Person, b: Person,
         tree_a: GedcomTree, tree_b: GedcomTree,
-        name_a: str, name_b: str, *, name_variants=None,
+        name_a: str, name_b: str, *, name_variants=None, normalize_place=None,
     ) -> MatchCandidate:
         """Score a pair of persons across all dimensions."""
         if name_variants is None:
@@ -154,7 +156,7 @@ class CrossMatcher:
         ns = name_match(a.given_name, a.surname, b.given_name, b.surname, a_sex=a.sex, b_sex=b.sex,
                         a_variants=name_variants[0], b_variants=name_variants[1]).score
         ds = self._date_score(a, b)
-        ps = self._place_score(a, b)
+        ps = self._place_score(a, b, normalize_place)
         fs = self._family_score(a, b, tree_a, tree_b)
         conflicts = self._detect_conflicts(a, b)
 
@@ -197,10 +199,16 @@ class CrossMatcher:
             return 0.7
         return max(0.0, 1.0 - diff * 0.1)
 
-    def _place_score(self, a: Person, b: Person) -> float:
-        normalize = self._evidence_store.normalize_place if self._evidence_store else text_place
-        return place_similarity((a.birth_place, a.death_place), (b.birth_place, b.death_place),
-                                normalize)
+    def _place_session(self):
+        return self._evidence_store.place_session() if self._evidence_store else nullcontext(
+            text_place)
+
+    def _place_score(self, a: Person, b: Person, normalize=None) -> float:
+        left, right = (a.birth_place, a.death_place), (b.birth_place, b.death_place)
+        if normalize is not None:
+            return place_similarity(left, right, normalize)
+        with self._place_session() as normalize:
+            return place_similarity(left, right, normalize)
 
     def _family_score(
         self, a: Person, b: Person,

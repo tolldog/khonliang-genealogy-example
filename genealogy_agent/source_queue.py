@@ -7,7 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date
-from functools import cached_property
+from functools import cache, cached_property
 
 from .external.connectors import connectors
 from .external.http import RateLimited, RetryableRequestError
@@ -82,9 +82,9 @@ class SourceQueue:
         if not (birth or death) or classify(person, self.workflow.tree, today=today) != 'public':
             return []  # Never send private subjects, or search with no usable date window.
         variants = _name_variants(person, lambda: self._recorded_surnames.get(person.xref, ()))
-        events = [Presence.from_row(row) for row in self.workflow.probable_locations(person.xref)]
+        events = self._search_presences(person.xref, today)
         coverages = {name: self.sources[name].coverage for name in selected}
-        fits = {name for name, _, _ in rank_sources(events, coverages)}
+        fits = {name for name, _, _ in rank_sources(events, coverages)} if events else set(selected)
         jobs = []
         for source in selected:
             connector = self.sources[source]
@@ -95,25 +95,39 @@ class SourceQueue:
                     continue
                 grouped = {}
                 entries = tuple(c for c in coverages[source] if kind in c.record_types)
-                for presence in events:
-                    if kind == 'grave' and presence.event_type not in {'death', 'burial'}:
+                wide = kind in {'newspaper', 'book', 'book_text', 'catalog', 'military', 'census'}
+                for presence in events or (None,):
+                    if kind == 'grave' and (
+                        presence is None or presence.event_type not in {'death', 'burial'}
+                    ):
                         continue
-                    wide = kind in {'newspaper', 'book', 'book_text', 'catalog',
-                                    'military', 'census'}
-                    year = presence.start_year or presence.end_year or birth or death
+                    year = (presence.start_year if presence else None) or birth or death
                     if wide:
                         start = birth or year - 75
                         end = death + 5 if death else year + 95
                     else:
                         start = year - 5
-                        end = (presence.end_year or year) + 5
+                        end = ((presence.end_year or year) if presence else year) + 5
+                    if presence is None:
+                        for entry in entries:
+                            if entry.country == '*' and entry.density:
+                                lo = max(start, entry.start_year or start)
+                                hi = min(end, entry.end_year or end)
+                                if lo <= hi:
+                                    grouped['', '', lo, hi] = None
+                        continue
                     window = replace(presence, start_year=start, end_year=end)
                     for entry in entries:
                         if not entry.density or not coverage_overlap(entry, presence):
                             continue
                         if overlap := coverage_overlap(entry, window):
                             lo, hi, _ = overlap
-                            grouped[presence.place.raw, presence.place.country, lo, hi] = None
+                            place = presence.place
+                            label = place.raw if presence.basis == 'direct' else ', '.join(
+                                p for p in (place.locality, place.admin2, place.admin1,
+                                            place.country) if p
+                            )
+                            grouped[label, place.country, lo, hi] = None
                 for place, country, start, end in grouped:
                     query = dict(names=[person.full_name], variants=variants, place=place,
                                  country=country, year_from=start, year_to=end, record_type=kind)
@@ -126,6 +140,27 @@ class SourceQueue:
                         jobs.extend(base | {'query': query | {'variant': variant}}
                                     for variant in variants)
         return jobs
+
+    def _search_presences(self, xref, today):
+        tree = self.workflow.tree
+
+        @cache
+        def public(ref):
+            relative = tree.persons.get(ref)
+            return relative is not None and classify(relative, tree, today=today) == 'public'
+
+        result = []
+        for row in self.workflow.probable_locations(xref):
+            if not row['country']:
+                continue
+            if row['basis'] != 'direct':
+                # Interpolation and migration windows do not identify all contributors.
+                if row['basis'] not in {'relative', 'child_birth', 'spouse', 'parent', 'sibling'}:
+                    continue
+                if not all(public(ref) for ref in row['source_ref'].split(',')):
+                    continue
+            result.append(Presence.from_row(row))
+        return result
 
     def enqueue(self, person_xref='', *, task_id=0, sources=None, kinds=None, limit=25):
         if not (person_xref or task_id):
@@ -245,8 +280,9 @@ class SourceWorker:
             return True
         try:
             hits = connector.search(query)
-            records = [(hit, connector.normalize(hit, normalize_place=self.store.normalize_place))
-                       for hit in hits]
+            with self.store.place_session() as normalize:
+                records = [(hit, connector.normalize(hit, normalize_place=normalize))
+                           for hit in hits]
         except RateLimited as exc:
             self._retry(connector, search, 'Provider rate limited the search.',
                         retry_after=exc.retry_after)

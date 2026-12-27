@@ -206,7 +206,7 @@ def _places(data):
             continue
         key = parse_place(raw)
         # A locality without any jurisdiction may have many unrelated namesakes.
-        local = set(filter(None, (key.locality, key.admin2))) if key.admin1 else set()
+        local = set(filter(None, (key.locality, key.admin2))) if key.admin1 or key.admin2 else set()
         yield key.country, key.admin1, local
 
 
@@ -310,7 +310,7 @@ def _place_fit(target, data):
             if overlap := local & other_local:
                 return Geography(1, home_place=", ".join(sorted(overlap)), corroborates=True)
             neutral |= not local or not other_local or bool(state and state == other_state)
-    return Geography(0.5 if neutral else 0.6)
+    return Geography(0.5 if neutral else 0.35)
 
 
 def prepare_geography(workflow, xref, *, places_api=None):
@@ -369,6 +369,7 @@ def prepare_geography(workflow, xref, *, places_api=None):
                 # No hard conflict for extrapolated, unresolved, or approximate presences.
                 far = bool(active and len(options) == len(active) and distance > 300
                            and candidate.precision in LOCAL_PRECISIONS
+                           and getattr(candidate, "coord_basis", None) != "state centroid"
                            and _date_bounds(record.get(date_field)))
         if not (home_label := label(selected)):
             return _place_fit(target, record)

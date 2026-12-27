@@ -6,6 +6,8 @@ build/
 .venv/
 venv/
 *.db
+*.sqlite
+gazetteer/
 data/
 model_profiles.yaml
 .env

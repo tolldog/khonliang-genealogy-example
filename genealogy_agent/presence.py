@@ -83,7 +83,15 @@ def _date_parts(raw, fallback=None):
     if not years:
         return fallback, fallback, "", ""
     year = years[0]
-    if raw.startswith(("BET ", "FROM ", "BEF ", "AFT ", "TO ")):
+    if raw.startswith("BEF "):
+        return None, year - 1, "range", ""
+    if raw.startswith("AFT "):
+        return year + 1, None, "range", ""
+    if raw.startswith("TO "):
+        return None, year, "range", ""
+    if raw.startswith("FROM ") and len(years) == 1:
+        return year, None, "range", ""
+    if raw.startswith(("BET ", "FROM ")):
         return min(years), max(years), "range", ""
     if raw.startswith(("ABT ", "CAL ", "EST ", "CIR ", "CA ")):
         return year, year, "about", ""
@@ -169,12 +177,13 @@ def _direct(tree, normalize, overrides, settings):
         for i, (tag, raw, when, fallback, note, kind) in enumerate(_events(person)):
             dates = _date_parts(when, fallback)
             site = place_site(raw, note)
-            add(xref, tag, normalize(raw, year=dates[0]), dates, f'gedcom:{tag}:{i}',
-                site, kind)
+            year = dates[0] if dates[1] is not None else None
+            add(xref, tag, normalize(raw, year=year), dates, f'gedcom:{tag}:{i}', site, kind)
     for family in tree.families.values():
         if family.marriage_place:
             dates = _date_parts(family.marriage_date)
-            place = normalize(family.marriage_place, year=dates[0])
+            year = dates[0] if dates[1] is not None else None
+            place = normalize(family.marriage_place, year=year)
             for xref in (family.husband, family.wife):
                 if xref in tree.persons:
                     add(xref, 'MARR', place, dates, f'gedcom:MARR:{family.xref}',
@@ -188,7 +197,8 @@ def _direct(tree, normalize, overrides, settings):
 def _relative(persons, families, direct, settings):
     result = defaultdict(list)
     relatives = defaultdict(dict)
-    years = {xref: (p.birth_year, p.death_year) for xref, p in persons.items()}
+    years = {xref: (_date_parts(p.birth_date)[0], _date_parts(p.death_date)[1])
+             for xref, p in persons.items()}
 
     def add(xref, place, start, end, basis, source):
         born, died = years[xref]
@@ -215,26 +225,36 @@ def _relative(persons, families, direct, settings):
         members = (*parents, *children)
         for xref in members:
             relatives[xref].update(dict.fromkeys(member for member in members if member != xref))
-        if len(parents) == 2:
+        marriage = parse_year(family.marriage_date)
+        if len(parents) == 2 and marriage is not None:
+            until = min((year for year in (parse_year(family.divorce_date),
+                                           years[parents[0]][1], years[parents[1]][1])
+                         if year is not None), default=None)
             for xref, spouse in (parents, parents[::-1]):
                 for p in direct.get(spouse, ()):
-                    if p.source_ref.startswith(('gedcom:RESI', 'gedcom:CENS', 'gedcom:MARR',
-                                                 'assertion:RESI')):
-                        add(xref, p.place, p.start_year, p.end_year, 'spouse', spouse)
+                    if (p.event_type not in {'residence', 'census'} or p.start_year is None
+                            or p.end_year is None):
+                        continue
+                    start = max(p.start_year, marriage)
+                    end = min(p.end_year, until) if until is not None else p.end_year
+                    if start <= end:
+                        add(xref, p.place, start, end, 'spouse', spouse)
         sibling_groups = defaultdict(list)
         for child in children:
             for p in births.get(child, ()):
-                start = (p.start_year - settings.child_prior_years
-                         if p.start_year is not None else None)
+                bounded = p.start_year is not None and p.end_year is not None
+                start = p.start_year - settings.child_prior_years if bounded else None
                 for parent in parents:
-                    add(parent, p.place, start, p.end_year, 'child_birth', child)
-                if p.start_year is not None:
+                    add(parent, p.place, start, p.end_year if bounded else None,
+                        'child_birth', child)
+                if bounded:
                     sibling_groups[_place_path(p.place)].append(p)
             born = years[child][0]
             if born is None:
                 continue
             for parent in parents:
-                candidates = (p for p in direct.get(parent, ()) if p.start_year is not None)
+                candidates = (p for p in direct.get(parent, ()) if p.start_year is not None
+                              and p.end_year is not None)
                 nearest = min(candidates, key=lambda p: (abs(p.start_year - born), -p.confidence),
                               default=None)
                 if (nearest is not None and abs(nearest.start_year - born)
@@ -258,13 +278,14 @@ def _relative(persons, families, direct, settings):
         born, died = years[xref]
         dated = (p for relative in kin for p in direct.get(relative, ()))
         closest = min(dated, key=lambda p: (
-            p.start_year is None,
+            p.start_year is None or p.end_year is None,
             abs(p.start_year - (born or p.start_year)) if p.start_year is not None else 0,
             -p.confidence, p.xref,
         ), default=None)
         if closest:
             year = closest.start_year
-            if year is not None and not (born and year < born or died and year > died):
+            if (year is not None and closest.end_year is not None
+                    and not (born and year < born or died and year > died)):
                 add(xref, closest.place, year, year, 'relative', closest.xref)
             else:
                 # A relative's location is a search lead, not a claim about the year.
@@ -273,7 +294,8 @@ def _relative(persons, families, direct, settings):
 
 
 def _gaps(person, known, normalize, settings):
-    dated = sorted((p for p in known if p.start_year is not None), key=lambda p: (
+    dated = sorted((p for p in known if p.start_year is not None and p.end_year is not None),
+                   key=lambda p: (
         p.start_year, -p.confidence, -p.end_year, p.place.normalized, p.source_ref))
     if not dated:
         return
@@ -300,12 +322,13 @@ def _gaps(person, known, normalize, settings):
                            f'{left.start_year}:{right.start_year}')
     first, last = anchors[0], anchors[-1]
     span = settings.extrapolation_years
+    born, died = _date_parts(person.birth_date)[0], _date_parts(person.death_date)[1]
     for presence, start, end in (
         (first, first.start_year - span, first.start_year - 1),
         (last, last.end_year + 1, last.end_year + span),
     ):
-        start = max(start, person.birth_year) if person.birth_year else start
-        end = min(end, person.death_year) if person.death_year else end
+        start = max(start, born) if born is not None else start
+        end = min(end, died) if died is not None else end
         if start <= end:
             yield Presence(xref, presence.place, start, end, 'extrapolated',
                            settings.extrapolated, presence.source_ref)
@@ -324,10 +347,10 @@ def _overrides(db, tree_name, persons, places):
         if xref not in persons or not parse_place(raw).parts:
             continue
         tag = {'birth_place': 'BIRT', 'death_place': 'DEAT', 'residence': 'RESI'}[predicate]
-        if tag == 'BIRT':
-            year = persons[xref].birth_year or parse_year(row['date'] or '')
-        elif tag == 'DEAT':
-            year = persons[xref].death_year or parse_year(row['date'] or '')
+        if tag in ('BIRT', 'DEAT'):
+            raw_date = persons[xref].birth_date if tag == 'BIRT' else persons[xref].death_date
+            start, end, _, _ = _date_parts(raw_date)
+            year = start if end is not None else None
         else:
             year = parse_year(row['date'] or '')
         place = places.attach('assertion', row['id'], raw, year=year)
@@ -358,7 +381,7 @@ class PresenceIndex:
             revisions = [tuple(row) for row in db.execute("""
                 SELECT * FROM place_revisions WHERE tree IN (?, '', '*') ORDER BY tree
             """, self.scope[:1])]
-            identity = json.dumps((1, self.settings_id, self.current_year, version, revisions))
+            identity = json.dumps((3, self.settings_id, self.current_year, version, revisions))
             row = db.execute("""
                 SELECT coverage FROM presence_builds
                 WHERE (tree,snapshot_hash,input_version) = (?,?,?)

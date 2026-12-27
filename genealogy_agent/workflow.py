@@ -147,7 +147,7 @@ class ResearchWorkflow:
     def _verifier(self) -> TreeVerifier:
         return TreeVerifier(
             self.tree, self.planner.current_year, self.store.verification_overlay(self.tree_name),
-            normalize_place=self.store.normalize_place,
+            place_session=self.store.place_session,
         )
 
     def _confidence(
@@ -323,7 +323,8 @@ class ResearchWorkflow:
         return place_queries.timeline(self._presence, self._person_ref(xref).xref)
 
     def nearest_presence(self, xref, year):
-        return min((p for p in self.probable_locations(xref) if p["start_year"] is not None),
+        return min((p for p in self.probable_locations(xref)
+                    if p["start_year"] is not None and p["end_year"] is not None),
                    key=lambda p: (max(p["start_year"] - year, year - p["end_year"], 0),
                                   -p["confidence"]), default=None)
 
