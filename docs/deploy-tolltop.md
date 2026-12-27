@@ -6,7 +6,7 @@ same user. Neither process writes to Ancestry, the master tree.
 
 | Path on tolltop-ai | Purpose |
 | --- | --- |
-| `/opt/khonliang/src/khonliang-genealogy-example` | Code mirror; no personal data |
+| `/opt/khonliang/src/khonliang-genealogy-example` | Git clone of `origin`, detached at the deployed `main` commit; no personal data |
 | `/opt/khonliang/agents/genealogy/.venv` | Shared Python environment |
 | `/opt/khonliang/agents/genealogy/config.yaml` | Host config, seeded once |
 | `/opt/khonliang/agents/genealogy/data/snapshots/current.ged` | Symlink to the active GEDCOM |
@@ -14,9 +14,33 @@ same user. Neither process writes to Ancestry, the master tree.
 | `/opt/khonliang/agents/genealogy/data/cache` | External lookup cache |
 | `/opt/khonliang/backups/genealogy` | Private SQLite backups |
 
-## First install and updates
+## Code updates (git mode)
 
-From the laptop's engine worktree, using non-interactive SSH and sudo access:
+Production deploys merged `main` with `khonliang-deploy`, run on `tolltop-ai`
+as `ttoll` (its GitHub key is lent to `khonliang` through an ephemeral
+ssh-agent). Back up the overlay first, then:
+
+```sh
+cd ~/dev/khonliang-deploy
+m=/opt/khonliang/src/khonliang-genealogy-example/deploy/genealogy.deploy.yaml
+PYTHONPATH=src python3 -m khonliang_deploy --manifest "$m" --dry-run
+PYTHONPATH=src python3 -m khonliang_deploy --manifest "$m"
+```
+
+It fetches `origin main`, checks out the commit detached, reinstalls the
+package without dependencies, smoke-tests the imports, and restarts
+`genealogy-primary` on the bus. Use `--ref <sha>` to deploy or roll back to a
+specific commit. Don't pass `--sync-deps` (see the dependency note below).
+Reconnect laptop SSH MCP sessions afterwards; the bus restart does not restart
+them.
+
+## Host bootstrap
+
+`scripts/deploy-tolltop.sh` provisions a host: agent directories, venv,
+host-local libraries, config, and the first snapshot. When the source path is
+already a Git clone it skips mirroring and only re-provisions; before cutover
+it mirrors the laptop worktree. From the laptop's engine worktree, using
+non-interactive SSH and sudo access:
 
 ```sh
 bash -n scripts/deploy-tolltop.sh
@@ -24,8 +48,8 @@ bash scripts/deploy-tolltop.sh --dry-run --first-install
 bash scripts/deploy-tolltop.sh --first-install
 ```
 
-The script mirrors the current worktree, including uncommitted changes, without
-contacting GitHub. It installs host-local sibling libraries and pins MCP to
+Without a Git clone at the source path, the script mirrors the current
+worktree, including uncommitted changes, without contacting GitHub. It installs host-local sibling libraries and pins MCP to
 `>=1.26,<2`. It seeds `config.yaml` from `deploy/config.tolltop.yaml` only if
 absent. `--first-install` copies `/home/ttoll/genealogy/data/Toll Family Tree.ged`
 to `data/snapshots/initial.ged` if needed, without modifying the original or
@@ -36,34 +60,16 @@ new install. A healthy registration from the new process is printed before the
 script exits. Reconnect the laptop MCP client and run `tree_summary` on both
 interfaces. Use `snapshot_register` to record the active export in the overlay.
 
-For worktree updates, back up the overlay first, then run:
+### Converting a mirror to a Git clone
 
-```sh
-bash scripts/deploy-tolltop.sh --dry-run
-bash scripts/deploy-tolltop.sh
-```
+Back up the overlay, clone the SSH origin as `ttoll` into a temporary
+directory, move the mirror to `/opt/khonliang/backups/genealogy/`, move the
+clone to the source path, and `chown -R khonliang:khonliang` it. Agent data,
+config, and venv paths don't change. Then run `khonliang-deploy` as above.
 
-Close and reconnect any existing SSH MCP sessions after an update; the bus
-restart does not restart those sessions.
+### Dependencies
 
-### After the feature is merged to main
-
-The current `deploy/genealogy.deploy.yaml` is for the local mirror. To switch to
-Git deployments, take a backup, close MCP sessions and stop the agent. On
-`tolltop-ai`, clone the engine's SSH origin at `main` into a fresh sibling
-directory as `khonliang` using the fleet's normal GitHub authentication. Move the
-mirror aside and rename the clone to the manifest's `source` path. Keep the
-mirror until the clone's deployment is verified. Do not change the agent data,
-config, or venv paths. Copy the manifest to a host-local `deploy.yaml` in the
-clone; set `source_mode: git` and leave `ref: main`:
-
-```sh
-khonliang-deploy --manifest /opt/khonliang/src/khonliang-genealogy-example/deploy.yaml --dry-run
-khonliang-deploy --manifest /opt/khonliang/src/khonliang-genealogy-example/deploy.yaml
-```
-
-Do not use the laptop mirror script on the Git checkout after cutover. The
-manifest's `entrypoint` and `sibling_libs` are bootstrap metadata; regular
+The manifest's `entrypoint` and `sibling_libs` are bootstrap metadata; regular
 `khonliang-deploy` does not use `sibling_libs`. Preserve the local dependency
 installs in the existing venv: don't pass `--sync-deps`. The current engine
 package declares two Git URLs, so if `pyproject.toml` changes, generic deploy
@@ -127,9 +133,7 @@ GEDCOMs and database backups are private; do not put them in Git.
 - **Snapshot only:** Make a temporary relative symlink to the previous retained
   GEDCOM and replace `current.ged` with `mv -Tf` as in the import procedure.
   Reload the bus agent, reconnect SSH MCP, and check `tree_summary`.
-- **Code:** In mirror mode, run `scripts/deploy-tolltop.sh` from the last known
-  good laptop worktree. In Git mode use `khonliang-deploy --manifest ...
-  --ref <last-good-sha>`. If the automatic dependency sync would pull the Git URL
+- **Code:** Run `khonliang-deploy --manifest ... --ref <last-good-sha>`. If the automatic dependency sync would pull the Git URL
   dependencies, check out the known-good commit on the host clone as the source
   owner and reinstall manually with the existing host-local dependencies:
 
