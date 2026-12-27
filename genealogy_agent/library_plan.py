@@ -352,21 +352,8 @@ def _explicit_places(places):
 def discover_job(store, query, *, http):
     place = query["place"]
     candidates = discover(place, http=http)[: query["max_volumes_per_place"]]
-    existing = {
-        (v["source"], v["external_id"]): v
-        for v in store.volumes(
-            status="candidate",
-            state=place["state"],
-        )
-    }
     for row in candidates:
-        prior = existing.get((row["source"], row["external_id"]))
-        if prior and (bool(prior["county"]), prior["relevance"] or 0) > (
-            bool(row["county"]),
-            row["relevance"],
-        ):
-            continue
-        store.upsert_volume(expected_status="candidate", **row)
+        store.upsert_volume(expected_status="candidate", prefer_higher_relevance=True, **row)
 
 
 def plan_library(
@@ -411,7 +398,7 @@ def plan_library(
         explicit.update((_place_key(place), place) for place in priorities)
         priorities = list(explicit.values())
     store = workflow.library_store()
-    path = str(workflow.library_path())
+    path = str(store.path)
     jobs = [
         dict(
             tree=workflow.tree_name,
@@ -437,12 +424,19 @@ def plan_library(
         queued = workflow.store.enqueue_source_searches(jobs) if jobs else []
     keys = {_place_key(place) for place in priorities}
     keys.update((country, state, None) for country, state, _ in list(keys))
-    candidates = sorted((v for v in store.volumes() if _place_key(v) in keys), key=_rank)
-    matched = store.matched_volume_ids(workflow.tree_name)
+    candidates = sorted(
+        (v for v in store.volumes() if any(_place_key(place) in keys for place in v["places"])),
+        key=_rank,
+    )
+    pending = queue_pending_matches(workflow.store, store)
+    tree = workflow.tree_name
+    matched = store.matched_volume_ids(tree)
     match_jobs = [
-        _volume_job(workflow, path, volume, "library_match")
+        _volume_job(tree, path, volume, "library_match")
         for volume in candidates
-        if volume["status"] == "indexed" and volume["id"] not in matched
+        if volume["status"] == "indexed"
+        and volume["id"] not in matched
+        and (tree, volume["id"]) not in pending
     ]
     for volume in candidates:
         volume.pop("fingerprint")
@@ -450,13 +444,14 @@ def plan_library(
         "places": priorities,
         "queued_discoveries": queued,
         "existing_candidates": candidates,
-        "queued_matches": workflow.store.enqueue_source_searches(match_jobs) if match_jobs else [],
+        "queued_matches": [id for (name, _), id in pending.items() if name == tree]
+        + (workflow.store.enqueue_source_searches(match_jobs) if match_jobs else []),
     }
 
 
-def _volume_job(workflow, path, volume, source, **query):
+def _volume_job(tree, path, volume, source, **query):
     return dict(
-        tree=workflow.tree_name,
+        tree=tree,
         person_xref="",
         source=source,
         query={"volume_id": volume["id"], "library_db": path, **query},
@@ -465,18 +460,50 @@ def _volume_job(workflow, path, volume, source, **query):
     )
 
 
+def queue_pending_matches(evidence, store, *, now=None):
+    pending = store.pending_matches()
+    if not pending:
+        return {}
+    jobs = [
+        _volume_job(
+            job["tree"],
+            str(store.path),
+            {"id": job["volume_id"], "relevance": job["relevance"]},
+            "library_match",
+            rematch=job["token"],
+        )
+        for job in pending
+    ]
+    ids = evidence.enqueue_source_searches(jobs, now=now)
+    store.clear_pending_matches(pending)
+    return {(job["tree"], job["volume_id"]): id for job, id in zip(pending, ids, strict=True)}
+
+
+def dedupe_library(evidence, store, *, dry_run=False, volume_id=None, now=None):
+    result = store.dedupe(
+        dry_run=dry_run,
+        volume_id=volume_id,
+        requests_for=lambda id: evidence.library_match_requests(store.path, id),
+    )
+    if not dry_run:
+        queue_pending_matches(evidence, store, now=now)
+    return result
+
+
 def _selected_volumes(store, volume_ids):
     if not isinstance(volume_ids, (list, tuple)) or not volume_ids:
         raise ValueError("volume_ids must be a nonempty list of positive integers.")
     for identifier in volume_ids:
         positive_int(identifier, "volume_ids entries")
-    volumes = []
+    volumes, redirected = {}, set()
     for identifier in dict.fromkeys(volume_ids):
-        volume = store.volume(identifier)
+        volume = store.volume(identifier, resolve_duplicate=True)
         if volume is None:
             raise LookupError(f"Unknown library volume: {identifier}")
-        volumes.append(volume)
-    return volumes
+        if volume["id"] != identifier:
+            redirected.add(volume["id"])
+        volumes[volume["id"]] = volume
+    return list(volumes.values()), redirected
 
 
 def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
@@ -488,6 +515,7 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
         if type(all_candidates_above) not in (float, int) or not 0 <= all_candidates_above <= 1:
             raise ValueError("all_candidates_above must be a number from 0 to 1.")
     store = workflow.library_store()
+    redirected = set()
     if volume_ids is None:
         volumes = [
             volume
@@ -496,18 +524,25 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
             and (volume["relevance"] or 0) >= all_candidates_above
         ]
     else:
-        volumes = _selected_volumes(store, volume_ids)
+        volumes, redirected = _selected_volumes(store, volume_ids)
     downloads = [volume for volume in volumes if volume["status"] in ("candidate", "failed")]
-    matched = store.matched_volume_ids(workflow.tree_name)
+    tree = workflow.tree_name
+    pending = queue_pending_matches(workflow.store, store)
+    matched = store.matched_volume_ids(tree)
     matches = [
         volume
         for volume in volumes
-        if volume["status"] == "indexed" and volume["id"] not in matched
+        if volume["id"] not in matched
+        and (
+            volume["status"] == "indexed"
+            or volume["id"] in redirected
+            and volume["status"] in ("queued", "fetching", "fetched")
+        )
     ]
     for volume in downloads:
         if volume["source"] != "internet_archive" or not 1 <= (volume["year"] or 0) <= 1928:
             raise ValueError(f"Volume {volume['id']} is not eligible for automatic download.")
-    path = str(workflow.library_path())
+    path = str(store.path)
     claimed = [
         volume
         for volume in downloads
@@ -517,14 +552,19 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
             expected_status=volume["status"],
         )
     ]
-    jobs = [_volume_job(workflow, path, volume, "library_ia") for volume in claimed]
-    jobs.extend(_volume_job(workflow, path, volume, "library_match") for volume in matches)
+    jobs = [_volume_job(tree, path, volume, "library_ia") for volume in claimed]
+    jobs.extend(
+        _volume_job(tree, path, volume, "library_match")
+        for volume in matches
+        if (tree, volume["id"]) not in pending
+    )
     try:
         job_ids = workflow.store.enqueue_source_searches(jobs) if jobs else []
     except sqlite3.Error:
         for volume in claimed:
             store.set_status(volume["id"], volume["status"], expected_status="queued")
         raise
+    job_ids.extend(pending[key] for volume in matches if (key := (tree, volume["id"])) in pending)
     return {"volume_ids": [volume["id"] for volume in claimed + matches], "job_ids": job_ids}
 
 
@@ -533,15 +573,21 @@ def rematch_library(workflow, volume_ids=None):
     if volume_ids is None:
         volumes = store.volumes(status="indexed")
     else:
-        volumes = _selected_volumes(store, volume_ids)
+        volumes, redirected = _selected_volumes(store, volume_ids)
         for volume in volumes:
-            if volume["status"] != "indexed":
+            waiting_for_keeper = volume["id"] in redirected and volume["status"] in (
+                "queued",
+                "fetching",
+                "fetched",
+            )
+            if volume["status"] != "indexed" and not waiting_for_keeper:
                 raise ValueError(f"Volume {volume['id']} is not indexed.")
-    path = str(workflow.library_path())
+    path = str(store.path)
     # An explicit rerun must not deduplicate against a previously completed match job.
     attempt = uuid4().hex
     jobs = [
-        _volume_job(workflow, path, volume, "library_match", rematch=attempt) for volume in volumes
+        _volume_job(workflow.tree_name, path, volume, "library_match", rematch=attempt)
+        for volume in volumes
     ]
     return {
         "volume_ids": [volume["id"] for volume in volumes],

@@ -382,9 +382,11 @@ class ResearchWorkflow:
         return self.library_store().stats()
 
     def library_dedupe(self, *, dry_run=False):
+        from .library_plan import dedupe_library
+
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be a boolean.")
-        return self.library_store().dedupe(dry_run=dry_run)
+        return dedupe_library(self.store, self.library_store(), dry_run=dry_run)
 
     def library_search(self, query, state=None, county=None, kind=None, limit=50):
         from .library_plan import KINDS, positive_int

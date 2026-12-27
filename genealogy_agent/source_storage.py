@@ -3,6 +3,7 @@
 import json
 import time
 import unicodedata
+from pathlib import Path
 
 
 MIGRATION = """
@@ -104,6 +105,21 @@ class SourceStorage:
                     if linked and row['status'] in ('done', 'skipped', 'failed'):
                         self._source_note(db, task, search['source'], row, now)
         return ids
+
+    def library_match_requests(self, library_path, volume_id):
+        default = Path(self._db_path).with_name("library.db").resolve()
+        with self._transaction() as db:
+            return {
+                row["tree"]
+                for row in db.execute(
+                    """SELECT DISTINCT tree, json_extract(query, '$.library_db') AS path
+                        FROM source_searches WHERE source IN ('library_ia', 'library_match')
+                        AND json_extract(query, '$.volume_id')=?""",
+                    (volume_id,),
+                )
+                if (Path(row["path"]).expanduser().resolve() if row["path"] else default)
+                == library_path
+            }
 
     def recover_source_searches(self, cutoff):
         with self._transaction(write=True) as db:

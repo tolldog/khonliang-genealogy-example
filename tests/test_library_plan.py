@@ -8,6 +8,7 @@ import pytest
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.http import PoliteClient
 from genealogy_agent.gedcom_parser import Family, GedcomTree, Person
+from genealogy_agent.library_mentions import extract_and_match
 from genealogy_agent.library_plan import discover, priority_places
 from genealogy_agent.source_queue import SourceWorker
 from genealogy_agent.workflow import ResearchWorkflow
@@ -113,7 +114,9 @@ def test_joint_history_ranks_when_one_volume_has_state_only_in_description(workf
 
     result = workflow.library_plan(places=place, discover_now=True, max_volumes_per_place=2)
     books = result["existing_candidates"]
-    assert [(book["external_id"], book["county"], book["volume_no"]) for book in books] == [
+    assert [
+        (book["external_id"], book["places"][0]["county"], book["volume_no"]) for book in books
+    ] == [
         ("joint-one", "blackford", "1"),
         ("joint-two", "blackford", "2"),
     ]
@@ -266,10 +269,69 @@ def test_plan_persists_deduped_candidates_without_resetting_queued_books(workflo
     assert plan["queued_discoveries"] == []
     assert [p["county"] for p in plan["places"]] == ["adams"]
     assert book["status"] == "candidate"
-    assert book["county"] == "adams"
+    assert book["places"] == [{"country": "US", "state": "indiana", "county": "adams"}]
     workflow.library_enqueue([book["id"]])
     (repeat,) = workflow.library_plan(places=explicit, discover_now=True)["existing_candidates"]
     assert (repeat["id"], repeat["status"]) == (book["id"], "queued")
+
+
+@pytest.mark.asyncio
+async def test_second_county_discovery_refreshes_existing_joint_volume_matches(
+    workflow, monkeypatch
+):
+    tree = GedcomTree()
+    for xref, given, county in (
+        ("@A@", "Eleanor", "Blackford"),
+        ("@B@", "Ada", "Grant"),
+        ("@C@", "Joseph", "Adams"),
+    ):
+        tree.persons[xref] = Person(
+            xref,
+            given,
+            "Example",
+            birth_date="1830",
+            birth_place=f"Mockville, {county} County, Indiana, USA",
+        )
+    workflow = workflow.for_tree(tree, workflow.tree_name)
+    http = ArchiveSearch(
+        lambda _: [
+            hit(
+                "joint", "Blackford and Grant Counties: a chronicle", subject=["Indiana -- History"]
+            )
+        ]
+    )
+    monkeypatch.setattr(workflow, "library_http", lambda: http)
+
+    def plan(county):
+        return workflow.library_plan(
+            places=[{"country": "US", "state": "IN", "county": county}], discover_now=True
+        )
+
+    [book] = plan("Grant")["existing_candidates"]
+    volume_id = book["id"]
+    library = workflow.library_store()
+    library.add_pages(volume_id, [(0, "1", "Eleanor Example, Ada Example, and Joseph Example.")])
+    library.set_status(volume_id, "indexed")
+    extract_and_match(volume_id, workflow=workflow, store=library)
+    library.mark_volume_matched(volume_id, workflow.tree_name, "2026-01-01")
+    assert {row["xref"] for row in library.matches(workflow.tree_name)} == {"@B@"}
+
+    result = plan("Blackford")
+    [same_book] = result["existing_candidates"]
+    assert same_book["id"] == volume_id
+    assert {place["county"] for place in same_book["places"]} == {"blackford", "grant"}
+    for county in ("Blackford", "Grant"):
+        assert [row["volume_id"] for row in workflow.library_search("Eleanor", county=county)] == [
+            volume_id
+        ]
+    assert [row["volume_id"] for row in workflow.library_search("Eleanor", state="IN")] == [
+        volume_id
+    ]
+    assert workflow.library_search("Eleanor", state="OH", county="Blackford") == []
+
+    worker = SourceWorker(workflow.store, workflow_for=lambda tree: workflow)
+    assert await worker.process_one(worker.sources["library_match"])
+    assert {row["xref"] for row in library.matches(workflow.tree_name)} == {"@A@", "@B@"}
 
 
 @pytest.mark.asyncio

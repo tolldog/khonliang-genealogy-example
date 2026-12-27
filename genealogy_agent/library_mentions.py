@@ -218,30 +218,32 @@ def _cap_ambiguous(ranked):
 def match_volume(workflow, store, volume_id, tree):
     """Write at most three candidates for each name occurrence in this volume."""
     volume = store.volume(volume_id)
-    if not volume or not volume["state"] or volume["year"] is None:
+    if not volume or volume["year"] is None:
         store.replace_matches(volume_id, tree, ())
         return 0
     people = workflow.tree.persons
-    presence = workflow.people_by_place(
-        country=volume["country"],
-        admin1=volume["state"],
-        admin2=volume["county"],
-        start=volume["year"] - 120,
-        end=volume["year"],
-        include_inferred=True,
-        limit=None,
-    )
-    scopes, forms, blocks = {}, {}, defaultdict(set)
-    for location in presence:
-        xref = location["xref"]
-        person = people[xref]
-        name_forms = _name_forms(person)
-        if name_forms:
-            scopes[xref] = location
-            forms[xref] = name_forms
-            for _, surname in name_forms:
-                for code in _phonetics(surname):
-                    blocks[code].add(xref)
+    scopes, forms, blocks = defaultdict(list), {}, defaultdict(set)
+    for place in volume["places"]:
+        if not place["state"]:
+            continue
+        presence = workflow.people_by_place(
+            country=place["country"],
+            admin1=place["state"],
+            admin2=place["county"],
+            start=volume["year"] - 120,
+            end=volume["year"],
+            include_inferred=True,
+            limit=None,
+        )
+        for location in presence:
+            xref = location["xref"]
+            if xref not in forms:
+                forms[xref] = _name_forms(people[xref])
+                for _, surname in forms[xref]:
+                    for code in _phonetics(surname):
+                        blocks[code].add(xref)
+            if forms[xref]:
+                scopes[xref].append(location)
     if not blocks:
         store.replace_matches(volume_id, tree, ())
         return 0
@@ -296,13 +298,17 @@ def match_volume(workflow, store, volume_id, tree):
 
     @cache
     def terms(xref):
-        scope = scopes[xref]
-        places = tuple(
-            (level, place_name(scope.get(field) or ""))
-            for level, field in ((3, "locality"), (2, "admin2"), (1, "admin1"))
+        places = sorted(
+            {
+                (level, place_name(scope.get(field) or ""))
+                for scope in scopes[xref]
+                for level, field in ((3, "locality"), (2, "admin2"), (1, "admin1"))
+            },
+            key=lambda place: (-place[0], place[1]),
         )
         person = people[xref]
-        return places, place_name(person.occupation), person.birth_year, person.death_year
+        basis = ", ".join(sorted({scope["basis"] for scope in scopes[xref]}))
+        return places, place_name(person.occupation), person.birth_year, person.death_year, basis
 
     matches = []
     for page in store.pages(volume_id):
@@ -324,7 +330,8 @@ def match_volume(workflow, store, volume_id, tree):
             ranked = []
             for xref, rating in people_for_mention:
                 score = 0.20 + 0.49 * rating.score
-                reasons = [*rating.reasons, f"{scopes[xref]['basis']} presence in volume scope"]
+                places, occupation, born, died, basis = terms(xref)
+                reasons = [*rating.reasons, f"{basis} presence in volume scope"]
                 if xref not in hits_by_person:
                     hits_by_person[xref] = (
                         [(a, b, name) for a, b, g, s in mentions for name in kin_hits(xref, g, s)]
@@ -337,7 +344,6 @@ def match_volume(workflow, store, volume_id, tree):
                 if relatives_found:
                     score += 0.20 + 0.02 * min(2, len(relatives_found) - 1)
                     reasons.append("relative names on page: " + ", ".join(sorted(relatives_found)))
-                places, occupation, born, died = terms(xref)
                 level, place = next(((n, p) for n, p in places if _has_phrase(text, p)), (0, ""))
                 if place:
                     score += 0.075
@@ -376,11 +382,10 @@ def _gazetteer_places(workflow, volume):
     path = getattr(workflow.store, "gazetteer", None)
     if not path:
         return _PLACES
+    countries = {place["country"] for place in volume["places"]}
     with Gazetteer(path) as gazetteer:
         return _PLACES | {
-            name
-            for (country, _, name) in gazetteer.admins
-            if " " in name and country == volume["country"]
+            name for (country, _, name) in gazetteer.admins if " " in name and country in countries
         }
 
 
@@ -412,6 +417,7 @@ def library_mentions_for(xref, *, store, tree, limit=None):
         volume_id = row["volume_id"]
         if volume_id not in volumes:
             volumes[volume_id] = store.volume(volume_id)
+            volumes[volume_id].pop("fingerprint")
     return [
         dict(
             row,

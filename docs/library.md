@@ -11,9 +11,9 @@ Build a searchable local collection of historical publications for places where 
 
 ## Duplicate scans
 
-Discovery recognizes histories named for several counties, such as *Blackford and Grant Counties*. When scans of the same book have the same known volume number, the library can skip a repeat download. Otherwise it compares OCR after indexing. Different numbered volumes are kept separate.
+Discovery recognizes histories named for several counties, such as *Blackford and Grant Counties*. Discovering a book for a second county adds that county to its coverage, so searches and name matching include both counties. When scans of the same book have the same known volume number, the library can skip a repeat download. Otherwise it compares OCR after indexing. Different numbered volumes are kept separate.
 
-For books already in the library, start with `library_dedupe(dry_run=true)`. The preview lists the matching volume IDs, estimated text overlap, and which scan would be kept. Run `library_dedupe` without `dry_run` to apply the changes. A duplicate keeps its catalog entry but no longer appears in page search or mention results. A scan with a promoted or rejected mention is not discarded; if both scans have decisions, both are kept. `library_status` includes the duplicate count.
+For books already in the library, start with `library_dedupe(dry_run=true)`. The preview lists the matching volume IDs, estimated text overlap, and which scan would be kept. Run `library_dedupe` without `dry_run` to apply the changes. A duplicate keeps its catalog entry but no longer appears in page search or mention results. Its county coverage carries over to the retained scan. The library queues matching on that scan for trees that still need it, and `library_enqueue` and `library_rematch` accept either scan's ID. A scan with a promoted or rejected mention is not discarded; if both scans have decisions, both are kept. `library_status` includes the duplicate count and covered places.
 
 ## Storage and use rules
 

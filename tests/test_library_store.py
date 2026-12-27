@@ -15,6 +15,7 @@ from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.library_dedupe import catalog_identity
 from genealogy_agent.library_fetch import fetch_internet_archive
+from genealogy_agent.library_mentions import extract_and_match
 from genealogy_agent.library_store import LibraryStore
 from genealogy_agent.source_queue import SourceWorker
 from genealogy_agent.workflow import ResearchWorkflow
@@ -101,7 +102,7 @@ def test_opening_existing_store_preserves_volume_pages_and_index(tmp_path):
     assert second.pages(volume_id)[0]["text"] == "The example quarry opened."
     assert second.search("quarry")[0]["title"] == "Revised title"
     assert _volume(second, expected_status="candidate", county="union") == volume_id
-    assert second.volume(volume_id)["county"] == "knox"
+    assert {place["county"] for place in second.volume(volume_id)["places"]} == {"knox", "union"}
 
 
 def test_migrates_existing_library_with_ocr_and_catalog_titles(tmp_path):
@@ -119,8 +120,9 @@ def test_migrates_existing_library_with_ocr_and_catalog_titles(tmp_path):
                 id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
                 page_no INTEGER, label TEXT, text TEXT, UNIQUE(volume_id, page_no)
             );
-            INSERT INTO volumes (id, source, external_id, title, year, status) VALUES
-                (4, 'internet_archive', 'legacy', 'Synthetic County History, Vol. IV', 1891, 'indexed');
+            INSERT INTO volumes (id, source, external_id, title, year, status, country, state, county)
+                VALUES (4, 'internet_archive', 'legacy', 'Synthetic County History, Vol. IV',
+                    1891, 'indexed', 'US', 'ohio', 'knox');
             INSERT INTO pages (volume_id, page_no, label, text)
                 VALUES (4, 0, 'i', 'Ada opened the quarry.');
         """)
@@ -134,7 +136,8 @@ def test_migrates_existing_library_with_ocr_and_catalog_titles(tmp_path):
         volume[column] is None
         for column in ("fingerprint", "shingles", "imagecount", "duplicate_of")
     )
-    assert [row["volume_id"] for row in store.search("quarry")] == [4]
+    assert volume["places"] == [{"country": "US", "state": "ohio", "county": "knox"}]
+    assert [row["volume_id"] for row in store.search("quarry", state="Ohio", county="Knox")] == [4]
 
 
 @pytest.mark.parametrize(
@@ -209,7 +212,7 @@ def test_dedupe_merges_ocr_variants_and_removes_loser_from_search_and_matching(t
     assert store.mentions(volume_id=second) == store.matches("synthetic") == []
     assert store.matched_volume_ids("synthetic") == set()
     assert workflow.library_status()["statuses"]["duplicate"] == 1
-    assert workflow.library_enqueue([second]) == {"job_ids": [], "volume_ids": []}
+    assert workflow.library_enqueue([second])["volume_ids"] == [first]
     assert workflow.library_dedupe() == {"dry_run": False, "fingerprinted": [], "pairs": []}
 
 
@@ -527,9 +530,119 @@ def test_queue_catalog_skips_only_when_both_have_matching_known_volume_numbers(
     assert len(calls) == (1 if skip else 3)
 
 
+def test_catalog_duplicate_matches_keeper_for_requesting_tree(queued_volume, monkeypatch):
+    worker, library, volume_id, _ = queued_volume
+    other = _workflow(worker.store, "other", "@A@")
+    requesting = _workflow(worker.store, "synthetic", "@B@")
+    worker.workflow_for = {other.tree_name: other, requesting.tree_name: requesting}.__getitem__
+    keeper = _indexed(library, "existing", ["John Uhrick opened the quarry."], volume_no="2")
+    extract_and_match(keeper, workflow=other, store=library)
+    library.mark_volume_matched(keeper, other.tree_name, "2026-01-01")
+
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        return _metadata({"volume": "II"})
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert asyncio.run(worker.process_one(worker.sources["library_ia"]))
+    assert len(calls) == 1 and "/metadata/" in calls[0]
+    assert library.volume(volume_id)["duplicate_of"] == keeper
+    assert requesting.library_mentions("@B@") == []
+
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+    assert {row["volume_id"] for row in requesting.library_mentions("@B@")} == {keeper}
+    assert {row["volume_id"] for row in other.library_mentions("@A@")} == {keeper}
+    assert library.matched_volume_ids("synthetic") == {keeper}
+
+
+@pytest.mark.parametrize("duplicate_previously_matched", [True, False])
+def test_backfill_requeues_trees_on_keeper_and_preserves_both_counties(
+    tmp_path, duplicate_previously_matched
+):
+    evidence = EvidenceStore(str(tmp_path / "evidence.db"))
+
+    def person(xref, name, county):
+        return Person(
+            xref,
+            name,
+            "Example",
+            birth_date="1830",
+            birth_place=f"Mockville, {county} County, Indiana, USA",
+        )
+
+    tree_a, tree_b = GedcomTree(), GedcomTree()
+    tree_a.persons = {
+        "@G@": person("@G@", "Ada", "Grant"),
+        "@A@": person("@A@", "Eleanor", "Blackford"),
+    }
+    tree_b.persons = {"@B@": person("@B@", "Eleanor", "Blackford")}
+    a = ResearchWorkflow(tree_a, evidence, "tree-a")
+    b = ResearchWorkflow(tree_b, evidence, "tree-b")
+    library = a.library_store()
+    text = "Ada Example lived nearby. Eleanor Example opened the quarry. " + _passage(0)
+    keeper = _indexed(
+        library, "grant-scan", [text], state="indiana", county="grant", indexed_at="2026-01-01"
+    )
+    duplicate = _indexed(
+        library,
+        "blackford-scan",
+        [text],
+        state="indiana",
+        county="blackford",
+        indexed_at="2026-01-02",
+    )
+    extract_and_match(keeper, workflow=a, store=library)
+    library.mark_volume_matched(keeper, a.tree_name, "2026-01-01")
+    worker = SourceWorker(evidence, workflow_for={a.tree_name: a, b.tree_name: b}.__getitem__)
+    matches = worker.sources["library_match"]
+    if duplicate_previously_matched:
+        extract_and_match(duplicate, workflow=b, store=library)
+        library.mark_volume_matched(duplicate, b.tree_name, "2026-01-02")
+        assert {row["volume_id"] for row in b.library_mentions("@B@")} == {duplicate}
+    else:
+        evidence.enqueue_source_searches(
+            [
+                {
+                    "tree": b.tree_name,
+                    "person_xref": "",
+                    "source": "library_match",
+                    "query": {"volume_id": duplicate, "library_db": str(library.path)},
+                }
+            ],
+            now=1000,
+        )
+        old_job = evidence.claim_source_search(matches, 1000, network=False)
+        evidence.finish_source_search(old_job, "skipped", 1000)
+    assert not a.library_mentions("@A@")
+
+    (pair,) = a.library_dedupe()["pairs"]
+    assert (pair["duplicate_id"], pair["keeper_id"]) == (duplicate, keeper)
+    assert {place["county"] for place in library.volume(keeper)["places"]} == {"blackford", "grant"}
+    assert {(place["county"], place["volumes"]) for place in a.library_status()["coverage"]} == {
+        ("blackford", 1),
+        ("grant", 1),
+    }
+    for county in ("Blackford", "Grant"):
+        assert [
+            row["volume_id"] for row in a.library_search("quarry", state="IN", county=county)
+        ] == [keeper]
+
+    assert asyncio.run(worker.process_one(matches))
+    assert asyncio.run(worker.process_one(matches))
+    for workflow, xref in ((a, "@G@"), (a, "@A@"), (b, "@B@")):
+        assert {row["volume_id"] for row in workflow.library_mentions(xref)} == {keeper}
+
+    rematch = b.library_rematch([duplicate, keeper])
+    assert rematch["volume_ids"] == [keeper]
+    assert len(rematch["job_ids"]) == 1
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+
+
 def test_queue_catalog_recovers_if_a_keeper_still_fetching_fails(queued_volume, monkeypatch):
     worker, library, volume_id, now = queued_volume
-    keeper = _volume(library, "existing", status="fetching", volume_no="2")
+    keeper = _volume(library, "existing", status="fetching", volume_no="2", county="union")
     calls = []
 
     def get(session, url, **kwargs):
@@ -548,6 +661,7 @@ def test_queue_catalog_recovers_if_a_keeper_still_fetching_fails(queued_volume, 
     assert asyncio.run(worker.process_one(connector))
     recovered = library.volume(volume_id)
     assert (recovered["status"], recovered["duplicate_of"]) == ("indexed", None)
+    assert {place["county"] for place in recovered["places"]} == {"knox"}
     assert len(calls) == 4
 
 
