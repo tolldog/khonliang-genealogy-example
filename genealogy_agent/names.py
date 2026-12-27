@@ -21,6 +21,7 @@ _SOUND = {letter: str(i) for i, group in enumerate(
     ('bfpv', 'cgjkqsxz', 'dt', 'l', 'mn', 'r'), 1
 ) for letter in group}
 _PREFIX = re.compile(r"^(?i:van|con|de|di|la|le)(?:[\s-]+|(?=[A-Z]))|^[oO]['’]")
+_TRANSLITERATION = str.maketrans({'ø': 'o', 'ł': 'l', 'đ': 'd', 'æ': 'ae', 'œ': 'oe', 'þ': 'th'})
 _PLACEHOLDERS = {'n', 'nn', 'n n', 'unknown', 'unnamed', 'unidentified', 'vrouw'}
 _CONFUSIONS = tuple(pair.split('/') for pair in 'u/n a/o e/c l/t rn/m ii/u ff/ss cl/d'.split())
 
@@ -28,7 +29,8 @@ _CONFUSIONS = tuple(pair.split('/') for pair in 'u/n a/o e/c l/t rn/m ii/u ff/ss
 @lru_cache(maxsize=16384)
 def fold(text: str) -> str:
     """Casefold and strip combining marks, including ß → ss and umlauts → vowels."""
-    return ''.join(c for c in unicodedata.normalize('NFKD', text.casefold())
+    text = text.casefold().translate(_TRANSLITERATION)
+    return ''.join(c for c in unicodedata.normalize('NFKD', text)
                    if not unicodedata.category(c).startswith('M'))
 
 
@@ -80,9 +82,8 @@ def soundex(surname: str) -> str:
 def soundex_codes(surname: str) -> frozenset[str]:
     # Preserve original case for joined prefixes (e.g. VanDeusen, DeWitt).
     text = surname.strip()
-    normalized_prefix = text[:1].lower() + text[1:]
     codes = {soundex(text)}
-    if prefix := _PREFIX.match(normalized_prefix):
+    if prefix := _PREFIX.match(text.lower() if text.isupper() else text):
         codes.add(soundex(text[prefix.end():]))
     return frozenset(codes - {''})
 
@@ -136,12 +137,17 @@ def dm_soundex(name: str) -> frozenset[str]:
 
 
 @lru_cache(maxsize=16384)
+def _given_words(given: str) -> tuple[str, ...]:
+    return tuple(_GIVEN.get(word, word) for word in name_part(given).split())
+
+
+@lru_cache(maxsize=16384)
 def given_key(given: str) -> str:
     """Canonical spelling for grouping recurring given names (not a person identifier)."""
-    words = name_part(given).split()
-    if len(words) > 1 and words[0] in {'johann', 'johannes', 'joannes', 'anna'}:
-        return _GIVEN.get(words[1], words[1])
-    return ' '.join(_GIVEN.get(word, word) for word in words)
+    words = _given_words(given)
+    if len(words) > 1 and words[0] in {'john', 'ann'}:
+        return words[1]
+    return ' '.join(words)
 
 
 @lru_cache(maxsize=4096)
@@ -150,7 +156,10 @@ def given_equivalents(given: str) -> frozenset[str]:
     key = given_key(given)
     if not key:
         return frozenset()
-    return frozenset({name_part(given), key, *(name for name in _GIVEN if _GIVEN[name] == key)})
+    return frozenset({
+        name_part(given), ' '.join(_given_words(given)), key,
+        *(name for name in _GIVEN if _GIVEN[name] == key),
+    })
 
 
 @lru_cache(maxsize=16384)
@@ -183,8 +192,6 @@ def _typo(a, b):
                 if a[start:] == left + b[start + len(right):] and b.startswith(right, start):
                     return 'census transcription confusion'
     short, long = sorted((a, b), key=len)
-    if long == short + 'e' or long == short + 's':
-        return 'trailing letter'
     if (len(a) == len(b) and i == len(a) - 1 and
             ((a[-1] == a[-2] in 'lmn' and b[-1] == 'e')
              or (b[-1] == b[-2] in 'lmn' and a[-1] == 'e'))):
@@ -224,6 +231,8 @@ def _surname_match(a: str, b: str) -> NameMatch:
     if (_SURNAMES.get(left, left) == _SURNAMES.get(right, right)
             or _umlaut(a) == right or _umlaut(b) == left):
         return NameMatch(.95, 'variant', ('known surname spelling variant',))
+    if _trailing_stem(left) == right or _trailing_stem(right) == left:
+        return NameMatch(.87, 'typo', ('trailing -e or -s',))
     phonetic = bool(soundex_codes(a) & soundex_codes(b) or dm_soundex(a) & dm_soundex(b))
     if min(len(left), len(right)) >= 4 and phonetic and (typo := _typo(left, right)):
         score = .73 if typo == 'one-letter surname change' else .87
@@ -271,7 +280,12 @@ def name_match(
                          (*surname.reasons, 'given name missing'))
     if a == b:
         return surname
-    if given_key(a) == given_key(b):
+    aw, bw = _given_words(a), _given_words(b)
+    length = min(len(aw), len(bw))
+    if len(aw) != len(bw) and len(aw[0]) > 1 and aw[:length] == bw[:length]:
+        return NameMatch(.85 * surname.score, 'middle_name',
+                         (*surname.reasons, 'leading given names agree; middle name omitted'))
+    if aw == bw or given_key(a) == given_key(b):
         return NameMatch(.94 * surname.score, 'nickname', (*surname.reasons, 'given-name variant'))
     first_a, first_b = a.split()[0], b.split()[0]
     if min(len(first_a), len(first_b)) == 1 and first_a[0] == first_b[0]:
@@ -282,16 +296,22 @@ def name_match(
     return NameMatch(0, 'mismatch', (*surname.reasons, 'given names differ'))
 
 
+def _trailing_stem(compact: str) -> str:
+    return compact[:-1] if len(compact) >= 4 and compact.endswith(('e', 's')) else ''
+
+
 @lru_cache(maxsize=16384)
 def surname_keys(surname: str) -> frozenset[str]:
     """Candidate-index keys; always verify candidates with the actual matcher."""
     compact = _surname(surname)
     if not compact:
         return frozenset()
-    return frozenset({'n:' + compact, 'n:' + _umlaut(surname),
-                      'n:' + _SURNAMES.get(compact, compact),
-                      *('s:' + code for code in soundex_codes(surname)),
-                      *('d:' + code for code in dm_soundex(surname))})
+    keys = {'n:' + compact, 'n:' + _umlaut(surname), 'n:' + _SURNAMES.get(compact, compact),
+            *('s:' + code for code in soundex_codes(surname)),
+            *('d:' + code for code in dm_soundex(surname))}
+    if stem := _trailing_stem(compact):
+        keys.add('n:' + stem)
+    return frozenset(keys)
 
 
 def name_variants_index(names):

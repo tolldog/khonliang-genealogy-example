@@ -86,6 +86,17 @@ class TestCrossMatcherScan:
         # Same GEDCOM loaded twice — should find high-confidence matches
         assert candidates[0].score >= 0.8
 
+    def test_scan_keeps_a_candidate_with_an_omitted_middle_name(self, sample_gedcom_path):
+        forest = TreeForest()
+        a = forest.load("a", sample_gedcom_path)
+        b = forest.load("b", sample_gedcom_path)
+        a.persons["@I1@"].given_name = "John Henry"
+        b.persons["@I1@"].given_name = "John"
+        matches = CrossMatcher(forest).scan("a", "b")
+        result = next(match for match in matches
+                      if match.person_a.person.xref == match.person_b.person.xref == "@I1@")
+        assert result.name_score == .85
+
     def test_scan_sorted_by_score(self, sample_gedcom_path):
         forest = TreeForest()
         forest.load("a", sample_gedcom_path)

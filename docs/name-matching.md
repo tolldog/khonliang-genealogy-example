@@ -5,7 +5,7 @@ Use `genealogy_agent.names` for person-name comparisons:
 - `fold(text)` removes case and accents. Matching also recognizes umlaut digraphs, such as `ü` / `ue`.
 - `soundex(surname)` returns the primary [NARA census Soundex][nara] code. `soundex_codes(surname)` adds the alternate code for a recognized particle, such as `Van Deusen` or `VanDeusen`; `Mc` and `Mac` are retained. `dm_soundex(name)` returns the set of Daitch–Mokotoff codes, including branching encodings.
 - `given_equivalents(given)` returns normalized spellings of the given name, including nicknames, record abbreviations, and equivalents across languages. `Johann Georg` is indexed under the Rufname `Georg`.
-- `name_match(a_given, a_surname, b_given, b_surname, ...)` returns a `NameMatch` with a score from 0 to 1, a `kind`, and `reasons`. A name match is not proof that two records refer to the same person.
+- `name_match(a_given, a_surname, b_given, b_surname, ...)` returns a `NameMatch` with a score from 0 to 1, a `kind`, and `reasons`. An omitted middle name gives a lower score than agreeing given names; initials are weaker still. A name match does not prove identity.
 - `name_candidates(given, surname, sex=..., pool=..., min_score=0.25, limit=200)` ranks `(given, surname, sex, item)` pool entries and returns `(item, NameMatch)` pairs. Weak suggestions are for review, not automatic linkage.
 
 ## Adding variants

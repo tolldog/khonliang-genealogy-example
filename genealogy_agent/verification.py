@@ -43,7 +43,7 @@ from typing import Iterable, Optional
 
 from .gedcom_parser import Citation, Family, GedcomTree, Person, parse_year
 from .external.links import parse_apid
-from .names import fold, surname_match
+from .names import fold, name_part, surname_match
 from .overlay import SUPPORTED, ResearchAssertion, VerificationOverlay
 from .source_quality import SourceClass, classify_source
 
@@ -408,7 +408,7 @@ class TreeVerifier:
                               f"{cname} confirm these dates, or do they name a different {role}?")
 
         self._place_evidence(evidence, parent, child, born, died, birth)
-        if father and parent.surname and child.surname:
+        if father and name_part(parent.surname) and name_part(child.surname):
             variants = self.overlay.name_variants if self.overlay else {}
             match = surname_match(
                 parent.surname, child.surname, a_variants=variants.get(parent.xref, ()),

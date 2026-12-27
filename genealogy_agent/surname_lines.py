@@ -1,6 +1,7 @@
 """Identify father-to-son research lines using recorded and supported relationships."""
 
 from collections import Counter, defaultdict, deque
+from itertools import chain
 
 from .gedcom_parser import GedcomTree, Person, parse_year
 from .names import dm_soundex, given_key, soundex_codes
@@ -31,12 +32,12 @@ def _relationships(tree, overlay):
             if (kind != 'parent_child' or parent == child or parent not in tree.persons
                     or child not in tree.persons):
                 continue
-            status = next((row.status for row in assertions
-                           if row.status in SUPPORTED or row.status == 'refuted'), None)
-            if status == 'refuted':
+            if any(row.status == 'refuted' for row in assertions):
                 parents[child].discard(parent)
                 fathers[child].discard(parent)
-            elif status in SUPPORTED:
+                continue
+            status = next((row.status for row in assertions if row.status in SUPPORTED), None)
+            if status is not None:
                 parents[child].add(parent)
                 if parent in males:
                     fathers[child].add(parent)
@@ -171,7 +172,7 @@ def surname_lines(
     """Return paternal paths, oldest to youngest, inside the selected ancestry scope.
 
     Generation zero is the youngest man on a line. Without a root, include all
-    male lines and cap each path at the requested number of father links.
+    male lines in segments of at most the requested number of father links.
     """
     if generations < 0:
         raise ValueError('Generations must be non-negative.')
@@ -200,6 +201,7 @@ def surname_lines(
 
     visited = set()
     lines = []
+    pending = deque()
 
     def walk(start):
         stack = [(start,)]
@@ -218,20 +220,19 @@ def surname_lines(
                 end = 'cycle'
             else:
                 end = 'generation_limit'
+                if root_xref is None:
+                    pending.extend(sorted(unseen - visited))
             lines.append(_report(tree, path, scope, end, aliases, confirmed, affinal))
 
-    starts = men - upstream
-    covered = set(starts)
-    queue = deque(starts)
-    for start in sorted(starts):
-        walk(start)
-    while queue:
-        for father in (fathers[queue.popleft()] & men) - covered:
-            covered.add(father)
-            queue.append(father)
-    for start in sorted(men - covered):
-        if start not in visited:
-            walk(start)
+    # Start from younger endpoints first, then cover any cycles with no endpoint.
+    for start in chain(sorted(men - upstream), sorted(upstream)):
+        if start in visited:
+            continue
+        pending.append(start)
+        while pending:
+            continuation = pending.popleft()
+            if continuation not in visited:
+                walk(continuation)
     return lines
 
 

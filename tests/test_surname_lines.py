@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.wikitree import compare_with_person
 from genealogy_agent.gedcom_parser import Family, GedcomTree, Person
+from genealogy_agent.research_avenues import ResearchPlanner
 from genealogy_agent.surname_lines import lines_for, surname_lines
 from genealogy_agent.workflow import ResearchWorkflow
 
@@ -36,6 +37,37 @@ def test_paternal_line_across_spelling_change():
     }
     truncated, = surname_lines(tree, root='@C@', generations=1)
     assert not truncated['dead_end'] and truncated['end'] == 'generation_limit'
+
+
+def test_whole_tree_finds_dead_end_beyond_the_segment_cap():
+    tree = GedcomTree()
+    for i in range(15):
+        xref = f'@S{i}@'
+        tree.persons[xref] = Person(xref, f'Man {i}', 'Ash', sex='M')
+        if i:
+            family = f'@F{i}@'
+            tree.families[family] = Family(family, xref, children=[f'@S{i - 1}@'])
+
+    rows = surname_lines(tree)
+    assert [(row['oldest_xref'], row['end']) for row in rows] == [
+        ('@S12@', 'generation_limit'), ('@S14@', 'no_father'),
+    ]
+    avenue, = ResearchPlanner(tree).avenues(kinds=['surname_line'])
+    assert avenue.person_xref == '@S14@'
+    scoped, = surname_lines(tree, root='@S0@')
+    assert scoped['oldest_xref'] == '@S12@' and not scoped['dead_end']
+
+
+def test_refuted_father_link_is_not_restored_by_a_newer_confirmation(tmp_path):
+    store = EvidenceStore(tmp_path / 'evidence.db')
+    wf = ResearchWorkflow(_tree(), store, 'synthetic')
+    store.add_assertion('@B@', 'child_of', '@A@', confidence=.9, status='refuted',
+                        tree_name='synthetic')
+    store.add_assertion('@B@', 'child_of', '@A@', confidence=.9, status='confirmed',
+                        tree_name='synthetic')
+    row, = wf.surname_lines(xref='@B@')['lines']
+    assert row['dead_end'] and row['oldest_xref'] == '@B@'
+    assert row['oldest_proven_generation'] is None
 
 
 def test_two_marriages_widen_surname_searches(tmp_path):

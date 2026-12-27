@@ -103,6 +103,7 @@ def test_planner_ranks_and_explains_each_avenue(avenue_tree):
     assert {a.generation for a in planner.avenues()} == {None}
     report = planner.report(results, "Avenues for Ada")
     assert report.startswith("# Avenues for Ada\n\n| Kind | Count |")
+    assert "| Total | 10 |" in report
     assert "## Census Gap" in report and "## Surname Line" in report
 
 
