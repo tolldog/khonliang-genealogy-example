@@ -9,7 +9,7 @@ import requests
 
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.external.connectors import connectors
-from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.gedcom_parser import Event, GedcomTree, Person
 from genealogy_agent.source_queue import SourceQueue, SourceWorker
 from genealogy_agent.workflow import ResearchWorkflow
 
@@ -241,6 +241,15 @@ def test_planner_selects_regions_and_eras_and_excludes_living(queue):
     assert 'internet_archive' in sources('@GB@') and 'nara' not in sources('@GB@')
     assert 'loc_newspapers' not in sources('@OLD@')
     assert not sources('@LIVE@')
+
+
+def test_plan_uses_recorded_alias_and_migration_event(queue):
+    person = queue.workflow.tree.persons['@US@']
+    person.aliases.append(('Adelaide', 'Sample'))
+    person.events.append(Event('EMIG', date='1878', place='Berlin, Germany'))
+    jobs = queue.plan_searches(person.xref, sources=['ddb'])
+    assert any(job['query'].get('variant') == 'Adelaide Sample'
+               and job['query']['place'] == 'Berlin, Germany' for job in jobs)
 
 
 def test_plan_for_tasks_prioritizes_low_confidence(queue):

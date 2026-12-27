@@ -16,6 +16,7 @@ from .external.connectors import (
 from .external.http import RateLimited
 from .external.nara import ATTRIBUTION
 from .gedcom_parser import parse_year
+from .names import given_equivalents
 
 
 log = logging.getLogger(__name__)
@@ -31,21 +32,18 @@ def _optional(module):
 
 
 def _name_variants(person, surname_aliases):
-    """Isolated compatibility path until the shared name index is installed."""
-    names = _optional('names')
+    """Prefer recorded aliases over inferred given-name alternatives."""
     given = person.given_name.split()
-    if not given or not person.surname:
-        return []
-    if names is None:
-        return [f'{given[0]} {person.surname}'] if len(given) > 1 else []
-    aliases = [f'{person.given_name} {surname}' for surname in surname_aliases()
-               if surname and surname.casefold() != person.surname.casefold()]
-    given_variants = [f'{first.capitalize()} {person.surname}'
-                      for first in sorted(names.given_equivalents(given[0])) if first]
+    aliases = [f'{first or person.given_name} {surname or person.surname}'.strip()
+               for first, surname in person.aliases]
+    aliases.extend(f'{person.given_name} {surname}'.strip() for surname in surname_aliases()
+                   if surname)
+    equivalents = sorted(given_equivalents(given[0])) if given else []
+    given_variants = [f'{first.capitalize()} {person.surname}'.strip() for first in equivalents]
     seen = {person.full_name.casefold()}
     variants = []
     for candidate in aliases + given_variants:
-        if candidate.casefold() not in seen:
+        if candidate and candidate.casefold() not in seen:
             seen.add(candidate.casefold())
             variants.append(candidate)
             if len(variants) == 3:
@@ -152,6 +150,9 @@ class SourceQueue:
                 (person.death_place, person.death_year, 'death'),
                 (person.burial_place, person.death_year, 'burial')]
         rows.extend((r.place, r.year or parse_year(r.date), 'residence') for r in person.residences)
+        represented = {'BIRT', 'DEAT', 'BURI', 'RESI'}
+        rows.extend((event.place, parse_year(event.date), event.tag)
+                    for event in person.events if event.tag not in represented and event.place)
         families = self.workflow.tree.families
         rows.extend((families[key].marriage_place, parse_year(families[key].marriage_date),
                      'marriage') for key in person.family_spouse if key in families)
