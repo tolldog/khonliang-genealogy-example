@@ -1,10 +1,11 @@
 """Source-specific mappings for archive records and publication metadata."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Callable
 
 from ..gedcom_parser import parse_year
+from ..places import place_with_hints, precision
 
 
 @dataclass(frozen=True)
@@ -28,10 +29,11 @@ class NormalizedRecord:
     place_note: str | None = None
 
 
-def _fallback_place(raw, *, hint_country=None, hint_state=None, year=None):
-    # Until the place index is installed, retain only explicitly known geography.
-    return {'country': hint_country, 'admin1': hint_state,
-            'precision': 'state' if hint_state else ('country' if hint_country else None)}
+def _text_place(raw, *, hint_country=None, hint_state=None, year=None):
+    key = place_with_hints(raw, hint_country, hint_state)
+    return {'country': key.country or None, 'admin1': key.admin1 or None,
+            'admin2': key.admin2 or None, 'locality': key.locality or None,
+            'precision': precision(key) or None}
 
 
 def _person(name, role):
@@ -41,10 +43,10 @@ def _person(name, role):
 def _normalize(hit, normalizer, *, event, country=None, state=None, persons=(), publication=False):
     year = parse_year(hit.date)
     precise = hit.date if re.fullmatch(r'\d{4}-\d{2}-\d{2}', hit.date) else ''
-    place = (normalizer or _fallback_place)(hit.place, hint_country=country, hint_state=state,
-                                            year=year) if hit.place or country else {}
+    place = (normalizer or _text_place)(hit.place, hint_country=country, hint_state=state,
+                                       year=year) if hit.place or country or state else {}
     if not isinstance(place, dict):
-        place = vars(place)
+        place = asdict(place)
     return NormalizedRecord(
         hit.external_id, hit.url, event, year, precise, tuple(persons), place.get('place_id'),
         place.get('country'), place.get('admin1'), place.get('admin2'), place.get('locality'),

@@ -18,6 +18,9 @@ from .external.http import PoliteClient, RateLimited
 from .fit_judge import Candidate, FitJudge, person_profile, prepare_geography
 from .gedcom_parser import GedcomTree, Person
 from .graph_clusters import TreeGraph
+from . import place_queries, place_spatial
+from .places import graph_location
+from .presence import Presence, PresenceIndex, PresenceSettings
 from .queries import person_card, resolve_person
 from .research_avenues import ResearchPlanner
 from .surname_lines import lines_for, surname_lines
@@ -82,11 +85,14 @@ class ResearchWorkflow:
         self, tree: GedcomTree, store: EvidenceStore, tree_name: str = "default", *,
         external: dict | None = None, current_year: int | None = None,
         clients: dict | None = None, forest=None, fit_judge=None,
+        presence_settings: PresenceSettings | None = None,
     ):
         self.tree = tree
         self.store = store
         self.tree_name = tree_name
-        self.planner = ResearchPlanner(tree, current_year)
+        self.planner = ResearchPlanner(tree, current_year, normalize_place=store.normalize_place)
+        self._presence = PresenceIndex(tree, store, tree_name, presence_settings,
+                                       self.planner.current_year)
         self._external = dict(external or {})
         self._clients = dict(clients or {})
         self.forest = forest
@@ -99,9 +105,12 @@ class ResearchWorkflow:
     ) -> "ResearchWorkflow":
         path = Path(config["app"].get("evidence_db", "data/evidence.db")).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        store = EvidenceStore(str(path))
-        return cls(tree, store, tree_name, external=config.get("external"), forest=forest,
-                   fit_judge=fit_judge or FitJudge.from_config(config, store))
+        store = EvidenceStore(str(path), gazetteer=config["app"].get("gazetteer_db"))
+        return cls(
+            tree, store, tree_name, external=config.get("external"), forest=forest,
+            fit_judge=fit_judge or FitJudge.from_config(config, store),
+            presence_settings=PresenceSettings(**config["app"].get("presence", {})),
+        )
 
     def for_tree(self, tree: GedcomTree, tree_name: str) -> "ResearchWorkflow":
         """Same store and external settings, bound to another parsed tree."""
@@ -109,6 +118,7 @@ class ResearchWorkflow:
             tree, self.store, tree_name, external=self._external,
             current_year=self.planner.current_year, clients=self._clients,
             forest=self.forest, fit_judge=self.fit_judge,
+            presence_settings=self._presence.settings,
         )
 
     def _optional_person(self, name, xref):
@@ -137,6 +147,7 @@ class ResearchWorkflow:
     def _verifier(self) -> TreeVerifier:
         return TreeVerifier(
             self.tree, self.planner.current_year, self.store.verification_overlay(self.tree_name),
+            place_session=self.store.place_session,
         )
 
     def _confidence(
@@ -272,17 +283,103 @@ class ResearchWorkflow:
         )
         return {"xref": xref, "count": len(lines), "lines": lines}
 
+    def build_presence(self) -> dict:
+        return self._presence.build_presence()
+
+    def normalize_place(self, raw, *, hint_country=None, hint_state=None, year=None):
+        return self.store.normalize_place(
+            raw, hint_country=hint_country, hint_state=hint_state, year=year,
+        )
+
+    def _place_ancestors(self, ancestors_of):
+        if not ancestors_of:
+            return None
+        root = self._person_ref(ancestors_of)
+        return {p.xref for _, p in self.tree.get_ancestor_generations(
+            root.xref, generations=len(self.tree.persons),
+        )}
+
+    def people_by_place(self, country=None, admin1=None, admin2=None, locality=None, near=None,
+                        start=None, end=None, min_confidence=0.0, include_inferred=True,
+                        ancestors_of=None, sort="confidence", limit=50):
+        return place_queries.people_by_place(
+            self._presence, country=country, admin1=admin1, admin2=admin2, locality=locality,
+            near=near, start=start, end=end, min_confidence=min_confidence,
+            include_inferred=include_inferred, ancestors=self._place_ancestors(ancestors_of),
+            sort=sort, limit=limit,
+        )
+
+    def events_by_place(self, event_type=None, country=None, admin1=None, admin2=None,
+                        locality=None, near=None, start=None, end=None, min_confidence=0.0,
+                        ancestors_of=None, sort="year", limit=50):
+        return place_queries.people_by_place(
+            self._presence, country=country, admin1=admin1, admin2=admin2, locality=locality,
+            near=near, start=start, end=end, min_confidence=min_confidence,
+            ancestors=self._place_ancestors(ancestors_of), sort=sort, limit=limit,
+            events=True, event_type=event_type,
+        )
+
+    def probable_locations(self, xref):
+        return place_queries.timeline(self._presence, self._person_ref(xref).xref)
+
+    def nearest_presence(self, xref, year):
+        return min((p for p in self.probable_locations(xref)
+                    if p["start_year"] is not None and p["end_year"] is not None),
+                   key=lambda p: (max(p["start_year"] - year, year - p["end_year"], 0),
+                                  -p["confidence"]), default=None)
+
+    def place_summary(self, ancestors_of=None, group="country", by="century"):
+        return place_queries.place_summary(
+            self._presence, self._place_ancestors(ancestors_of), group, by,
+        )
+
+    def rank_sources(self, xref):
+        presences = [Presence.from_row(row) for row in self.probable_locations(xref)]
+        return place_queries.rank_sources(presences, place_queries.source_coverages())
+
+    def coverage_report(self, ancestors_of=None):
+        return place_queries.coverage_report(
+            self._presence, self._place_ancestors(ancestors_of), place_queries.source_coverages(),
+        )
+
+    def home_ranges(self, xref):
+        return place_spatial.home_ranges(
+            self.probable_locations(xref), self._presence.settings.home_radius_km,
+        )
+
+    def migrations(self, ancestors_of=None):
+        return place_spatial.migrations(self._presence, self._place_ancestors(ancestors_of))
+
+    def neighbourhoods(self, start, end, radius_km=25, min_people=3):
+        return place_spatial.neighbourhoods(self._presence, start, end, radius_km, min_people)
+
     def _graph(self) -> TreeGraph:
         return TreeGraph(self.tree, self.store.verification_overlay(self.tree_name))
 
     def graph_clusters(self, kinds=None, min_size=3, place="", decade=None, limit=50) -> list[dict]:
-        graph = self._graph()
-        return [
-            cluster.to_dict() | {"search_keys": graph.search_keys(cluster)}
-            for cluster in graph.clusters(
-                kinds, min_size, place=place, decade=decade, limit=limit,
+        selected = (kinds,) if isinstance(kinds, str) else tuple(kinds or ())
+        geo = "geo_neighbourhood" in selected
+        legacy = tuple(kind for kind in selected if kind != "geo_neighbourhood")
+        result = []
+        if kinds is None or legacy:
+            graph = self._graph()
+            result.extend(
+                cluster.to_dict() | {"search_keys": graph.search_keys(cluster)}
+                for cluster in graph.clusters(
+                    legacy or None, min_size, place=place, decade=decade, limit=limit,
+                )
             )
-        ]
+        if geo and (limit is None or len(result) < limit):
+            start = 0 if decade is None else decade // 10 * 10
+            end = 9999 if decade is None else start + 9
+            location = graph_location(place, query=True)
+            for row in self.neighbourhoods(start, end, min_people=max(2, min_size)):
+                if not location or any(set(location) <= set(graph_location(p, query=True))
+                                       for p in row["places"]):
+                    result.append({"kind": "geo_neighbourhood", **row})
+                    if limit is not None and len(result) >= limit:
+                        break
+        return result
 
     def graph_anomalies(self, kinds=None, limit=100) -> list[dict]:
         return self._graph().anomalies(limit, kinds=kinds)

@@ -127,6 +127,9 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "6. Plan work: `graph_clusters` finds groups and `graph_anomalies` flags "
                 "suspect patterns. `tasks_sync` queues leads, `task_list` shows open work, "
                 "`task_update` records progress, and `fit_review` adds ranked identity leads.",
+                "Location research: `people_by_place`, `events_by_place`, `probable_locations`, "
+                "`nearest_presence`, `place_summary`, `home_ranges`, `migrations`, "
+                "`neighbourhoods`, `rank_sources`, and `coverage_report`.",
                 "7. Gather and review: `external_lookup` finds leads (see topic=integrations); "
                 "`evidence_add` and `evidence_search` manage evidence. `judge_person_fit` ranks "
                 "candidate records as leads, not confirmations. Use `assertion_add` "
@@ -168,6 +171,11 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 "evidence_add, evidence_search, external_lookup, assertion_add, assertion_update, "
                 "correction_add, corrections_list, correction_update, "
                 "research_brief, snapshot_register, judge_person_fit, fit_review."
+            )
+            tools.append(
+                "PLACE RESEARCH: people_by_place, events_by_place, probable_locations, "
+                "nearest_presence, place_summary, home_ranges, migrations, neighbourhoods, "
+                "rank_sources, coverage_report."
             )
         if training:
             tools.append("TRAINING / introspection: " + ", ".join(training) + ".")
@@ -504,6 +512,76 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 raise ValueError("Format must be 'markdown' or 'json'.")
 
         @workflow_tool
+        def people_by_place(
+            country: str | None = None, admin1: str | None = None, admin2: str | None = None,
+            locality: str | None = None, near: tuple[float, float, float] | None = None,
+            start: int | None = None, end: int | None = None, min_confidence: float = 0,
+            include_inferred: bool = True, ancestors_of: str | None = None,
+            sort: str = "confidence", limit: int = 50,
+        ) -> str:
+            """Find people by known or probable location; near is latitude, longitude, km."""
+            return json_result(self.workflow.people_by_place(
+                country, admin1, admin2, locality, near, start, end, min_confidence,
+                include_inferred, ancestors_of, sort, limit,
+            ))
+
+        @workflow_tool
+        def events_by_place(
+            event_type: str | None = None, country: str | None = None, admin1: str | None = None,
+            admin2: str | None = None, locality: str | None = None,
+            near: tuple[float, float, float] | None = None, start: int | None = None,
+            end: int | None = None, min_confidence: float = 0, ancestors_of: str | None = None,
+            sort: str = "year", limit: int = 50,
+        ) -> str:
+            """Find documented life events by type, place/radius, and period."""
+            return json_result(self.workflow.events_by_place(
+                event_type, country, admin1, admin2, locality, near, start, end, min_confidence,
+                ancestors_of, sort, limit,
+            ))
+
+        @workflow_tool
+        def place_summary(ancestors_of: str = "", group: str = "country",
+                          by: str = "century") -> str:
+            """Count people and ancestor-years by region and period, direct versus inferred."""
+            return json_result(self.workflow.place_summary(ancestors_of, group, by))
+
+        @workflow_tool
+        def probable_locations(xref: str) -> str:
+            """Show documented and inferred presences for one person, in time order."""
+            return json_result(self.workflow.probable_locations(xref))
+
+        @workflow_tool
+        def nearest_presence(xref: str, year: int) -> str:
+            """Find the best dated location hypothesis for a year."""
+            return json_result(self.workflow.nearest_presence(xref, year))
+
+        @workflow_tool
+        def rank_sources(xref: str) -> str:
+            """Rank source coverage against a person's places and dates."""
+            return json_result(self.workflow.rank_sources(xref))
+
+        @workflow_tool
+        def coverage_report(ancestors_of: str = "") -> str:
+            """Show ancestor-years covered by each research source."""
+            return json_result(self.workflow.coverage_report(ancestors_of))
+
+        @workflow_tool
+        def home_ranges(xref: str) -> str:
+            """Show dated spatial home ranges, including uncertainty radii."""
+            return json_result(self.workflow.home_ranges(xref))
+
+        @workflow_tool
+        def migrations(ancestors_of: str = "") -> str:
+            """Find well-separated chronological home ranges for a line or tree."""
+            return json_result(self.workflow.migrations(ancestors_of))
+
+        @workflow_tool
+        def neighbourhoods(start: int, end: int, radius_km: float = 25,
+                           min_people: int = 3) -> str:
+            """Find co-located families and neighbours in a period for FAN research."""
+            return json_result(self.workflow.neighbourhoods(start, end, radius_km, min_people))
+
+        @workflow_tool
         def verify_tree(
             name: str = "", generations: int = 12, grades: str = "",
             limit: int = 30, format: str = "markdown", record: bool = True,
@@ -562,7 +640,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         ) -> str:
             """Find graph clusters and FAN search keys in the GEDCOM and its research overlay.
 
-            kinds: comma-separated place_decade, shared_record, name_set (empty for all).
+            kinds: place_decade, shared_record, name_set, geo_neighbourhood (last is opt-in).
             """
             return json_result(self.workflow.graph_clusters(
                 kinds=csv(kinds) or None, min_size=min_size, place=place,

@@ -5,7 +5,9 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+from .gedcom_parser import parse_year
 from .overlay import VerificationOverlay
+from .place_store import PlaceCache, PlaceIngestion, gazetteer_path, initialize as initialize_places
 from .source_storage import MIGRATION, SourceStorage
 
 _EVIDENCE_KINDS = frozenset({
@@ -19,6 +21,7 @@ _ASSERTION_STATUSES = frozenset({"proposed", "supported", "refuted", "confirmed"
 _TASK_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "wontfix"})
 _CORRECTION_STATUSES = frozenset({"open", "applied_in_ancestry", "rejected"})
 _EDGE_KINDS = frozenset({"parent_child", "spouse"})
+PLACE_PREDICATES = frozenset({"birth_place", "death_place", "residence"})
 # Row by id, restricted to a tree unless the tree name is empty.
 _SCOPED = "SELECT * FROM {} WHERE id = ? AND (? = '' OR tree_name = ?)"
 
@@ -196,8 +199,10 @@ def _require_row(db, sql, params, label):
 class EvidenceStore(SourceStorage):
     """Store evidence, verification history, and research work in a SQLite file."""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, gazetteer=None):
         self._db_path = db_path
+        self.gazetteer = gazetteer_path(db_path, gazetteer)
+        self._place_cache = PlaceCache()
         with closing(self._connect()) as db, db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(_SCHEMA)
@@ -228,6 +233,22 @@ class EvidenceStore(SourceStorage):
                 self._fts = False
             else:
                 self._fts = True
+            self.presence_rtree = initialize_places(db)
+            db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (?)", (5,))
+
+    @contextmanager
+    def place_session(self):
+        """Read cached places without a write lock; reuse one lookup session for a batch."""
+        with closing(self._connect()) as db, db, PlaceIngestion(
+            db, self.gazetteer, shared=self._place_cache,
+        ) as places:
+            yield places.normalize_place
+        self._place_cache.update(places.generation, places.requests)
+
+    def normalize_place(self, raw, *, hint_country=None, hint_state=None, year=None):
+        """Resolve and cache a place using the same rules as GEDCOM ingestion."""
+        with self.place_session() as normalize:
+            return normalize(raw, hint_country=hint_country, hint_state=hint_state, year=year)
 
     def _connect(self):
         db = sqlite3.connect(self._db_path, timeout=30)
@@ -279,6 +300,9 @@ class EvidenceStore(SourceStorage):
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (kind, title, url, system, external_id, date, place, text, snippet,
                       json.dumps({} if metadata is None else metadata), _now())).lastrowid
+                if place:
+                    with PlaceIngestion(db, self.gazetteer) as places:
+                        places.attach("evidence", evidence_id, place, year=parse_year(date))
                 if self._fts:
                     db.execute("""
                         INSERT INTO evidence_fts (rowid, title, snippet, text) VALUES (?, ?, ?, ?)
@@ -383,6 +407,9 @@ class EvidenceStore(SourceStorage):
                 INSERT INTO assertion_evidence (assertion_id, evidence_id) VALUES (?, ?)
                 ON CONFLICT DO NOTHING
             """, ((assertion_id, evidence_id) for evidence_id in evidence_ids))
+            if predicate in PLACE_PREDICATES and obj:
+                with PlaceIngestion(db, self.gazetteer) as places:
+                    places.attach("assertion", assertion_id, obj)
             return assertion_id
 
     @staticmethod

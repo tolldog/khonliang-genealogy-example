@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from genealogy_agent.confidence import ConfidenceMap, location_order, verification_priority
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.places import parse_place, place_proximity, text_place
 from genealogy_agent.overlay import VerificationOverlay
 from genealogy_agent.surname_lines import surname_lines
 
@@ -31,20 +32,6 @@ AVENUE_KINDS = (
     "conflict", "immigrant", "dead_end", "census_gap", "unsourced_vital", "missing_vital",
     "surname_line",
 )
-
-_US_STATES = (
-    "Alabama AL;Alaska AK;Arizona AZ;Arkansas AR;California CA;Colorado CO;Connecticut CT;"
-    "Delaware DE;District of Columbia DC;Florida FL;Georgia GA;Hawaii HI;Idaho ID;Illinois IL;"
-    "Indiana IN;Iowa IA;Kansas KS;Kentucky KY;Louisiana LA;Maine ME;Maryland MD;Massachusetts MA;"
-    "Michigan MI;Minnesota MN;Mississippi MS;Missouri MO;Montana MT;Nebraska NE;Nevada NV;"
-    "New Hampshire NH;New Jersey NJ;New Mexico NM;New York NY;North Carolina NC;North Dakota ND;"
-    "Ohio OH;Oklahoma OK;Oregon OR;Pennsylvania PA;Rhode Island RI;South Carolina SC;"
-    "South Dakota SD;Tennessee TN;Texas TX;Utah UT;Vermont VT;Virginia VA;Washington WA;"
-    "West Virginia WV;Wisconsin WI;Wyoming WY"
-)
-_STATE_NAMES = tuple(state.rsplit(" ", 1)[0].lower() for state in _US_STATES.split(";"))
-_STATE_CODES = {state.rsplit(" ", 1)[1] for state in _US_STATES.split(";")}
-_US_COUNTRY = {"usa", "u s a", "us", "u s", "united states", "united states of america"}
 
 _REGION_RECORDS = {
     "germany": (
@@ -66,63 +53,14 @@ _REGION_RECORDS = {
         "National and county archives: census returns, probate calendars and land records",
     ),
 }
-_REGION_NAMES = {
-    "germany": (
-        "germany", "deutschland", "pfalz", "palatinate", "baden", "württemberg", "wurttemberg",
-        "kraichgau", "prussia", "preußen", "bavaria", "bayern", "hessen", "hesse", "rhineland",
-    ),
-    "switzerland": (
-        "switzerland", "schweiz", "suisse", "svizzera", "zurich", "zürich", "bern", "berne",
-        "aargau", "appenzell", "basel", "fribourg", "genève", "geneva", "glarus", "graubünden",
-        "jura", "lucerne", "luzern", "neuchâtel", "nidwalden", "obwalden", "schaffhausen",
-        "schwyz", "solothurn", "st gallen", "ticino", "thurgau", "uri", "valais", "vaud", "zug",
-    ),
-    "france_flanders": (
-        "france", "flanders", "flandre", "vlaanderen", "alsace", "belgium", "belgique",
-    ),
-    "britain_ireland": ("england", "ireland", "scotland", "wales", "united kingdom"),
-    "other_foreign": (
-        "canada", "mexico", "netherlands", "holland", "austria", "poland", "italy", "spain",
-        "portugal", "sweden", "norway", "finland", "denmark", "iceland", "russia", "ukraine",
-        "czech republic", "bohemia", "hungary", "greece", "turkey", "romania", "australia",
-        "new zealand", "brazil", "argentina", "china", "japan", "india", "philippines",
-        "south africa",
-    ),
-}
+_RECORD_REGIONS = {"US": "us", "DE": "germany", "CH": "switzerland",
+                   "FR": "france_flanders", "BE": "france_flanders",
+                   "IE": "britain_ireland", "GB": "britain_ireland"}
 
 
-def _place_key(place: str) -> str:
-    return re.sub(r"[^\w]+", " ", place.lower()).strip()
-
-
-_REGION_BY_NAME = {
-    _place_key(name): region for region, names in _REGION_NAMES.items() for name in names
-}
-
-
-def _region(place: str) -> str:
-    parts = [part.strip() for part in place.split(",") if part.strip()]
-    for i, part in enumerate(reversed(parts)):
-        key = _place_key(part)
-        if key in _US_COUNTRY:
-            return "us"
-        if key in _REGION_BY_NAME:
-            return _REGION_BY_NAME[key]
-        if key in _STATE_NAMES or part in _STATE_CODES:
-            return "us"
-        # Some exports use one locality/region phrase without commas.
-        if i == 0:
-            if any(key.endswith(f" {country}") for country in _US_COUNTRY):
-                return "us"
-            padded = f" {key} "
-            for name, region in _REGION_BY_NAME.items():
-                if f" {name} " in padded:
-                    return region
-            if any(key.endswith(f" {state}") for state in _STATE_NAMES):
-                return "us"
-            if part.split() and part.split()[-1] in _STATE_CODES:
-                return "us"
-    return ""
+def _record_region(raw):
+    country = parse_place(raw).country
+    return _RECORD_REGIONS.get(country, "other_foreign" if country else "")
 
 
 def _years_label(years: Iterable[int]) -> str:
@@ -211,7 +149,7 @@ class _Evidence:
         events = [(person.birth_place, birth),
                   *((residence.place, residence.year) for residence in person.residences),
                   (person.death_place, death)]
-        places = [(place, year, _region(place)) for place, year in events if place]
+        places = [(place, year, _record_region(place)) for place, year in events if place]
         us_years = sorted((year, region == "us") for _, year, region in places
                           if year is not None and region)
         census_years = []
@@ -248,7 +186,7 @@ class _Evidence:
                 f"({p.citations.get('DEAT', 0)} citations).")
 
     def records(self, place: str) -> List[str]:
-        region = _region(place)
+        region = _record_region(place)
         if region != "us":
             return list(_REGION_RECORDS.get(region, (
                 "Local civil birth, marriage and death registers; parish registers",
@@ -276,8 +214,10 @@ class _Evidence:
 
 
 class ResearchPlanner:
-    def __init__(self, tree: GedcomTree, current_year: Optional[int] = None):
+    def __init__(self, tree: GedcomTree, current_year: Optional[int] = None, *,
+                 normalize_place=None):
         self.tree = tree
+        self._normalize_place = normalize_place or (lambda raw, **_: text_place(raw))
         self.current_year = date.today().year if current_year is None else current_year
 
     def avenues(
@@ -444,7 +384,7 @@ class ResearchPlanner:
 
     def _immigrant(self, e: _Evidence, generation: Optional[int]) -> Optional[Avenue]:
         p = e.person
-        birthplace_region = _region(p.birth_place)
+        birthplace_region = _record_region(p.birth_place)
         if not birthplace_region:
             return None
         outbound = birthplace_region == "us"
@@ -452,7 +392,11 @@ class ResearchPlanner:
                         if region and (region != "us") == outbound]
         if not destinations:
             return None
-        destination, year = min(destinations, key=lambda event: event[1] or float("inf"))
+        origin = self._normalize_place(p.birth_place, year=e.birth)
+        destination, year = min(destinations, key=lambda event: (
+            event[1] or float("inf"),
+            place_proximity(origin, self._normalize_place(event[0], year=event[1])),
+        ))
         # For an outbound move the foreign evidence is the destination, not the origin.
         records = [
             "Passenger arrival and departure lists; border crossings where applicable",
@@ -471,7 +415,7 @@ class ResearchPlanner:
                          and (year is None or when <= year)]
         if (not outbound and max(foreign_years, default=0) <= 1808
             and (year or e.death or self.current_year) >= 1727
-            and any(re.search(r"\b(?i:Pennsylvania)\b|\bPA\b", place)
+            and any(parse_place(place).admin1 == "pennsylvania"
                     for place, _, region in e.places if region == "us")):
             records.append("Strassburger & Hinke, Pennsylvania German Pioneers (1727–1808 lists)")
         destination_year = f" ({year})" if year else " (undated)"
@@ -497,7 +441,7 @@ class ResearchPlanner:
             score -= 0.12
         records = e.records(e.place)
         queries = [_query(p, e.place, e.birth or e.death, "parents baptism marriage")]
-        if e.us_place and _region(e.place) != "us":
+        if e.us_place and _record_region(e.place) != "us":
             records.extend(e.records(e.us_place))
             year = next((y for _, y, region in e.places if region == "us" and y), None)
             queries.append(_query(p, e.us_place, year, "marriage death parents"))

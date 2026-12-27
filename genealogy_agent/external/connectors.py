@@ -7,6 +7,7 @@ from typing import Literal, Protocol
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
+from ..places import Coverage
 from . import ExternalHit as Hit
 from .http import DEFAULT_USER_AGENT, PoliteClient
 from .loc_newspapers import NEWSPAPER_API, LocNewspapersClient
@@ -39,7 +40,7 @@ Storage = Literal['full', 'metadata', 'none']
 class SourceConnector(Protocol):
     name: str
     record_types: tuple[str, ...]
-    regions: tuple[str, ...]
+    coverage: tuple[Coverage, ...]
     daily_budget: int
     min_interval_s: float
     storage: Storage
@@ -96,9 +97,7 @@ class Connector:
     manual_link: Callable[[dict], str] | None = None
 
     @property
-    def coverage(self):
-        from ..places import Coverage
-
+    def coverage(self) -> tuple[Coverage, ...]:
         subdivisions = {
             'open_archives': {'NL': _DUTCH_PROVINCES, 'BE': (), 'DE': (),
                               'FR': (), 'SR': ()},
@@ -106,7 +105,8 @@ class Connector:
             'ddb': {'DE': _GERMAN_STATES},
         }.get(self.name, {region: () for region in self.regions})
         return tuple(Coverage(country=region, admin1=area, start_year=self.years[0],
-                              end_year=self.years[1], record_types=self.record_types)
+                              end_year=self.years[1], record_types=self.record_types,
+                              density=0.25 if region == '*' else 1.0)
                      for region, areas in subdivisions.items() for area in areas or (None,))
 
 

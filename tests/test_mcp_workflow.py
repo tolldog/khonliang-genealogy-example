@@ -17,6 +17,9 @@ WORKFLOW_TOOLS = {
     "evidence_add", "evidence_search", "external_lookup", "assertion_add", "assertion_update",
     "correction_add", "corrections_list", "correction_update", "research_brief",
     "snapshot_register", "graph_clusters", "graph_anomalies", "judge_person_fit", "fit_review",
+    "people_by_place", "events_by_place", "probable_locations", "nearest_presence",
+    "place_summary", "home_ranges", "migrations", "neighbourhoods", "rank_sources",
+    "coverage_report",
 }
 
 
@@ -74,6 +77,16 @@ def test_confidence_report_renders_branch_as_json_and_markdown(create_tools, wor
     assert result["histogram_by_generation"]["1"] == verify["histogram"]
     assert result["trend"]["latest"]["run_id"] == verify["run_id"]
     assert "Relationship confidence" in report(xref="@I3@")
+
+
+def test_place_tools_filter_and_return_documented_events(create_tools, workflow):
+    tools = create_tools(workflow=workflow)
+    results = json.loads(tools["events_by_place"](event_type="birth", admin1="IL", limit=1))
+    event, = results
+    assert event["admin1"] == "illinois" and event["event_type"] == "birth"
+    assert any(p["source_ref"] == event["source_ref"] for p in json.loads(
+        tools["probable_locations"](xref=event["xref"]),
+    ))
 
 
 def test_graph_tools_filter_clusters_and_anomalies(create_tools, workflow):

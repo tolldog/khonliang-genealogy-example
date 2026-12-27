@@ -14,6 +14,7 @@ Scoring weights:
 
 import re
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -21,6 +22,7 @@ from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.forest import QualifiedPerson, TreeForest
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.names import name_match, surname_keys, surname_match
+from genealogy_agent.places import place_similarity, text_place
 
 
 @dataclass
@@ -100,22 +102,23 @@ class CrossMatcher:
                     surname_index_b[key].add(person.xref)
 
         candidates: List[MatchCandidate] = []
-        for person_a in ta.persons.values():
-            a_variants = aliases_a.get(person_a.xref, ())
-            xrefs = {xref for surname in (person_a.surname, *a_variants)
-                     for key in surname_keys(surname) for xref in surname_index_b.get(key, ())}
-            for xref in sorted(xrefs):
-                person_b = tb.persons[xref]
-                b_variants = aliases_b.get(xref, ())
-                if surname_match(person_a.surname, person_b.surname,
-                                 a_variants=a_variants, b_variants=b_variants).score < .7:
-                    continue
-                match = self.score_pair(
-                    person_a, person_b, ta, tb, tree_a, tree_b,
-                    name_variants=(a_variants, b_variants),
-                )
-                if match.score >= min_score:
-                    candidates.append(match)
+        with self._place_session() as normalize_place:
+            for person_a in ta.persons.values():
+                a_variants = aliases_a.get(person_a.xref, ())
+                xrefs = {xref for surname in (person_a.surname, *a_variants)
+                         for key in surname_keys(surname) for xref in surname_index_b.get(key, ())}
+                for xref in sorted(xrefs):
+                    person_b = tb.persons[xref]
+                    b_variants = aliases_b.get(xref, ())
+                    if surname_match(person_a.surname, person_b.surname,
+                                     a_variants=a_variants, b_variants=b_variants).score < .7:
+                        continue
+                    match = self.score_pair(
+                        person_a, person_b, ta, tb, tree_a, tree_b,
+                        name_variants=(a_variants, b_variants), normalize_place=normalize_place,
+                    )
+                    if match.score >= min_score:
+                        candidates.append(match)
 
         # Sort by score descending
         candidates.sort(key=lambda m: -m.score)
@@ -144,7 +147,7 @@ class CrossMatcher:
         self,
         a: Person, b: Person,
         tree_a: GedcomTree, tree_b: GedcomTree,
-        name_a: str, name_b: str, *, name_variants=None,
+        name_a: str, name_b: str, *, name_variants=None, normalize_place=None,
     ) -> MatchCandidate:
         """Score a pair of persons across all dimensions."""
         if name_variants is None:
@@ -153,7 +156,7 @@ class CrossMatcher:
         ns = name_match(a.given_name, a.surname, b.given_name, b.surname, a_sex=a.sex, b_sex=b.sex,
                         a_variants=name_variants[0], b_variants=name_variants[1]).score
         ds = self._date_score(a, b)
-        ps = self._place_score(a, b)
+        ps = self._place_score(a, b, normalize_place)
         fs = self._family_score(a, b, tree_a, tree_b)
         conflicts = self._detect_conflicts(a, b)
 
@@ -196,21 +199,16 @@ class CrossMatcher:
             return 0.7
         return max(0.0, 1.0 - diff * 0.1)
 
-    def _place_score(self, a: Person, b: Person) -> float:
-        """Score place overlap via token intersection."""
-        places_a = self._place_tokens(a)
-        places_b = self._place_tokens(b)
+    def _place_session(self):
+        return self._evidence_store.place_session() if self._evidence_store else nullcontext(
+            text_place)
 
-        if not places_a or not places_b:
-            return 0.3  # neutral if no place data
-
-        intersection = places_a & places_b
-        union = places_a | places_b
-
-        if not union:
-            return 0.3
-
-        return len(intersection) / len(union)
+    def _place_score(self, a: Person, b: Person, normalize=None) -> float:
+        left, right = (a.birth_place, a.death_place), (b.birth_place, b.death_place)
+        if normalize is not None:
+            return place_similarity(left, right, normalize)
+        with self._place_session() as normalize:
+            return place_similarity(left, right, normalize)
 
     def _family_score(
         self, a: Person, b: Person,
@@ -291,14 +289,3 @@ class CrossMatcher:
         match = re.search(r"\d{4}", date_str)
         return int(match.group()) if match else None
 
-    @staticmethod
-    def _place_tokens(person: Person) -> set:
-        """Extract normalized place tokens from birth and death places."""
-        tokens = set()
-        for place in [person.birth_place, person.death_place]:
-            if place:
-                for part in place.split(","):
-                    cleaned = part.strip().lower()
-                    if cleaned and len(cleaned) > 1:
-                        tokens.add(cleaned)
-        return tokens
