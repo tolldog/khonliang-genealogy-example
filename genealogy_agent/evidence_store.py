@@ -268,13 +268,12 @@ class EvidenceStore(SourceStorage):
 
     @staticmethod
     def _migrate_record_clusters(db):
-        if db.execute("SELECT 1 FROM schema_version WHERE version = 3").fetchone() is None:
-            db.execute(_CLUSTER_SCHEMA)
-            db.execute("""
-                CREATE INDEX IF NOT EXISTS record_clusters_scope
-                ON record_clusters (tree, snapshot_hash, mode, scope_key)
-            """)
-            db.execute("INSERT INTO schema_version (version) VALUES (3)")
+        db.execute(_CLUSTER_SCHEMA)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS record_clusters_scope
+            ON record_clusters (tree, snapshot_hash, mode, scope_key)
+        """)
+        db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (3)")
 
     def record_cluster_inputs(self, tree_name):
         """Read the active tree's evidence, hits and exclusions in one transaction."""

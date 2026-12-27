@@ -142,6 +142,19 @@ def test_overlay_records_are_ranked_and_clusters_persist_by_scope(tmp_path):
     assert persisted[0] == 2
 
 
+def test_record_cluster_migration_repairs_a_higher_version_database(tmp_path):
+    workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
+    with workflow.store._transaction(write=True) as db:
+        db.execute("DROP TABLE record_clusters")
+        db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (5)")
+    workflow.store = EvidenceStore(str(tmp_path / "overlay.db"))
+    populated = workflow.cluster_records("identity")["clusters"]
+    assert populated[0]["members"][0]["ref"] == "@I1@"
+    with workflow.store._transaction() as db:
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM record_clusters").fetchone()[0] == 1
+
+
 def test_source_hits_use_the_search_tree_and_participant_roles(tmp_path):
     workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
     with workflow.store._transaction(write=True) as db:
@@ -252,6 +265,40 @@ def test_married_names_follow_each_marriage(tmp_path):
     remarried = replace(profile, spouses=(*profile.spouses, new_spouse))
     assert remarried.names_at(1867)[0][:2] == ("Cora", "Reed")
     assert "Toll" not in {n[1] for n in remarried.names_at(1867)}
+
+
+def test_neighborhood_radius_requires_overlapping_family_periods(tmp_path, monkeypatch):
+    coords = {"Riverton": 41.00, "Hilltown": 41.08, "Lakeside": 41.15}
+
+    def normalize(raw, year=None):
+        return _place(raw.partition(",")[0], coords[raw.partition(",")[0]]) if raw else None
+
+    monkeypatch.setattr(inputs, "normalize_place", normalize)
+    rows = []
+    for i, (city, marriage) in enumerate(
+        (("Riverton", 1845), ("Hilltown", 1847), ("Lakeside", 1849), ("Riverton", 1910)),
+    ):
+        man, woman, child = (f"I{i}{j}" for j in range(3))
+        rows.extend((
+            _gedcom_person(man, "Hector", f"Name{i}", "M", marriage - 24, city),
+            _gedcom_person(woman, "Mira", f"Other{i}", "F", marriage - 23, city),
+            _gedcom_person(child, "Alex", f"Name{i}", "M", marriage + 10, city),
+            _gedcom_family(f"F{i}", man, woman, child, marriage, city),
+        ))
+    workflow = _workflow(tmp_path, "".join(rows))
+    broad = workflow.cluster_records("community", "person", xref="@I00@")["clusters"][0]
+    assert {m["family"] for m in broad["members"]} == {"@F0@", "@F1@", "@F2@"}
+    narrow = workflow.cluster_records(
+        "community", "person", xref="@I00@", radius_km=5,
+    )["clusters"][0]
+    assert [m["family"] for m in narrow["members"]] == ["@F0@"]
+
+
+def test_blocking_crosses_a_country_border_only_for_nearby_coordinates():
+    a = _observation("a", place=_place(country="united states"))
+    b = _observation("b", place=_place(lat=42, country="canada"))
+    c = _observation("c", place=_place(lat=46, country="mexico"))
+    assert list(candidate_pairs([a, b, c])) == [(0, 1)]
 
 
 def test_blocking_at_twelve_thousand_observations():
