@@ -1,5 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -10,6 +11,22 @@ from genealogy_agent.verification import EdgeScore, Signal
 @pytest.fixture
 def store(tmp_path):
     return EvidenceStore(str(tmp_path / "overlay.sqlite3"))
+
+
+def test_newer_schema_without_fit_cache_recreates_it_without_downgrading(tmp_path):
+    path = str(tmp_path / "overlay.sqlite3")
+    EvidenceStore(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE fit_judgments")
+        db.execute("INSERT INTO schema_version (version) VALUES (99)")
+
+    key = ("@I1@", "synthetic-profile", "synthetic-record", "test-model", "1")
+    judgment = [{"fit": "possibly", "confidence": 0.5}, 1.0]
+    EvidenceStore(path).put_fit_judgment(key, judgment)
+
+    assert EvidenceStore(path).get_fit_judgment(key) == judgment
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone() == (99,)
 
 
 def test_snapshots_are_idempotent_within_tree(store, tmp_path):
