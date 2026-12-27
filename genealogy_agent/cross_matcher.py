@@ -21,6 +21,7 @@ from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.forest import QualifiedPerson, TreeForest
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.names import name_match, surname_keys, surname_match
+from genealogy_agent.places import place_similarity, text_place
 
 
 @dataclass
@@ -197,20 +198,9 @@ class CrossMatcher:
         return max(0.0, 1.0 - diff * 0.1)
 
     def _place_score(self, a: Person, b: Person) -> float:
-        """Score place overlap via token intersection."""
-        places_a = self._place_tokens(a)
-        places_b = self._place_tokens(b)
-
-        if not places_a or not places_b:
-            return 0.3  # neutral if no place data
-
-        intersection = places_a & places_b
-        union = places_a | places_b
-
-        if not union:
-            return 0.3
-
-        return len(intersection) / len(union)
+        normalize = self._evidence_store.normalize_place if self._evidence_store else text_place
+        return place_similarity((a.birth_place, a.death_place), (b.birth_place, b.death_place),
+                                normalize)
 
     def _family_score(
         self, a: Person, b: Person,
@@ -291,14 +281,3 @@ class CrossMatcher:
         match = re.search(r"\d{4}", date_str)
         return int(match.group()) if match else None
 
-    @staticmethod
-    def _place_tokens(person: Person) -> set:
-        """Extract normalized place tokens from birth and death places."""
-        tokens = set()
-        for place in [person.birth_place, person.death_place]:
-            if place:
-                for part in place.split(","):
-                    cleaned = part.strip().lower()
-                    if cleaned and len(cleaned) > 1:
-                        tokens.add(cleaned)
-        return tokens

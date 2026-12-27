@@ -101,6 +101,17 @@ async def test_confidence_report_reports_recorded_run_without_creating_one(harne
 
 
 @pytest.mark.asyncio
+async def test_place_skills_find_documented_events_and_their_people(harness):
+    people = await harness.call("people_by_place", {
+        "admin1": "IL", "include_inferred": False, "limit": 20,
+    })
+    births = await harness.call("events_by_place", {"admin1": "IL", "event_type": "birth"})
+    assert len(births["results"]) >= 2
+    assert {r["xref"] for r in births["results"]} <= {r["xref"] for r in people["results"]}
+    assert all(row["event_type"] == "birth" for row in births["results"])
+
+
+@pytest.mark.asyncio
 async def test_graph_skills_return_filtered_tree_results(harness, sample_gedcom_path):
     path = Path(sample_gedcom_path)
     path.write_text(path.read_text().replace(

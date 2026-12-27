@@ -43,8 +43,9 @@ from typing import Iterable, Optional
 
 from .gedcom_parser import Citation, Family, GedcomTree, Person, parse_year
 from .external.links import parse_apid
-from .names import fold, name_part, surname_match
+from .names import name_part, surname_match
 from .overlay import SUPPORTED, ResearchAssertion, VerificationOverlay
+from .places import parse_place, place_proximity, text_place
 from .source_quality import SourceClass, classify_source
 
 
@@ -96,43 +97,6 @@ ERA_STANDARDS = (
 )
 _PREMIUM_TIERS = frozenset({"scholarly", "original"})
 _DOCUMENT_POINTS = {"original": 2, "scholarly": 2, "derivative": 1}
-_STATES = dict(part.split(":") for part in (
-    "al:alabama|ak:alaska|az:arizona|ar:arkansas|ca:california|co:colorado|ct:connecticut|"
-    "de:delaware|dc:district of columbia|fl:florida|ga:georgia|hi:hawaii|id:idaho|"
-    "il:illinois|in:indiana|ia:iowa|ks:kansas|ky:kentucky|la:louisiana|me:maine|"
-    "md:maryland|ma:massachusetts|mi:michigan|mn:minnesota|ms:mississippi|mo:missouri|"
-    "mt:montana|ne:nebraska|nv:nevada|nh:new hampshire|nj:new jersey|nm:new mexico|"
-    "ny:new york|nc:north carolina|nd:north dakota|oh:ohio|ok:oklahoma|or:oregon|"
-    "pa:pennsylvania|ri:rhode island|sc:south carolina|sd:south dakota|tn:tennessee|"
-    "tx:texas|ut:utah|vt:vermont|va:virginia|wa:washington|wv:west virginia|"
-    "wi:wisconsin|wy:wyoming"
-).split("|"))
-_STATE_NAMES = frozenset(_STATES.values())
-_US = "united states"
-_US_ALIASES = frozenset({"us", "u s", "usa", "u s a", _US, "united states of america"})
-
-
-def _place_parts(place: str) -> tuple[str, ...]:
-    parts = [part for raw in place.split(",")
-             if (part := " ".join(re.sub(r"\bcounty\b|[^\w\s]", " ", fold(raw)).split()))]
-    if not parts:
-        return ()
-    if parts[-1] in _US_ALIASES:
-        parts[-1] = _US
-        if len(parts) >= 2:
-            parts[-2] = _STATES.get(parts[-2], parts[-2])
-    elif parts[-1] in _STATE_NAMES or (len(parts) > 1 and parts[-1] in _STATES):
-        parts[-1] = _STATES.get(parts[-1], parts[-1])
-        parts.append(_US)
-    return tuple(parts)
-
-
-def _jurisdiction(parts: tuple[str, ...]) -> tuple[str, str]:
-    if not parts:
-        return "", ""
-    country = parts[-1] if len(parts) > 1 or parts[-1] == _US else ""
-    region = parts[-2] if country == _US and len(parts) > 1 else ""
-    return country, region if region in _STATE_NAMES else ""
 
 
 class _Evidence:
@@ -158,9 +122,10 @@ class TreeVerifier:
 
     def __init__(
         self, tree: GedcomTree, current_year: Optional[int] = None,
-        overlay: VerificationOverlay | None = None,
+        overlay: VerificationOverlay | None = None, *, normalize_place=None,
     ):
         self.tree = tree
+        self._normalize_place = normalize_place or (lambda raw, **_: text_place(raw))
         self.overlay = overlay
         self.current_year = current_year if current_year is not None else date.today().year
         self._source_classes = {
@@ -444,34 +409,34 @@ class TreeVerifier:
                         f"Which birth, baptism, or household record identifies {pname} as "
                         f"{cname}'s {role}?")
 
-    @staticmethod
-    def _place_evidence(evidence: _Evidence, parent: Person, child: Person,
+    def _place_evidence(self, evidence: _Evidence, parent: Person, child: Person,
                         born: Optional[int], died: Optional[int], birth: Optional[int]) -> None:
-        child_place = _place_parts(child.birth_place)
-        country, state = _jurisdiction(child_place)
-        if birth is None or not child_place:
+        if birth is None or not child.birth_place:
             return
+        child_place = self._normalize_place(child.birth_place, year=birth)
         positive = negative = 0.0
         comparable = []
         dated_places = chain(((born, parent.birth_place), (died, parent.death_place)),
                              ((r.year, r.place) for r in parent.residences))
-        for year, place in dated_places:
-            if year is None or abs(year - birth) > 15 or not place:
+        for year, raw in dated_places:
+            if year is None or abs(year - birth) > 15 or not raw:
                 continue
-            parts = _place_parts(place)
-            other_country, other_state = _jurisdiction(parts)
-            if state and other_state:
-                value = 1.0 if state == other_state else -0.35
-            elif parts == child_place and parts != (_US,):
+            place = self._normalize_place(raw, year=year)
+            proximity = place_proximity(child_place, place, years_apart=abs(year - birth))
+            if child_place.lat is not None and place.lat is not None:
+                value = proximity if proximity > 0.5 else (proximity - 0.5) * 0.7
+            elif child_place.country == place.country and child_place.admin1 and (
+                child_place.admin1 == place.admin1
+            ):
                 value = 1.0
-            elif country and other_country:
-                value = 0.35 if country == other_country else -0.35
-            elif parts == (country,) or child_place == (other_country,):
-                value = 0.35
+            elif proximity == 0.5:
+                if not child_place.country or not place.country:
+                    continue
+                value = 0.35 if child_place.country == place.country else 0.0
             else:
-                continue
+                value = proximity if proximity > 0.5 else -0.35
             positive, negative = max(positive, value), min(negative, value)
-            comparable.append(f"{place} ({year})")
+            comparable.append(f"{raw} ({year})")
         if comparable:
             value = positive or negative
             question = (f"Which local birth or residence records put {parent.full_name} near "
@@ -557,10 +522,9 @@ class TreeVerifier:
                 yield "database", ids[0], page
 
     def _shared_records(self, a: Person, b: Person, evidence: _Evidence) -> None:
-        residences = {(r.year, _place_parts(r.place)) for r in a.residences if r.year and r.place}
+        residences = {(r.year, parse_place(r.place)) for r in a.residences if r.year and r.place}
         shared = min(((r.year, r.place) for r in b.residences if r.year and r.place
-                      and (parts := _place_parts(r.place))
-                      and (r.year, parts) in residences), default=None)
+                      and (r.year, parse_place(r.place)) in residences), default=None)
         if shared:
             year, place = shared
             evidence.add("census_co_residence", 1, f"Both have a residence in {place} ({year}).")

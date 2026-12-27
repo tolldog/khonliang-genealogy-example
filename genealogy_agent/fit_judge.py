@@ -15,8 +15,8 @@ import requests
 
 from .gedcom_parser import parse_year
 from .names import given_equivalents, name_candidates, name_match
+from .places import parse_place
 from .privacy import classify
-from .verification import _jurisdiction, _place_parts
 
 DEFAULT_MODEL = "qwen3:14b"
 PROMPT_VERSION = "5"
@@ -202,19 +202,12 @@ def _empty(fit):
 def _places(data):
     for raw in (data.get("place"), data.get("birth_place"), data.get("death_place"),
                 *(p for places in data.get("places_by_decade", {}).values() for p in places)):
-        if not raw or not (parts := _place_parts(raw)):
+        if not raw:
             continue
-        country, state = _jurisdiction(parts)
-        # Untyped terminal components are jurisdictions, not proof of a shared locality.
-        if state:
-            local = set(parts[:-2])
-        elif len(parts) >= 3:
-            local = set(parts[:-2])
-        else:
-            local = set()
-        local.update(part for label in raw.split(",") if "county" in label.casefold().split()
-                     for part in _place_parts(label))
-        yield country, state, local
+        key = parse_place(raw)
+        # A locality without any jurisdiction may have many unrelated namesakes.
+        local = set(filter(None, (key.locality, key.admin2))) if key.admin1 else set()
+        yield key.country, key.admin1, local
 
 
 def _relatives(data, *, target=False):
@@ -317,7 +310,7 @@ def _place_fit(target, data):
             if overlap := local & other_local:
                 return Geography(1, home_place=", ".join(sorted(overlap)), corroborates=True)
             neutral |= not local or not other_local or bool(state and state == other_state)
-    return Geography(0.75 if neutral else 0.6)
+    return Geography(0.5 if neutral else 0.6)
 
 
 def prepare_geography(workflow, xref, *, places_api=None):
@@ -375,7 +368,7 @@ def prepare_geography(workflow, xref, *, places_api=None):
                 distance, selected = min(distances, key=lambda pair: pair[0])
                 # No hard conflict for extrapolated, unresolved, or approximate presences.
                 far = bool(active and len(options) == len(active) and distance > 300
-                           and candidate.precision != "country"
+                           and candidate.precision in LOCAL_PRECISIONS
                            and _date_bounds(record.get(date_field)))
         if not (home_label := label(selected)):
             return _place_fit(target, record)

@@ -5,6 +5,7 @@ from itertools import chain
 
 from genealogy_agent import gedcom_parser
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.places import parse_place
 
 
 def resolve_person(tree: GedcomTree, name: str = "", xref: str = "") -> Person:
@@ -51,7 +52,7 @@ def migration_timeline(tree: GedcomTree, person: Person, generations: int = 10) 
     ancestors = tree.get_ancestors(person.xref, generations=generations)
     moves = []
     for relative in chain((person,), ancestors):
-        if not (relative.birth_place or relative.death_place):
+        if not (parse_place(relative.birth_place).parts or parse_place(relative.death_place).parts):
             continue
         year = parse_year(relative.birth_date) or parse_year(relative.death_date)
         moves.append({

@@ -141,6 +141,19 @@ def _counts(tree: GedcomTree) -> dict:
 
 
 _TREE = dict(tree=_text("Name of a configured tree; omit to use the default tree."))
+_YEAR_PLACE = {"type": "integer", "minimum": 0, "required": True}
+_XREF_PLACE = dict(**_TREE, xref=_text("Person GEDCOM xref or name.", required=True))
+_ANCESTOR_PLACE = dict(**_TREE, ancestors_of=_text("Scope to ancestors of this name or xref."))
+_QUERY_PLACE = dict(
+    **_ANCESTOR_PLACE,
+    country=_text("Country name or ISO code."), admin1=_text("State or province."),
+    admin2=_text("County or equivalent."), locality=_text("City or locality."),
+    start={"type": "integer", "minimum": 0}, end={"type": "integer", "minimum": 0},
+    near={"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+          "description": "Latitude, longitude, and radius in km."},
+    min_confidence={"type": "number", "minimum": 0, "maximum": 1},
+    sort=_text("Sort by confidence, year, or grade."), limit=_integer(50, "Result limit."),
+)
 _PERSON = dict(
     **_TREE,
     name=_text("Person's name; use xref when names are ambiguous."),
@@ -288,9 +301,30 @@ class GenealogyAgent(BaseAgent):
                 **_PERSON,
                 generations=_integer(30, "Maximum generations back when a root is specified."),
             )),
+            ("people_by_place", "Filter people by known or probable location.", dict(
+                **_QUERY_PLACE, include_inferred=_boolean(True, "Include inferred locations."),
+            )),
+            ("events_by_place", "Filter documented life events by place and time.", dict(
+                **_QUERY_PLACE, event_type=_text("Event type, e.g. census or baptism."),
+            )),
+            ("probable_locations", "Show probable locations for a person.", _XREF_PLACE),
+            ("nearest_presence", "Find the closest presence to a year.",
+             dict(**_XREF_PLACE, year=_YEAR_PLACE)),
+            ("home_ranges", "Show home ranges for a person.", _XREF_PLACE),
+            ("rank_sources", "Rank sources by location and era.", _XREF_PLACE),
+            ("place_summary", "Count people and ancestor-years by place.", dict(
+                **_ANCESTOR_PLACE, group=_text("Region level."), by=_text("Time bucket."),
+            )),
+            ("coverage_report", "Report ancestor-years each source covers.", _ANCESTOR_PLACE),
+            ("migrations", "Find migrations between home ranges.", _ANCESTOR_PLACE),
+            ("neighbourhoods", "Find co-located families in a time period.", dict(
+                **_TREE, start=_YEAR_PLACE, end=_YEAR_PLACE,
+                radius_km={"type": "number", "minimum": 0},
+                min_people=_integer(3, "Minimum number of neighbours."),
+            )),
             ("graph_clusters", "Find place, record, and name clusters with FAN search keys.", dict(
                 **_TREE,
-                kinds=_list("Filter by kind: place_decade, shared_record, name_set."),
+                kinds=_list("Kinds: place_decade, shared_record, name_set, geo_neighbourhood."),
                 min_size=_integer(3, "Minimum number of people in each cluster."),
                 place=_text("Optional county or region filter."),
                 decade={"type": "integer", "minimum": 0, "description": "Optional decade filter."},
@@ -410,6 +444,9 @@ class GenealogyAgent(BaseAgent):
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
             "graph_clusters", "graph_anomalies", "surname_lines", "lines_for",
+            "people_by_place", "events_by_place", "probable_locations", "nearest_presence",
+            "home_ranges", "migrations", "neighbourhoods", "place_summary", "rank_sources",
+            "coverage_report",
         }
         skills = []
         for name, description, parameters in specs:
@@ -684,6 +721,57 @@ class GenealogyAgent(BaseAgent):
             xref=_get_text(args, "xref"),
             generations=_get_integer(args, "generations", 30),
         )
+
+    @_threaded
+    def _place_command(self, request: tuple) -> dict:
+        workflow, method, args = request
+        return {"results": getattr(workflow, method)(**args)}
+
+    async def _run_place_command(self, args, method):
+        workflow = await self._workflow(args)
+        return await self._place_command((workflow, method, {
+            key: value for key, value in args.items() if key != "tree"
+        }))
+
+    @handler("people_by_place")
+    async def people_by_place(self, args: dict) -> dict:
+        return await self._run_place_command(args, "people_by_place")
+
+    @handler("events_by_place")
+    async def events_by_place(self, args: dict) -> dict:
+        return await self._run_place_command(args, "events_by_place")
+
+    @handler("probable_locations")
+    async def probable_locations(self, args: dict) -> dict:
+        return await self._run_place_command(args, "probable_locations")
+
+    @handler("nearest_presence")
+    async def nearest_presence(self, args: dict) -> dict:
+        return await self._run_place_command(args, "nearest_presence")
+
+    @handler("home_ranges")
+    async def home_ranges(self, args: dict) -> dict:
+        return await self._run_place_command(args, "home_ranges")
+
+    @handler("rank_sources")
+    async def rank_sources(self, args: dict) -> dict:
+        return await self._run_place_command(args, "rank_sources")
+
+    @handler("place_summary")
+    async def place_summary(self, args: dict) -> dict:
+        return await self._run_place_command(args, "place_summary")
+
+    @handler("coverage_report")
+    async def coverage_report(self, args: dict) -> dict:
+        return await self._run_place_command(args, "coverage_report")
+
+    @handler("migrations")
+    async def migrations(self, args: dict) -> dict:
+        return await self._run_place_command(args, "migrations")
+
+    @handler("neighbourhoods")
+    async def neighbourhoods(self, args: dict) -> dict:
+        return await self._run_place_command(args, "neighbourhoods")
 
     @handler("graph_clusters")
     async def graph_clusters(self, args: dict) -> dict:

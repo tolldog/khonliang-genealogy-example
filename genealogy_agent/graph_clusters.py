@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from functools import cached_property
@@ -15,7 +14,7 @@ from .gedcom_parser import Citation, GedcomTree, parse_year
 from .names import given_key, name_variants_index, sex_conflict, usable_name_part
 from .overlay import SUPPORTED, VerificationOverlay, supported_name_variants
 from .source_quality import classify_source
-from .verification import _place_parts
+from .places import graph_location
 
 KINDS = ("place_decade", "shared_record", "name_set")
 _Name = tuple[str, str, str, tuple[str, ...]]  # given, surname, sex, supported aliases
@@ -23,7 +22,6 @@ _Location = tuple[str, int]
 _Edge = tuple[str, str, str]
 _MAX_RECORD_MEMBERS = 12
 ANOMALY_KINDS = ("kin_place_gap", "name_set_duplicate", "shared_record_split")
-_COUNTY_LABEL = re.compile(r"\b(?:county|parish|borough|census area)\b", re.IGNORECASE)
 _KNOWN_SEXES = frozenset({"M", "F"})
 
 
@@ -80,17 +78,6 @@ def _overlay_rows(overlay: VerificationOverlay):
         for assertion in reversed(assertions):
             yield dict(subject=subject, predicate=predicate, obj=obj, status=assertion.status,
                        confidence=assertion.confidence, source=assertion.source)
-
-
-def _location_parts(place: str, *, query: bool = False) -> tuple[str, ...]:
-    parts = _place_parts(place)
-    if parts and parts[-1] == "united states":
-        local = parts[:-1]
-        if (len(local) == 2 and not query
-                and not _COUNTY_LABEL.search(place.split(",", 1)[0])):
-            return local[-1:]  # A bare city–state pair does not establish a county.
-        return local[-2:]
-    return parts[-3:-1] if len(parts) >= 4 else parts[-2:]
 
 
 def _name_similarity(left: Counter, right: Counter, variants: dict) -> tuple[int, int, int]:
@@ -228,7 +215,7 @@ class TreeGraph:
                 self._parents[obj].add(subject)
 
     def _event(self, xref: str, verb: str, place: str, year: int | None) -> None:
-        parts = _location_parts(place)
+        parts = graph_location(place)
         county = ", ".join(parts)
         if parts:
             self._places[xref].add(county)
@@ -454,7 +441,7 @@ class TreeGraph:
         self, kinds=None, min_size=3, *, place="", decade=None, limit=None,
     ) -> list[Cluster]:
         chosen = _selected_kinds(kinds, KINDS)
-        place_parts = _location_parts(place, query=True)
+        place_parts = graph_location(place, query=True)
         place_filter = ", ".join(place_parts)
         decade = decade // 10 * 10 if decade is not None else None
 
