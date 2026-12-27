@@ -6,6 +6,7 @@ import sqlite3
 from collections import defaultdict
 from uuid import uuid4
 
+from .library_dedupe import catalog_identity, catalog_imagecount
 from .place_queries import _all, _union
 from .places import _ADMINS, admin1_name, admin2_name, country_code, place_name
 
@@ -21,9 +22,10 @@ _TITLE_KINDS = tuple(
         (r"\b(?:church\w*|parish\w*|baptism\w*)\b", "church", 0.26),
         (r"\bdirector(?:y|ies)\b", "directory", 0.26),
         (r"\b(?:genealog\w*|family records?)\b", "genealogy", 0.26),
-        (r"\b(?:histor(?:y|ical)|centennial|pioneers?|annals)\b", "history", 0.29),
+        (r"\b(?:histor(?:y|ies|ical)|chronicles?|centennial|pioneers?|annals)\b", "history", 0.29),
     )
 )
+_PLURAL_COUNTIES = re.compile(r"\b(?:counties|parishes)\b", re.IGNORECASE)
 KINDS = frozenset(kind for _, kind, _ in _TITLE_KINDS if kind != "history") | {
     "county_history",
     "state_history",
@@ -116,7 +118,8 @@ def _queries(place, wars):
         name = f"{county.title()} County"
         county_phrase = _phrase(name)
         subject = _phrase(f"{name} ({state_name})")
-        yield f"title:({county_phrase}) AND ({state})"
+        joint = f'title:({_phrase(county.title())} AND ("counties" OR "parishes"))'
+        yield f"(title:({county_phrase}) AND ({state})) OR {joint}"
         yield f"subject:({subject})"
         yield (
             f'(title:("history" OR "biographical" OR "atlas" OR "centennial" OR "pioneer" '
@@ -172,6 +175,28 @@ def _state_matches(state, text):
     )
 
 
+def _county_matches(county, text):
+    if re.search(rf"\b{re.escape(county)} (?:county|parish)\b", place_name(text)):
+        return True
+    for segment in re.split(r"[:;!?()\[\]]", text):
+        marker = _PLURAL_COUNTIES.search(segment)
+        if marker is None:
+            continue
+        tail = segment[marker.end() :]
+        prefix = re.match(r"\s+of\s+", tail, re.IGNORECASE)
+        names = tail[prefix.end() :] if prefix else segment[: marker.start()]
+        parts = [
+            place_name(part)
+            for part in re.split(r",|\band\b|&", names, flags=re.IGNORECASE)
+            if part.strip()
+        ]
+        if len(parts) > 1 and (
+            county in parts or re.search(rf"\bof (?:the )?{re.escape(county)}$", parts[0])
+        ):
+            return True
+    return False
+
+
 def _candidate(place, record, wars):
     identifier = _field(record, "identifier")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in (".", ".."):
@@ -181,18 +206,19 @@ def _candidate(place, record, wars):
     if not date or not 1 <= (year := int(date[1])) <= 1928:
         return None
     title_key = place_name(title)
-    heading = f"{title} {_field(record, 'subject')}"
+    subject = _field(record, "subject")
+    heading = f"{title} {subject}"
     description = _field(record, "description")
     state, county = place["state"], place["county"]
     state_heading = _state_matches(state, heading)
     state_description = _state_matches(state, description)
     if not (state_heading or state_description):
         return None
-    county_heading = county_description = False
+    county_title = county_heading = county_description = False
     if county:
-        county_pattern = rf"\b{re.escape(county)} (?:county|parish)\b"
-        county_heading = bool(re.search(county_pattern, place_name(heading)))
-        county_description = bool(re.search(county_pattern, place_name(description)))
+        county_title = _county_matches(county, title)
+        county_heading = county_title or _county_matches(county, subject)
+        county_description = _county_matches(county, description)
         if not (county_heading or county_description):
             county = None
     named_county_history = county and re.search(
@@ -208,9 +234,17 @@ def _candidate(place, record, wars):
         )
     if kind == "history":
         kind = "county_history" if county else "state_history"
+        if county_title and _PLURAL_COUNTIES.search(title):
+            pattern_weight = 0.33
     if not county and kind == "roster" and (not wars or year < wars[0][0]):
         return None
-    exact_place = state_heading and (not county or county_heading)
+    exact_place = (
+        state_heading
+        and (not county or county_heading)
+        or county_title
+        and county_description
+        and state_description
+    )
     location_weight = 0.55 if exact_place else 0.23 if state_heading or county_heading else 0.12
     if place["county"] and not county:
         location_weight *= 0.5
@@ -225,19 +259,23 @@ def _candidate(place, record, wars):
     downloads = _field(record, "downloads")
     popularity = min(0.04, math.log10(int(downloads) + 1) * 0.008) if downloads.isdecimal() else 0
     relevance = round(min(1, location_weight + pattern_weight + year_weight + popularity), 4)
-    return dict(
-        source="internet_archive",
-        external_id=identifier,
-        title=title,
-        year=year,
-        url=f"https://archive.org/details/{identifier}",
-        kind=kind,
-        country=place["country"],
-        state=state,
-        county=county,
-        relevance=relevance,
-        reason="; ".join(reason) or "publication date",
-    )
+    work_key, volume_no = catalog_identity(title, year, record.get("volume"))
+    return {
+        "source": "internet_archive",
+        "external_id": identifier,
+        "title": title,
+        "year": year,
+        "work_key": work_key,
+        "volume_no": volume_no,
+        "imagecount": catalog_imagecount(record.get("imagecount")),
+        "url": f"https://archive.org/details/{identifier}",
+        "kind": kind,
+        "country": place["country"],
+        "state": state,
+        "county": county,
+        "relevance": relevance,
+        "reason": "; ".join(reason) or "publication date",
+    }
 
 
 def _rank(volume):
@@ -254,7 +292,16 @@ def discover(place, *, http):
         data = http.get_json(
             {
                 "q": f"({query}) AND mediatype:texts AND date:[* TO 1928]",
-                "fl[]": ["identifier", "title", "date", "subject", "description", "downloads"],
+                "fl[]": [
+                    "identifier",
+                    "title",
+                    "date",
+                    "subject",
+                    "description",
+                    "downloads",
+                    "volume",
+                    "imagecount",
+                ],
                 "rows": 50,
                 "output": "json",
             }
@@ -305,21 +352,8 @@ def _explicit_places(places):
 def discover_job(store, query, *, http):
     place = query["place"]
     candidates = discover(place, http=http)[: query["max_volumes_per_place"]]
-    existing = {
-        (v["source"], v["external_id"]): v
-        for v in store.volumes(
-            status="candidate",
-            state=place["state"],
-        )
-    }
     for row in candidates:
-        prior = existing.get((row["source"], row["external_id"]))
-        if prior and (bool(prior["county"]), prior["relevance"] or 0) > (
-            bool(row["county"]),
-            row["relevance"],
-        ):
-            continue
-        store.upsert_volume(expected_status="candidate", **row)
+        store.upsert_volume(expected_status="candidate", prefer_higher_relevance=True, **row)
 
 
 def plan_library(
@@ -364,7 +398,7 @@ def plan_library(
         explicit.update((_place_key(place), place) for place in priorities)
         priorities = list(explicit.values())
     store = workflow.library_store()
-    path = str(workflow.library_path())
+    path = str(store.path)
     jobs = [
         dict(
             tree=workflow.tree_name,
@@ -390,24 +424,34 @@ def plan_library(
         queued = workflow.store.enqueue_source_searches(jobs) if jobs else []
     keys = {_place_key(place) for place in priorities}
     keys.update((country, state, None) for country, state, _ in list(keys))
-    candidates = sorted((v for v in store.volumes() if _place_key(v) in keys), key=_rank)
-    matched = store.matched_volume_ids(workflow.tree_name)
+    candidates = sorted(
+        (v for v in store.volumes() if any(_place_key(place) in keys for place in v["places"])),
+        key=_rank,
+    )
+    pending = queue_pending_matches(workflow.store, store)
+    tree = workflow.tree_name
+    matched = store.matched_volume_ids(tree)
     match_jobs = [
-        _volume_job(workflow, path, volume, "library_match")
+        _volume_job(tree, path, volume, "library_match")
         for volume in candidates
-        if volume["status"] == "indexed" and volume["id"] not in matched
+        if volume["status"] == "indexed"
+        and volume["id"] not in matched
+        and (tree, volume["id"]) not in pending
     ]
+    for volume in candidates:
+        volume.pop("fingerprint")
     return {
         "places": priorities,
         "queued_discoveries": queued,
         "existing_candidates": candidates,
-        "queued_matches": workflow.store.enqueue_source_searches(match_jobs) if match_jobs else [],
+        "queued_matches": [id for (name, _), id in pending.items() if name == tree]
+        + (workflow.store.enqueue_source_searches(match_jobs) if match_jobs else []),
     }
 
 
-def _volume_job(workflow, path, volume, source, **query):
+def _volume_job(tree, path, volume, source, **query):
     return dict(
-        tree=workflow.tree_name,
+        tree=tree,
         person_xref="",
         source=source,
         query={"volume_id": volume["id"], "library_db": path, **query},
@@ -416,18 +460,50 @@ def _volume_job(workflow, path, volume, source, **query):
     )
 
 
+def queue_pending_matches(evidence, store, *, now=None):
+    pending = store.pending_matches()
+    if not pending:
+        return {}
+    jobs = [
+        _volume_job(
+            job["tree"],
+            str(store.path),
+            {"id": job["volume_id"], "relevance": job["relevance"]},
+            "library_match",
+            rematch=job["token"],
+        )
+        for job in pending
+    ]
+    ids = evidence.enqueue_source_searches(jobs, now=now)
+    store.clear_pending_matches(pending)
+    return {(job["tree"], job["volume_id"]): id for job, id in zip(pending, ids, strict=True)}
+
+
+def dedupe_library(evidence, store, *, dry_run=False, volume_id=None, now=None):
+    result = store.dedupe(
+        dry_run=dry_run,
+        volume_id=volume_id,
+        requests_for=lambda id: evidence.library_match_requests(store.path, id),
+    )
+    if not dry_run:
+        queue_pending_matches(evidence, store, now=now)
+    return result
+
+
 def _selected_volumes(store, volume_ids):
     if not isinstance(volume_ids, (list, tuple)) or not volume_ids:
         raise ValueError("volume_ids must be a nonempty list of positive integers.")
     for identifier in volume_ids:
         positive_int(identifier, "volume_ids entries")
-    volumes = []
+    volumes, redirected = {}, set()
     for identifier in dict.fromkeys(volume_ids):
-        volume = store.volume(identifier)
+        volume = store.volume(identifier, resolve_duplicate=True)
         if volume is None:
             raise LookupError(f"Unknown library volume: {identifier}")
-        volumes.append(volume)
-    return volumes
+        if volume["id"] != identifier:
+            redirected.add(volume["id"])
+        volumes[volume["id"]] = volume
+    return list(volumes.values()), redirected
 
 
 def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
@@ -439,6 +515,7 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
         if type(all_candidates_above) not in (float, int) or not 0 <= all_candidates_above <= 1:
             raise ValueError("all_candidates_above must be a number from 0 to 1.")
     store = workflow.library_store()
+    redirected = set()
     if volume_ids is None:
         volumes = [
             volume
@@ -447,18 +524,25 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
             and (volume["relevance"] or 0) >= all_candidates_above
         ]
     else:
-        volumes = _selected_volumes(store, volume_ids)
+        volumes, redirected = _selected_volumes(store, volume_ids)
     downloads = [volume for volume in volumes if volume["status"] in ("candidate", "failed")]
-    matched = store.matched_volume_ids(workflow.tree_name)
+    tree = workflow.tree_name
+    pending = queue_pending_matches(workflow.store, store)
+    matched = store.matched_volume_ids(tree)
     matches = [
         volume
         for volume in volumes
-        if volume["status"] == "indexed" and volume["id"] not in matched
+        if volume["id"] not in matched
+        and (
+            volume["status"] == "indexed"
+            or volume["id"] in redirected
+            and volume["status"] in ("queued", "fetching", "fetched")
+        )
     ]
     for volume in downloads:
         if volume["source"] != "internet_archive" or not 1 <= (volume["year"] or 0) <= 1928:
             raise ValueError(f"Volume {volume['id']} is not eligible for automatic download.")
-    path = str(workflow.library_path())
+    path = str(store.path)
     claimed = [
         volume
         for volume in downloads
@@ -468,14 +552,19 @@ def enqueue_library(workflow, volume_ids=None, *, all_candidates_above=None):
             expected_status=volume["status"],
         )
     ]
-    jobs = [_volume_job(workflow, path, volume, "library_ia") for volume in claimed]
-    jobs.extend(_volume_job(workflow, path, volume, "library_match") for volume in matches)
+    jobs = [_volume_job(tree, path, volume, "library_ia") for volume in claimed]
+    jobs.extend(
+        _volume_job(tree, path, volume, "library_match")
+        for volume in matches
+        if (tree, volume["id"]) not in pending
+    )
     try:
         job_ids = workflow.store.enqueue_source_searches(jobs) if jobs else []
     except sqlite3.Error:
         for volume in claimed:
             store.set_status(volume["id"], volume["status"], expected_status="queued")
         raise
+    job_ids.extend(pending[key] for volume in matches if (key := (tree, volume["id"])) in pending)
     return {"volume_ids": [volume["id"] for volume in claimed + matches], "job_ids": job_ids}
 
 
@@ -484,15 +573,21 @@ def rematch_library(workflow, volume_ids=None):
     if volume_ids is None:
         volumes = store.volumes(status="indexed")
     else:
-        volumes = _selected_volumes(store, volume_ids)
+        volumes, redirected = _selected_volumes(store, volume_ids)
         for volume in volumes:
-            if volume["status"] != "indexed":
+            waiting_for_keeper = volume["id"] in redirected and volume["status"] in (
+                "queued",
+                "fetching",
+                "fetched",
+            )
+            if volume["status"] != "indexed" and not waiting_for_keeper:
                 raise ValueError(f"Volume {volume['id']} is not indexed.")
-    path = str(workflow.library_path())
+    path = str(store.path)
     # An explicit rerun must not deduplicate against a previously completed match job.
     attempt = uuid4().hex
     jobs = [
-        _volume_job(workflow, path, volume, "library_match", rematch=attempt) for volume in volumes
+        _volume_job(workflow.tree_name, path, volume, "library_match", rematch=attempt)
+        for volume in volumes
     ]
     return {
         "volume_ids": [volume["id"] for volume in volumes],

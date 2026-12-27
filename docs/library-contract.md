@@ -10,11 +10,14 @@ volumes(
   id INTEGER PRIMARY KEY, source TEXT NOT NULL,          -- 'internet_archive'
   external_id TEXT NOT NULL, title TEXT, year INTEGER, url TEXT,
   kind TEXT,           -- county_history|biographical|atlas|roster|church|cemetery|directory|genealogy|state_history|other
-  country TEXT, state TEXT, county TEXT,                 -- normalized like places.py (country ISO2, names folded)
-  status TEXT NOT NULL DEFAULT 'candidate',              -- candidate|queued|fetched|indexed|rejected|failed
+  status TEXT NOT NULL DEFAULT 'candidate',              -- candidate|queued|fetching|fetched|indexed|duplicate|rejected|failed
   relevance REAL, reason TEXT, pages INTEGER, bytes INTEGER,
-  discovered_at TEXT, fetched_at TEXT, error TEXT,
+  discovered_at TEXT, fetched_at TEXT, indexed_at TEXT, error TEXT,
+  volume_no TEXT, imagecount INTEGER, work_key TEXT, duplicate_of INTEGER REFERENCES volumes(id),
+  fingerprint BLOB, shingles INTEGER, contributor TEXT,
   UNIQUE(source, external_id))
+volume_places(volume_id INTEGER, country TEXT, state TEXT, county TEXT,
+  PRIMARY KEY(volume_id, country, state, county))  -- county is empty for state-level coverage
 pages(volume_id INTEGER, page_no INTEGER, label TEXT, text TEXT, PRIMARY KEY(volume_id, page_no))
 pages_fts  -- FTS5(text, content='pages', content_rowid=rowid) with porter+unicode61 remove_diacritics
 mentions(id INTEGER PRIMARY KEY, volume_id INTEGER, page_no INTEGER,
@@ -27,7 +30,7 @@ mention_matches(mention_id INTEGER, tree TEXT, xref TEXT, score REAL, reasons TE
 
 ## Python API
 `LibraryStore` (unit LibraryStore):
-- `upsert_volume(**fields) -> id`, `set_status(id, status, **fields)`, `volume(id)`, `volumes(status=None, state=None, county=None) -> list[dict]`
+- `upsert_volume(**fields) -> id` adds the discovered place to coverage. `volume(id)` and `volumes(status=None, state=None, county=None)` return a `places` list on each volume.
 - `add_pages(volume_id, pages: Iterable[(page_no, label, text)])` (replaces; updates FTS)
 - `add_mentions(volume_id, rows)` (replaces for volume)
 - `search(query, *, state=None, county=None, kind=None, limit=50) -> list[{volume_id, title, page_no, label, snippet, url}]` (FTS5, bm25, snippet with highlight)
@@ -37,7 +40,8 @@ mention_matches(mention_id INTEGER, tree TEXT, xref TEXT, score REAL, reasons TE
 
 `genealogy_agent/library_fetch.py` (unit LibraryStore):
 - `fetch_internet_archive(identifier, http) -> list[(page_no, label, text)]` using `https://archive.org/download/<id>/<id>_djvu.xml` (page-split) or `_djvu.txt` split on form feeds (\f) as fallback; page labels from `_page_numbers.json` when present.
-- Fetching runs as a background job type in the existing source queue worker (`source='library_ia'`), paced 1 req/s, daily budget, persistent; one job per volume; on success → status indexed and calls `extract_and_match(volume_id)` hook (unit Mentions).
+- The persistent download queue (`source='library_ia'`) checks rights and volume metadata in the same request. It skips a scan if the same title and year in the same state have the same known volume or part, or both scans are explicitly single-volume. Unknown volume numbers and image counts are never proof of duplication.
+- After mention indexing, the worker compares the OCR with indexed scans in the same state. The same check is available for existing books as `library_dedupe(dry_run=False)`, which returns `fingerprinted` volume IDs, score pairs, and actions. A preview makes no changes to the indexed collection. Applying the check removes the duplicate's pages and unreviewed mentions/matches, but keeps its catalog entry and `duplicate_of` link. Promoted and rejected decisions are protected across all trees. If neither scan has decisions, the scan indexed first wins, then the native Internet Archive scan, then the scan with more pages, then the lower volume ID.
 
 `genealogy_agent/library_plan.py` (unit Planner):
 - `priority_places(workflow, *, ancestors_of=None, min_people=5, level='county') -> list[{country, state, county, people, ancestor_years, start, end}]` from the place index (direct + inferred presence), sorted by people desc.
@@ -46,12 +50,12 @@ mention_matches(mention_id INTEGER, tree TEXT, xref TEXT, score REAL, reasons TE
 
 `genealogy_agent/library_mentions.py` (unit Mentions):
 - `extract_mentions(page_text) -> rows` — person-name mentions: capitalized name sequences incl. initials, 'Mr./Mrs.', 'née', inverted 'Smith, John', OCR hyphenation joins; surname folded + names.soundex + names.dm_soundex.
-- `match_volume(workflow, store, volume_id, tree)` — match mentions to tree people via phonetic blocks on surname, given-name equivalence (names.given_equivalents / name_match), and scope: the person must have presence (direct/inferred) in the volume's state/county within the volume's coverage years (volume year − 120 .. volume year); co-mentions on the same page of relatives (spouse/parents/children names) raise score strongly. Writes mention_matches with reasons.
+- `match_volume(workflow, store, volume_id, tree)` — match mentions to tree people via phonetic blocks on surname, given-name equivalence, and scope: the person must have direct or inferred presence in one of the volume's covered places during the volume's coverage years (publication year − 120 through publication year). Co-mentions of relatives on the same page raise the score. Adding a county refreshes affected trees' matches; numeric scan aliases always use the keeper's coverage.
 - `extract_and_match(volume_id)` hook used by the fetch job.
 - `library_mentions_for(xref) -> ranked passages` (snippet, page, volume, score, reasons).
 
 ## Workflow / MCP / bus skills (unit Planner owns wiring for all)
-`library_plan(ancestors_of?, min_people=5, max_volumes_per_place=8)`, `library_enqueue(volume_ids|all_candidates_above=0.6)`, `library_status()`, `library_search(query, state?, county?, kind?, limit)`, `library_mentions(xref, limit)`, `library_promote(match_id|mention_id+xref, note)` → creates evidence (kind document, title `<volume title> (<year>), p. <label>`, url to IA page `https://archive.org/details/<id>/page/n<page_no>`, text = page snippet) and marks match promoted. Bus handlers sync work via `@_threaded`.
+`library_plan(ancestors_of?, min_people=5, max_volumes_per_place=8)`, `library_enqueue(volume_ids|all_candidates_above=0.6)`, `library_status()`, `library_dedupe(dry_run=False)`, `library_search(query, state?, county?, kind?, limit)`, `library_mentions(xref, limit)`, `library_promote(match_id|mention_id+xref, note)` → creates evidence (kind document, title `<volume title> (<year>), p. <label>`, url to IA page `https://archive.org/details/<id>/page/n<page_no>`, text = page snippet) and marks match promoted. Bus handlers sync work via `@_threaded`.
 
 ## Rules
 - Only public-domain, freely downloadable Internet Archive texts are fetched automatically. HathiTrust/Google Books: search-and-cite only (no bulk download).

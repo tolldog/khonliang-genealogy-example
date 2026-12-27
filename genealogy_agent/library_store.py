@@ -7,6 +7,13 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
 
+from .library_dedupe import (
+    catalog_identity,
+    catalog_imagecount,
+    duplicate_scores,
+    fingerprint,
+    keeper_rank,
+)
 from .names import fold
 from .places import place_name
 
@@ -14,10 +21,20 @@ from .places import place_name
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS volumes (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, external_id TEXT NOT NULL,
-    title TEXT, year INTEGER, url TEXT, kind TEXT, country TEXT, state TEXT, county TEXT,
+    title TEXT, year INTEGER, url TEXT, kind TEXT,
     status TEXT NOT NULL DEFAULT 'candidate', relevance REAL, reason TEXT,
     pages INTEGER, bytes INTEGER, discovered_at TEXT, fetched_at TEXT, error TEXT,
     UNIQUE(source, external_id)
+);
+CREATE TABLE IF NOT EXISTS volume_places (
+    volume_id INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+    country TEXT NOT NULL, state TEXT NOT NULL, county TEXT NOT NULL,
+    PRIMARY KEY(volume_id, country, state, county)
+);
+CREATE INDEX IF NOT EXISTS volume_places_region ON volume_places(state, county, volume_id);
+CREATE TABLE IF NOT EXISTS volume_match_pending (
+    volume_id INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+    tree TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(volume_id, tree)
 );
 CREATE TABLE IF NOT EXISTS pages (
     id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
@@ -57,10 +74,27 @@ _FTS_TRIGGERS = {
     END""",
 }
 
-_VOLUME_FIELDS = set(
-    "source external_id title year url kind country state county status relevance "
-    "reason pages bytes discovered_at fetched_at error".split()
+_VOLUME_MIGRATIONS = {
+    "volume_no": "TEXT",
+    "imagecount": "INTEGER",
+    "work_key": "TEXT",
+    "duplicate_of": "INTEGER REFERENCES volumes(id)",
+    "fingerprint": "BLOB",
+    "shingles": "INTEGER",
+    "contributor": "TEXT",
+    "indexed_at": "TEXT",
+    "coverage_revision": "INTEGER NOT NULL DEFAULT 0",
+}
+_VOLUME_FIELDS = (
+    set(
+        "source external_id title year url kind status relevance "
+        "reason pages bytes discovered_at fetched_at error".split()
+    )
+    | _VOLUME_MIGRATIONS.keys()
 )
+_COVERAGE = """(SELECT json_group_array(json_object(
+    'country', nullif(country, ''), 'state', nullif(state, ''), 'county', nullif(county, '')
+)) FROM volume_places WHERE volume_id=v.id) AS places"""
 _MENTION_COLUMNS = "page_no surname given surname_folded soundex dm start end snippet".split()
 _INITIALIZED = {}
 _SCHEMA_LOCK = Lock()
@@ -70,17 +104,28 @@ def _volume_fields(fields, *, identity=False):
     allowed = _VOLUME_FIELDS if identity else _VOLUME_FIELDS - {"source", "external_id"}
     if unknown := fields.keys() - allowed:
         raise ValueError(f"Unknown volume fields: {', '.join(sorted(unknown))}")
-    for field in ("state", "county"):
-        if fields.get(field) is not None:
-            fields[field] = place_name(fields[field])
-    if fields.get("country") is not None:
-        fields["country"] = fields["country"].strip().upper()
     return fields
 
 
 def _filters(**fields):
     pairs = [(key, value) for key, value in fields.items() if value is not None]
     return "".join(f" AND {key}=?" for key, _ in pairs), tuple(value for _, value in pairs)
+
+
+def _place_filter(state, county):
+    where, params = _filters(
+        state=place_name(state) if state is not None else None,
+        county=place_name(county) if county is not None else None,
+    )
+    if not where:
+        return "", ()
+    return f" AND EXISTS (SELECT 1 FROM volume_places WHERE volume_id=v.id{where})", params
+
+
+def _with_coverage(row):
+    volume = dict(row)
+    volume["places"] = json.loads(row["places"])
+    return volume
 
 
 def _page_snippet(text, query):
@@ -116,6 +161,42 @@ class LibraryStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(volumes)")}
+            for name, definition in _VOLUME_MIGRATIONS.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE volumes ADD COLUMN {name} {definition}")
+            db.execute("CREATE INDEX IF NOT EXISTS volumes_work_key ON volumes(work_key)")
+            if "county" in columns:
+                for id, covered_id, country, state, county in db.execute(
+                    """SELECT v.id, coalesce(k.id, v.id), v.country, v.state, v.county
+                    FROM volumes v LEFT JOIN volumes k
+                    ON k.id=v.duplicate_of AND k.status='indexed' ORDER BY v.id"""
+                ):
+                    if country or state or county:
+                        self._add_place(
+                            db,
+                            covered_id,
+                            country or "",
+                            state or "",
+                            county or "",
+                            invalidate=id != covered_id,
+                        )
+                for column in ("county", "state", "country"):
+                    db.execute(f"ALTER TABLE volumes DROP COLUMN {column}")
+            if "work_key" not in columns:
+                db.executemany(
+                    "UPDATE volumes SET work_key=?, volume_no=? WHERE id=?",
+                    (
+                        (*catalog_identity(title, year), id)
+                        for id, title, year in db.execute("SELECT id, title, year FROM volumes")
+                    ),
+                )
+            if "indexed_at" not in columns:
+                db.execute(
+                    """UPDATE volumes SET indexed_at=coalesce(
+                        (SELECT min(matched_at) FROM volume_matches WHERE volume_id=volumes.id),
+                        fetched_at) WHERE status='indexed'"""
+                )
             existing = db.execute("""SELECT count(*) FROM sqlite_master
                 WHERE name IN ('pages_fts', 'pages_fts_insert', 'pages_fts_delete')""").fetchone()[
                 0
@@ -143,7 +224,20 @@ class LibraryStore:
             db.execute("PRAGMA foreign_keys=ON")
             yield db
 
-    def upsert_volume(self, *, expected_status=None, **fields):
+    def upsert_volume(
+        self,
+        *,
+        expected_status=None,
+        prefer_higher_relevance=False,
+        country=None,
+        state=None,
+        county=None,
+        **fields,
+    ):
+        if "title" in fields and "year" in fields and "work_key" not in fields:
+            work_key, volume_no = catalog_identity(fields["title"], fields["year"])
+            fields["work_key"] = work_key
+            fields.setdefault("volume_no", volume_no)
         _volume_fields(fields, identity=True)
         updates = ", ".join(
             f"{key}=excluded.{key}" for key in fields if key not in {"source", "external_id"}
@@ -153,6 +247,8 @@ class LibraryStore:
         if updates and expected_status is not None:
             conflict += " WHERE volumes.status=?"
             params = (expected_status,)
+            if prefer_higher_relevance:
+                conflict += " AND coalesce(excluded.relevance, 0)>=coalesce(volumes.relevance, 0)"
         with self._transaction() as db:
             db.execute(
                 f"""INSERT INTO volumes ({", ".join(fields)})
@@ -160,10 +256,47 @@ class LibraryStore:
                 ON CONFLICT(source, external_id) {conflict}""",
                 (*fields.values(), *params),
             )
-            return db.execute(
-                "SELECT id FROM volumes WHERE source=? AND external_id=?",
+            row = db.execute(
+                """SELECT v.id, coalesce(k.id, v.id) AS covered_id FROM volumes v
+                LEFT JOIN volumes k ON k.id=v.duplicate_of AND k.status='indexed'
+                WHERE v.source=? AND v.external_id=?""",
                 (fields["source"], fields["external_id"]),
-            ).fetchone()["id"]
+            ).fetchone()
+            if country or state or county:
+                self._add_place(
+                    db,
+                    row["covered_id"],
+                    (country or "").strip().upper(),
+                    place_name(state or ""),
+                    place_name(county or ""),
+                )
+            return row["id"]
+
+    @staticmethod
+    def _add_place(db, id, country, state, county, *, invalidate=True):
+        added = db.execute(
+            """INSERT OR IGNORE INTO volume_places
+            SELECT ?, ?, ?, ? WHERE ?<>'' OR NOT EXISTS (
+                SELECT 1 FROM volume_places WHERE volume_id=? AND country=? AND state=? AND county<>''
+            )""",
+            (id, country, state, county, county, id, country, state),
+        )
+        if not added.rowcount:
+            return
+        if county:
+            db.execute(
+                "DELETE FROM volume_places WHERE volume_id=? AND country=? AND state=? AND county=''",
+                (id, country, state),
+            )
+        if not invalidate:
+            return
+        db.execute("UPDATE volumes SET coverage_revision=coverage_revision+1 WHERE id=?", (id,))
+        db.execute(
+            """INSERT OR IGNORE INTO volume_match_pending
+            SELECT volume_id, tree, lower(hex(randomblob(16))) FROM volume_matches WHERE volume_id=?""",
+            (id,),
+        )
+        db.execute("DELETE FROM volume_matches WHERE volume_id=?", (id,))
 
     def set_status(self, id, status, *, expected_status=None, **fields):
         fields = _volume_fields({"status": status, **fields})
@@ -176,18 +309,272 @@ class LibraryStore:
             )
             return bool(result.rowcount)
 
-    def volume(self, id):
+    def volume(self, id, *, resolve_duplicate=False):
+        target = (
+            "coalesce((SELECT duplicate_of FROM volumes WHERE id=?), ?)"
+            if resolve_duplicate
+            else "?"
+        )
+        params = (id, id) if resolve_duplicate else (id,)
         with self._transaction() as db:
-            row = db.execute("SELECT * FROM volumes WHERE id=?", (id,)).fetchone()
-            return dict(row) if row else None
+            row = db.execute(
+                f"SELECT v.*, {_COVERAGE} FROM volumes v WHERE id={target}", params
+            ).fetchone()
+            return _with_coverage(row) if row else None
 
     def volumes(self, status=None, state=None, county=None):
-        where, params = _filters(status=status, **_volume_fields(dict(state=state, county=county)))
+        where, params = _filters(status=status)
+        places, place_params = _place_filter(state, county)
+        with self._transaction() as db:
+            return [
+                _with_coverage(row)
+                for row in db.execute(
+                    f"SELECT v.*, {_COVERAGE} FROM volumes v WHERE 1{where}{places} ORDER BY id",
+                    (*params, *place_params),
+                )
+            ]
+
+    def prepare_download(self, volume_id, metadata):
+        """Record catalog identity and reserve a download, or return its existing keeper."""
+        with self._transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            volume = db.execute("SELECT * FROM volumes WHERE id=?", (volume_id,)).fetchone()
+            raw_title = metadata.get("title")
+            title = (
+                raw_title if isinstance(raw_title, str) and raw_title.strip() else volume["title"]
+            )
+            work_key, number = catalog_identity(title, volume["year"], metadata.get("volume"))
+            if not metadata.get("volume"):
+                number = volume["volume_no"] or number
+            contributor = metadata.get("contributor")
+            if isinstance(contributor, list):
+                contributor = " ".join(str(value) for value in contributor)
+            if not isinstance(contributor, str) or not contributor.strip():
+                contributor = volume["contributor"]
+            images = catalog_imagecount(metadata.get("imagecount")) or volume["imagecount"]
+            keeper = None
+            if work_key and number:
+                keeper = db.execute(
+                    """SELECT v.id FROM volumes v WHERE work_key=? AND volume_no=?
+                        AND v.id<>? AND status IN ('indexed', 'fetching', 'fetched')
+                        AND EXISTS (
+                            SELECT 1 FROM volume_places candidate JOIN volume_places other
+                            ON candidate.country=other.country AND candidate.state=other.state
+                            WHERE candidate.volume_id=? AND other.volume_id=v.id
+                        )
+                        ORDER BY (status='indexed') DESC, coalesce(indexed_at, fetched_at), v.id
+                        LIMIT 1""",
+                    (work_key, number, volume_id, volume_id),
+                ).fetchone()
+            db.execute(
+                """UPDATE volumes SET work_key=?, volume_no=?, imagecount=?, contributor=?
+                    WHERE id=?""",
+                (work_key, number, images, contributor, volume_id),
+            )
+            if keeper:
+                keeper_id = keeper["id"]
+                # Do not move coverage until the keeper is indexed and its jobs can be redirected.
+                self._set_duplicate(
+                    db, volume_id, keeper_id, "Matching catalog title/year and volume."
+                )
+                return keeper_id
+            db.execute(
+                """UPDATE volumes SET status='fetching', duplicate_of=NULL,
+                   reason=CASE WHEN status='duplicate' THEN NULL ELSE reason END WHERE id=?""",
+                (volume_id,),
+            )
+            return None
+
+    @staticmethod
+    def _set_duplicate(db, loser, keeper, reason):
+        db.execute(
+            """UPDATE volumes SET status='duplicate', duplicate_of=?, reason=?, error=NULL
+                WHERE id=?""",
+            (keeper, reason, loser),
+        )
+        db.execute("UPDATE volumes SET duplicate_of=? WHERE duplicate_of=?", (keeper, loser))
+
+    @classmethod
+    def _mark_duplicate(cls, db, loser, keeper, reason, requesting_trees):
+        cls._set_duplicate(db, loser, keeper, reason)
+        for country, state, county in db.execute(
+            "SELECT country, state, county FROM volume_places WHERE volume_id=?", (loser,)
+        ):
+            cls._add_place(db, keeper, country, state, county)
+        db.execute("DELETE FROM volume_places WHERE volume_id=?", (loser,))
+        db.execute(
+            """INSERT OR IGNORE INTO volume_match_pending
+            SELECT ?, trees.tree, lower(hex(randomblob(16))) FROM (
+                SELECT tree FROM volume_matches WHERE volume_id=?
+                UNION SELECT tree FROM volume_match_pending WHERE volume_id=?
+                UNION SELECT mm.tree FROM mention_matches mm
+                      JOIN mentions m ON m.id=mm.mention_id WHERE m.volume_id=?
+            ) AS trees WHERE NOT EXISTS (
+                SELECT 1 FROM volume_matches vm WHERE vm.volume_id=? AND vm.tree=trees.tree
+            )""",
+            (keeper, loser, loser, loser, keeper),
+        )
+        db.executemany(
+            """INSERT OR IGNORE INTO volume_match_pending
+            SELECT ?, ?, lower(hex(randomblob(16))) WHERE NOT EXISTS (
+                SELECT 1 FROM volume_matches WHERE volume_id=? AND tree=?
+            )""",
+            ((keeper, tree, keeper, tree) for tree in requesting_trees),
+        )
+        db.execute("DELETE FROM volume_match_pending WHERE volume_id=?", (loser,))
+        db.execute("DELETE FROM pages WHERE volume_id=?", (loser,))
+        db.execute("DELETE FROM mentions WHERE volume_id=?", (loser,))
+        db.execute("DELETE FROM volume_matches WHERE volume_id=?", (loser,))
+
+    def finalize_duplicate(self, id, requesting_trees):
+        with self._transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT v.duplicate_of AS keeper, v.reason FROM volumes v
+                JOIN volumes k ON k.id=v.duplicate_of WHERE v.id=? AND k.status='indexed'""",
+                (id,),
+            ).fetchone()
+            if row:
+                self._mark_duplicate(db, id, row["keeper"], row["reason"], requesting_trees)
+                return row["keeper"]
+            return None
+
+    def pending_matches(self):
         with self._transaction() as db:
             return [
                 dict(row)
-                for row in db.execute(f"SELECT * FROM volumes WHERE 1{where} ORDER BY id", params)
+                for row in db.execute(
+                    """SELECT p.volume_id, p.tree, p.token, v.relevance
+                    FROM volume_match_pending p JOIN volumes v ON v.id=p.volume_id
+                    WHERE v.status='indexed' ORDER BY p.volume_id, p.tree"""
+                )
             ]
+
+    def clear_pending_matches(self, jobs):
+        with self._transaction() as db:
+            db.executemany(
+                "DELETE FROM volume_match_pending WHERE volume_id=? AND tree=? AND token=?",
+                ((job["volume_id"], job["tree"], job["token"]) for job in jobs),
+            )
+
+    @staticmethod
+    def _indexed_for_dedupe(db, volume_id):
+        scope = ""
+        params = ()
+        if volume_id is not None:
+            scope = """AND EXISTS (
+                SELECT 1 FROM volume_places focus JOIN volume_places other
+                ON focus.country=other.country AND focus.state=other.state
+                JOIN volumes selected ON selected.id=focus.volume_id AND selected.status='indexed'
+                WHERE focus.volume_id=? AND other.volume_id=v.id AND focus.state<>''
+            )"""
+            params = (volume_id,)
+        return db.execute(
+            f"""SELECT id, volume_no, work_key, external_id, contributor, indexed_at,
+                fetched_at, pages, fingerprint, shingles,
+                (SELECT json_group_array(json_array(country, state)) FROM (
+                    SELECT DISTINCT country, state FROM volume_places WHERE volume_id=v.id AND state<>''
+                )) AS regions,
+                EXISTS(
+                    SELECT 1 FROM mentions m JOIN mention_matches mm ON mm.mention_id=m.id
+                    WHERE m.volume_id=v.id AND mm.status IN ('promoted', 'rejected')
+                ) AS decided
+                FROM volumes v WHERE status='indexed' {scope} ORDER BY id""",
+            params,
+        )
+
+    def dedupe(self, *, dry_run=False, volume_id=None, requests_for=None):
+        """Fingerprint indexed OCR and remove only scans that directly match a keeper."""
+        computed = {}
+        with self._transaction() as db:
+            db.execute("BEGIN")
+            rows = [dict(row) for row in self._indexed_for_dedupe(db, volume_id)]
+            for row in rows:
+                if row["fingerprint"] is None:
+                    id = row["id"]
+                    computed[id] = fingerprint(
+                        text
+                        for (text,) in db.execute(
+                            "SELECT text FROM pages WHERE volume_id=? ORDER BY page_no", (id,)
+                        )
+                    )
+            if not dry_run:
+                # Don't hold the write lock while reading and hashing full OCR volumes.
+                db.commit()
+                db.execute("BEGIN IMMEDIATE")
+                rows = [dict(row) for row in self._indexed_for_dedupe(db, volume_id)]
+
+            fingerprinted = []
+            ready = []
+            for row in rows:
+                if row["fingerprint"] is None:
+                    if row["id"] not in computed:
+                        continue  # Indexed after the snapshot; its own worker will check it.
+                    row["fingerprint"], row["shingles"] = computed[row["id"]]
+                    fingerprinted.append(row["id"])
+                    if not dry_run:
+                        db.execute(
+                            "UPDATE volumes SET fingerprint=?, shingles=? WHERE id=?",
+                            (*computed[row["id"]], row["id"]),
+                        )
+                row["regions"] = {tuple(region) for region in json.loads(row["regions"])}
+                ready.append(row)
+
+            pairs = []
+            if ready:
+                ready.sort(key=keeper_rank)
+                removed = set()
+                for i, keeper in enumerate(ready):
+                    keep_id = keeper["id"]
+                    if keep_id in removed:
+                        continue
+                    for j in range(i + 1, len(ready)):
+                        other = ready[j]
+                        other_id = other["id"]
+                        if other_id in removed or (
+                            volume_id is not None and volume_id not in (keep_id, other_id)
+                        ):
+                            continue
+                        if keeper["regions"].isdisjoint(other["regions"]):
+                            continue
+                        match = duplicate_scores(keeper, other)
+                        if match is None:
+                            continue
+                        jaccard, containment = match
+                        both_decided = keeper["decided"] and other["decided"]
+                        pairs.append(
+                            {
+                                "volume_ids": sorted((keep_id, other_id)),
+                                "jaccard": jaccard,
+                                "containment": containment,
+                                "action": "keep_both" if both_decided else "mark_duplicate",
+                                "keeper_id": None if both_decided else keep_id,
+                                "duplicate_id": None if both_decided else other_id,
+                            }
+                        )
+                        reason = f"OCR resemblance: Jaccard {jaccard:.3f}, containment {containment:.3f}."
+                        if both_decided:
+                            if not dry_run:
+                                for id, peer in ((keep_id, other_id), (other_id, keep_id)):
+                                    db.execute(
+                                        "UPDATE volumes SET reason=? WHERE id=?",
+                                        (
+                                            f"Possible duplicate of {peer}; both have decisions. {reason}",
+                                            id,
+                                        ),
+                                    )
+                        else:
+                            removed.add(other_id)
+                            if not dry_run:
+                                requesting_trees = requests_for(other_id) if requests_for else ()
+                                self._mark_duplicate(
+                                    db, other_id, keep_id, reason, requesting_trees
+                                )
+            return {
+                "dry_run": dry_run,
+                "fingerprinted": fingerprinted,
+                "pairs": sorted(pairs, key=lambda pair: pair["volume_ids"]),
+            }
 
     def add_pages(self, volume_id, pages):
         with self._transaction() as db:
@@ -199,7 +586,7 @@ class LibraryStore:
             db.execute(
                 """UPDATE volumes SET (pages, bytes) = (
                 SELECT count(*), coalesce(sum(length(CAST(text AS BLOB))), 0)
-                FROM pages WHERE volume_id=?) WHERE id=?""",
+                FROM pages WHERE volume_id=?), fingerprint=NULL, shingles=NULL WHERE id=?""",
                 (volume_id, volume_id),
             )
 
@@ -218,7 +605,10 @@ class LibraryStore:
         query = query.strip()
         if not query:
             return []
-        where, params = _filters(**_volume_fields(dict(state=state, county=county, kind=kind)))
+        places, place_params = _place_filter(state, county)
+        where, kind_params = _filters(kind=kind)
+        where += places
+        params = (*kind_params, *place_params)
         with self._transaction() as db:
             select = "SELECT p.volume_id, v.title, p.page_no, p.label, v.url"
             join = "JOIN volumes v ON v.id=p.volume_id"
@@ -317,17 +707,26 @@ class LibraryStore:
                 for row in db.execute("SELECT volume_id FROM volume_matches WHERE tree=?", (tree,))
             }
 
-    def mark_volume_matched(self, volume_id, tree, matched_at, *, index=False):
+    def mark_volume_matched(
+        self, volume_id, tree, matched_at, *, index=False, coverage_revision=None
+    ):
         with self._transaction() as db:
-            db.execute(
-                """INSERT INTO volume_matches(volume_id, tree, matched_at) VALUES (?, ?, ?)
+            update = db.execute(
+                """INSERT INTO volume_matches(volume_id, tree, matched_at)
+                   SELECT id, ?, ? FROM volumes WHERE id=? AND status<>'duplicate'
+                   AND (? IS NULL OR coverage_revision=?)
                    ON CONFLICT(volume_id, tree) DO UPDATE SET matched_at=excluded.matched_at""",
-                (volume_id, tree, matched_at),
+                (tree, matched_at, volume_id, coverage_revision, coverage_revision),
             )
+            if not update.rowcount:
+                return False
             if index:
                 db.execute(
-                    "UPDATE volumes SET status='indexed', error=NULL WHERE id=?", (volume_id,)
+                    """UPDATE volumes SET status='indexed', error=NULL,
+                       indexed_at=coalesce(indexed_at, ?) WHERE id=? AND status='fetched'""",
+                    (matched_at, volume_id),
                 )
+            return True
 
     def matches(self, tree, xref=None, status=None):
         where, params = _filters(xref=xref, status=status)
@@ -358,4 +757,15 @@ class LibraryStore:
             counts["statuses"] = dict(
                 db.execute("SELECT status, count(*) FROM volumes GROUP BY status")
             )
+            counts["statuses"].setdefault("duplicate", 0)
+            counts["coverage"] = [
+                dict(row)
+                for row in db.execute(
+                    """SELECT nullif(country, '') AS country, nullif(state, '') AS state,
+                    nullif(county, '') AS county, count(*) AS volumes
+                    FROM volume_places p JOIN volumes v ON v.id=p.volume_id
+                    WHERE v.status<>'duplicate' GROUP BY p.country, p.state, p.county
+                    ORDER BY p.country, p.state, p.county"""
+                )
+            ]
             return counts

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 import sqlite3
 import sys
 import time
@@ -12,7 +13,9 @@ import requests
 
 from genealogy_agent.evidence_store import EvidenceStore
 from genealogy_agent.gedcom_parser import GedcomTree, Person
+from genealogy_agent.library_dedupe import catalog_identity
 from genealogy_agent.library_fetch import fetch_internet_archive
+from genealogy_agent.library_mentions import extract_and_match
 from genealogy_agent.library_store import LibraryStore
 from genealogy_agent.source_queue import SourceWorker
 from genealogy_agent.workflow import ResearchWorkflow
@@ -99,7 +102,193 @@ def test_opening_existing_store_preserves_volume_pages_and_index(tmp_path):
     assert second.pages(volume_id)[0]["text"] == "The example quarry opened."
     assert second.search("quarry")[0]["title"] == "Revised title"
     assert _volume(second, expected_status="candidate", county="union") == volume_id
-    assert second.volume(volume_id)["county"] == "knox"
+    assert {place["county"] for place in second.volume(volume_id)["places"]} == {"knox", "union"}
+
+
+def test_migrates_existing_library_with_ocr_and_catalog_titles(tmp_path):
+    path = tmp_path / "library.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE volumes (
+                id INTEGER PRIMARY KEY, source TEXT NOT NULL, external_id TEXT NOT NULL,
+                title TEXT, year INTEGER, url TEXT, kind TEXT, country TEXT, state TEXT, county TEXT,
+                status TEXT NOT NULL DEFAULT 'candidate', relevance REAL, reason TEXT,
+                pages INTEGER, bytes INTEGER, discovered_at TEXT, fetched_at TEXT, error TEXT,
+                UNIQUE(source, external_id)
+            );
+            CREATE TABLE pages (
+                id INTEGER PRIMARY KEY, volume_id INTEGER REFERENCES volumes(id) ON DELETE CASCADE,
+                page_no INTEGER, label TEXT, text TEXT, UNIQUE(volume_id, page_no)
+            );
+            INSERT INTO volumes (id, source, external_id, title, year, status, country, state, county)
+                VALUES (4, 'internet_archive', 'legacy', 'Synthetic County History, Vol. IV',
+                    1891, 'indexed', 'US', 'ohio', 'knox');
+            INSERT INTO pages (volume_id, page_no, label, text)
+                VALUES (4, 0, 'i', 'Ada opened the quarry.');
+        """)
+
+    store = LibraryStore(path)
+    store._initialize()  # An already-migrated database can be reopened by another process.
+    volume = store.volume(4)
+    assert volume["status"] == "indexed"
+    assert (volume["work_key"], volume["volume_no"]) == ("synthetic county history|1891", "4")
+    assert all(
+        volume[column] is None
+        for column in ("fingerprint", "shingles", "imagecount", "duplicate_of")
+    )
+    assert volume["places"] == [{"country": "US", "state": "ohio", "county": "knox"}]
+    assert [row["volume_id"] for row in store.search("quarry", state="Ohio", county="Knox")] == [4]
+
+
+@pytest.mark.parametrize(
+    ("title", "metadata", "number"),
+    [
+        ("Synthetic County History, Volume 2", None, "2"),
+        ("Synthetic County History (vol. II)", ["02"], "2"),
+        ("Synthetic County History, v. 2", "IV", "4"),
+        ("Synthetic County History: pt. 1", None, "part:1"),
+        ("Synthetic County History, vol. II, pt. I", "2", "2:part:1"),
+        ("Synthetic County History", "one volume", "single"),
+        ("Synthetic County History, in one volume", None, "single"),
+        ("Synthetic County History", None, None),
+    ],
+)
+def test_catalog_identity_normalizes_numbered_parts(title, metadata, number):
+    assert catalog_identity(title, 1891, metadata) == ("synthetic county history|1891", number)
+
+
+def _passage(seed):
+    rng = random.Random(seed)
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    return "Quarry " + " ".join("".join(rng.choices(alphabet, k=8)) for _ in range(220))
+
+
+def _indexed(store, identifier, texts, **fields):
+    id = _volume(store, identifier, status="indexed", **fields)
+    store.add_pages(id, [(i, str(i + 1), text) for i, text in enumerate(texts)])
+    return id
+
+
+def _decide(store, id, status):
+    store.add_mentions(id, [{"page_no": 0, "surname": "Example", "given": "Ada"}])
+    (mention,) = store.mentions(volume_id=id)
+    store.add_matches(
+        [
+            {
+                "mention_id": mention["id"],
+                "tree": "synthetic",
+                "xref": "@A@",
+                "score": 0.8,
+                "status": status,
+            }
+        ]
+    )
+    store.mark_volume_matched(id, "synthetic", "2026-01-01")
+
+
+def test_dedupe_merges_ocr_variants_and_removes_loser_from_search_and_matching(tmp_path):
+    workflow = _workflow(EvidenceStore(str(tmp_path / "evidence.db")), "synthetic")
+    store = workflow.library_store()
+    original = _passage(0)
+    noisy = original.upper().replace("QUARRY", "QUÁRRY").replace(" Z", " 7-")
+    first = _indexed(store, "first", [original], indexed_at="2026-01-01")
+    second = _indexed(store, "second", [noisy], indexed_at="2026-01-02")
+    _decide(store, second, "candidate")
+
+    preview = workflow.library_dedupe(dry_run=True)
+    (pair,) = preview["pairs"]
+    assert pair["duplicate_id"] == second
+    assert pair["keeper_id"] == first
+    assert 0.62 <= pair["jaccard"] < 1
+    assert store.volume(first)["fingerprint"] is None
+    assert {row["volume_id"] for row in store.search("quarry")} == {first, second}
+
+    assert workflow.library_dedupe() == {**preview, "dry_run": False}
+    loser = store.volume(second)
+    assert loser["status"] == "duplicate" and loser["duplicate_of"] == first
+    assert "Jaccard" in loser["reason"] and "containment" in loser["reason"]
+    assert loser["shingles"] > 0
+    assert [row["volume_id"] for row in store.search("quarry")] == [first]
+    assert store.mentions(volume_id=second) == store.matches("synthetic") == []
+    assert store.matched_volume_ids("synthetic") == set()
+    assert workflow.library_status()["statuses"]["duplicate"] == 1
+    assert workflow.library_enqueue([second])["volume_ids"] == [first]
+    assert workflow.library_dedupe() == {"dry_run": False, "fingerprinted": [], "pairs": []}
+
+
+def test_dedupe_keeps_distinct_volumes_with_identical_catalog_titles(tmp_path):
+    store = LibraryStore(tmp_path / "library.db")
+    shared_preface = _passage(0)
+    first = _indexed(store, "one", [shared_preface, _passage(1)], volume_no="1")
+    second = _indexed(store, "two", [shared_preface, _passage(2)], volume_no="2")
+    assert store.dedupe()["pairs"] == []
+    assert [book["id"] for book in store.volumes(status="indexed")] == [first, second]
+
+
+def test_catalog_does_not_interpret_a_multi_volume_range_as_one_volume():
+    assert catalog_identity("Synthetic County History, Volumes I and II", 1891)[1] is None
+    assert catalog_identity("Synthetic County History", 1891, "2-3")[1] is None
+
+
+def test_dedupe_respects_conflicting_volume_numbers_even_with_near_identical_ocr(tmp_path):
+    store = LibraryStore(tmp_path / "library.db")
+    text = [_passage(0), _passage(1)]
+    first = _indexed(store, "one", text, volume_no="1")
+    second = _indexed(store, "two", text, volume_no="2", title="Slightly different catalog title")
+    assert store.dedupe()["pairs"] == []
+    assert [row["id"] for row in store.volumes(status="indexed")] == [first, second]
+
+
+def test_dedupe_merges_reprint_with_extra_pages_by_containment(tmp_path):
+    store = LibraryStore(tmp_path / "library.db")
+    original = [_passage(0), _passage(1)]
+    first = _indexed(store, "original", original, indexed_at="2026-01-01")
+    second = _indexed(
+        store,
+        "reprint",
+        [*original, _passage(2), _passage(3), _passage(4)],
+        indexed_at="2026-01-02",
+        year=1910,
+    )
+    (pair,) = store.dedupe()["pairs"]
+    assert pair["jaccard"] < 0.62 and pair["containment"] >= 0.80
+    assert (pair["keeper_id"], pair["duplicate_id"]) == (first, second)
+
+
+@pytest.mark.parametrize("earlier_status", ["candidate", "rejected"])
+def test_dedupe_preserves_mention_match_decisions(tmp_path, earlier_status):
+    store = LibraryStore(tmp_path / "library.db")
+    original = [_passage(0)]
+    older = _indexed(store, "older", original, indexed_at="2026-01-01")
+    newer = _indexed(store, "newergoog", original, indexed_at="2026-01-02")
+    _decide(store, older, earlier_status)
+    _decide(store, newer, "promoted")
+    (pair,) = store.dedupe()["pairs"]
+    if earlier_status == "rejected":
+        assert pair["action"] == "keep_both"
+        assert [row["id"] for row in store.volumes(status="indexed")] == [older, newer]
+        assert "both have decisions" in store.volume(older)["reason"]
+        assert {row["status"] for row in store.matches("synthetic")} == {"promoted", "rejected"}
+    else:
+        assert (pair["keeper_id"], pair["duplicate_id"]) == (newer, older)
+        assert [row["status"] for row in store.matches("synthetic")] == ["promoted"]
+
+
+@pytest.mark.parametrize("google_fields", [{"identifier": "firstgoog"}, {"contributor": "Google"}])
+def test_dedupe_prefers_native_scan_for_index_time_tie(tmp_path, google_fields):
+    store = LibraryStore(tmp_path / "library.db")
+    original = _passage(0)
+    timestamp = "2026-01-01"
+    google = _indexed(
+        store,
+        google_fields.get("identifier", "first"),
+        [original, original],
+        indexed_at=timestamp,
+        contributor=google_fields.get("contributor"),
+    )
+    native = _indexed(store, "native", [original], indexed_at=timestamp)
+    (pair,) = store.dedupe()["pairs"]
+    assert (pair["keeper_id"], pair["duplicate_id"]) == (native, google)
 
 
 def test_vacuum_after_volume_deletion_keeps_search_page_identity(tmp_path):
@@ -306,6 +495,190 @@ def test_queue_fetches_and_indexes_with_persisted_request_pacing(queued_volume, 
             == 4
         )
         assert db.execute("SELECT status FROM source_searches").fetchone()[0] == "done"
+
+
+@pytest.mark.parametrize(
+    ("keeper_no", "metadata_no", "skip"),
+    [
+        ("2", "vol. II", True),
+        ("2", "1", False),
+        ("2", None, False),
+        (None, "2", False),
+        (None, None, False),
+        ("single", "one volume", True),
+    ],
+)
+def test_queue_catalog_skips_only_when_both_have_matching_known_volume_numbers(
+    queued_volume, monkeypatch, keeper_no, metadata_no, skip
+):
+    worker, library, volume_id, _ = queued_volume
+    keeper = _volume(library, "existing", status="indexed", volume_no=keeper_no)
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        if "/metadata/" in url:
+            return _metadata({"volume": metadata_no, "imagecount": "123"})
+        return _response(200, DJVU) if url.endswith("_djvu.xml") else _response(404)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert asyncio.run(worker.process_one(worker.sources["library_ia"]))
+    loser = library.volume(volume_id)
+    assert loser["imagecount"] == 123
+    assert loser["status"] == ("duplicate" if skip else "indexed")
+    assert loser["duplicate_of"] == (keeper if skip else None)
+    assert len(calls) == (1 if skip else 3)
+
+
+def test_catalog_duplicate_matches_keeper_for_requesting_tree(queued_volume, monkeypatch):
+    worker, library, volume_id, _ = queued_volume
+    other = _workflow(worker.store, "other", "@A@")
+    requesting = _workflow(worker.store, "synthetic", "@B@")
+    worker.workflow_for = {other.tree_name: other, requesting.tree_name: requesting}.__getitem__
+    keeper = _indexed(library, "existing", ["John Uhrick opened the quarry."], volume_no="2")
+    extract_and_match(keeper, workflow=other, store=library)
+    library.mark_volume_matched(keeper, other.tree_name, "2026-01-01")
+
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        return _metadata({"volume": "II"})
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert asyncio.run(worker.process_one(worker.sources["library_ia"]))
+    assert len(calls) == 1 and "/metadata/" in calls[0]
+    assert library.volume(volume_id)["duplicate_of"] == keeper
+    assert requesting.library_mentions("@B@") == []
+
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+    assert {row["volume_id"] for row in requesting.library_mentions("@B@")} == {keeper}
+    assert {row["volume_id"] for row in other.library_mentions("@A@")} == {keeper}
+    assert library.matched_volume_ids("synthetic") == {keeper}
+
+
+@pytest.mark.parametrize("duplicate_previously_matched", [True, False])
+def test_backfill_requeues_trees_on_keeper_and_preserves_both_counties(
+    tmp_path, duplicate_previously_matched
+):
+    evidence = EvidenceStore(str(tmp_path / "evidence.db"))
+
+    def person(xref, name, county):
+        return Person(
+            xref,
+            name,
+            "Example",
+            birth_date="1830",
+            birth_place=f"Mockville, {county} County, Indiana, USA",
+        )
+
+    tree_a, tree_b = GedcomTree(), GedcomTree()
+    tree_a.persons = {
+        "@G@": person("@G@", "Ada", "Grant"),
+        "@A@": person("@A@", "Eleanor", "Blackford"),
+    }
+    tree_b.persons = {"@B@": person("@B@", "Eleanor", "Blackford")}
+    a = ResearchWorkflow(tree_a, evidence, "tree-a")
+    b = ResearchWorkflow(tree_b, evidence, "tree-b")
+    library = a.library_store()
+    text = "Ada Example lived nearby. Eleanor Example opened the quarry. " + _passage(0)
+    keeper = _indexed(
+        library, "grant-scan", [text], state="indiana", county="grant", indexed_at="2026-01-01"
+    )
+    duplicate = _indexed(
+        library,
+        "blackford-scan",
+        [text],
+        state="indiana",
+        county="blackford",
+        indexed_at="2026-01-02",
+    )
+    extract_and_match(keeper, workflow=a, store=library)
+    library.mark_volume_matched(keeper, a.tree_name, "2026-01-01")
+    worker = SourceWorker(evidence, workflow_for={a.tree_name: a, b.tree_name: b}.__getitem__)
+    matches = worker.sources["library_match"]
+    if duplicate_previously_matched:
+        extract_and_match(duplicate, workflow=b, store=library)
+        library.mark_volume_matched(duplicate, b.tree_name, "2026-01-02")
+        assert {row["volume_id"] for row in b.library_mentions("@B@")} == {duplicate}
+    else:
+        evidence.enqueue_source_searches(
+            [
+                {
+                    "tree": b.tree_name,
+                    "person_xref": "",
+                    "source": "library_match",
+                    "query": {"volume_id": duplicate, "library_db": str(library.path)},
+                }
+            ],
+            now=1000,
+        )
+        old_job = evidence.claim_source_search(matches, 1000, network=False)
+        evidence.finish_source_search(old_job, "skipped", 1000)
+    assert not a.library_mentions("@A@")
+
+    (pair,) = a.library_dedupe()["pairs"]
+    assert (pair["duplicate_id"], pair["keeper_id"]) == (duplicate, keeper)
+    assert {place["county"] for place in library.volume(keeper)["places"]} == {"blackford", "grant"}
+    assert {(place["county"], place["volumes"]) for place in a.library_status()["coverage"]} == {
+        ("blackford", 1),
+        ("grant", 1),
+    }
+    for county in ("Blackford", "Grant"):
+        assert [
+            row["volume_id"] for row in a.library_search("quarry", state="IN", county=county)
+        ] == [keeper]
+
+    assert asyncio.run(worker.process_one(matches))
+    assert asyncio.run(worker.process_one(matches))
+    for workflow, xref in ((a, "@G@"), (a, "@A@"), (b, "@B@")):
+        assert {row["volume_id"] for row in workflow.library_mentions(xref)} == {keeper}
+
+    rematch = b.library_rematch([duplicate, keeper])
+    assert rematch["volume_ids"] == [keeper]
+    assert len(rematch["job_ids"]) == 1
+    assert asyncio.run(worker.process_one(worker.sources["library_match"]))
+
+
+def test_queue_catalog_recovers_if_a_keeper_still_fetching_fails(queued_volume, monkeypatch):
+    worker, library, volume_id, now = queued_volume
+    keeper = _volume(library, "existing", status="fetching", volume_no="2", county="union")
+    calls = []
+
+    def get(session, url, **kwargs):
+        calls.append(url)
+        if "/metadata/" in url:
+            return _metadata({"volume": "2"})
+        return _response(200, DJVU) if url.endswith("_djvu.xml") else _response(404)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    connector = worker.sources["library_ia"]
+    assert asyncio.run(worker.process_one(connector))
+    assert library.volume(volume_id)["duplicate_of"] == keeper
+    assert len(calls) == 1
+    library.set_status(keeper, "failed")
+    now[0] += 60
+    assert asyncio.run(worker.process_one(connector))
+    recovered = library.volume(volume_id)
+    assert (recovered["status"], recovered["duplicate_of"]) == ("indexed", None)
+    assert {place["county"] for place in recovered["places"]} == {"knox"}
+    assert len(calls) == 4
+
+
+def test_queue_content_dedupes_newly_indexed_scan_without_volume_number(queued_volume, monkeypatch):
+    worker, library, volume_id, _ = queued_volume
+    passage = _passage(0)
+    keeper = _indexed(library, "existing", [passage], indexed_at="1901-01-01")
+
+    def get(session, url, **kwargs):
+        if "/metadata/" in url:
+            return _metadata()
+        return _response(200, passage.encode()) if url.endswith("_djvu.txt") else _response(404)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert asyncio.run(worker.process_one(worker.sources["library_ia"]))
+    assert [row["volume_id"] for row in library.search("quarry")] == [keeper]
+    assert library.volume(volume_id)["duplicate_of"] == keeper
 
 
 def test_queue_retries_extraction_from_persisted_pages(queued_volume, monkeypatch):

@@ -502,6 +502,11 @@ class GenealogyAgent(BaseAgent):
                 **_TREE, volume_ids=_list("Positive volume IDs; omit to rematch all.", "integer"),
             )),
             ("library_status", "Report local library counts.", _TREE),
+            (
+                "library_dedupe",
+                "Find duplicate library scans and keep one copy.",
+                {**_TREE, "dry_run": _boolean(False, "Preview without applying changes.")},
+            ),
             ("library_search", "Search indexed library pages.", dict(
                 **_TREE, query=_text("FTS search expression.", required=True),
                 state=_text("Filter by state."), county=_text("Filter by county."),
@@ -522,7 +527,7 @@ class GenealogyAgent(BaseAgent):
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register", "source_enqueue", "source_hit_promote",
             "cluster_records", "cluster_tasks",
-            "library_plan", "library_enqueue", "library_rematch", "library_promote",
+            "library_plan", "library_enqueue", "library_rematch", "library_promote", "library_dedupe",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -531,7 +536,7 @@ class GenealogyAgent(BaseAgent):
             "home_ranges", "migrations", "neighbourhoods", "place_summary", "rank_sources",
             "coverage_report",
             "cluster_records", "cluster_tasks", "observation_matches", "family_groups",
-            "ancestral_groups", "library_plan",
+            "ancestral_groups", "library_plan", "library_dedupe",
         }
         skills = []
         for name, description, parameters in specs:
@@ -541,6 +546,8 @@ class GenealogyAgent(BaseAgent):
                 metadata["read_only_when"] = {"record": False}
             elif name == "cluster_tasks":
                 metadata["read_only_when"] = {"sync": False}
+            elif name == "library_dedupe":
+                metadata["read_only_when"] = {"dry_run": True}
             skills.append(Skill(
                 name, description, parameters, metadata=metadata, strict_args=True,
                 default_timeout_s=120 if name in long_running else None,
@@ -1169,6 +1176,11 @@ class GenealogyAgent(BaseAgent):
     @_threaded(workflow=True)
     def library_status(self, args: dict, workflow: ResearchWorkflow) -> dict:
         return workflow.library_status()
+
+    @handler("library_dedupe")
+    @_threaded(workflow=True)
+    def library_dedupe(self, args: dict, workflow: ResearchWorkflow) -> dict:
+        return workflow.library_dedupe(dry_run=_get_boolean(args, "dry_run", False))
 
     @handler("library_search")
     @_threaded(workflow=True)
