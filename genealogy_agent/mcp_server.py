@@ -391,8 +391,8 @@ class GenealogyMCPServer(KhonliangMCPServer):
 
 
     def _register_workflow_tools(self, app) -> None:
-        workflow = self.workflow
-        if workflow is None:
+        # Tools read self.workflow per call so import_gedcom can swap in a refreshed tree.
+        if self.workflow is None:
             return
 
         def workflow_tool(fn):
@@ -424,16 +424,17 @@ class GenealogyMCPServer(KhonliangMCPServer):
         @workflow_tool
         def verify_tree(
             name: str = "", generations: int = 12, grades: str = "",
-            limit: int = 30, format: str = "markdown",
+            limit: int = 30, format: str = "markdown", record: bool = True,
         ) -> str:
-            """Score relationships for research triage and save the run.
+            """Score relationships for research triage; record=False previews without saving.
 
             grades: comma-separated conflicted, doubtful, weak, moderate, strong (empty for all).
             format: markdown or json.
             """
             validate_format(format)
-            scores = workflow.verify_tree(
+            scores = self.workflow.verify_tree(
                 name=name, generations=generations, grades=csv(grades) or None, limit=limit,
+                record=record,
             )
             return scores["markdown"] if format == "markdown" else json_result(scores)
 
@@ -442,13 +443,15 @@ class GenealogyMCPServer(KhonliangMCPServer):
             """Review a person's support, relationships, and overlay as JSON or a Markdown brief."""
             validate_format(format)
             if format == "markdown":
-                return workflow.research_brief(name=name, xref=xref)
-            return json_result(workflow.person_support(name=name, xref=xref))
+                return self.workflow.research_brief(name=name, xref=xref)
+            return json_result(self.workflow.person_support(name=name, xref=xref))
 
         @workflow_tool
         def tasks_sync(name: str = "", generations: int = 12, limit: int = 200) -> str:
             """Create or refresh research tasks from research avenues and low-scoring edges."""
-            return json_result(workflow.sync_tasks(name=name, generations=generations, limit=limit))
+            return json_result(
+                self.workflow.sync_tasks(name=name, generations=generations, limit=limit)
+            )
 
         @workflow_tool
         def task_list(
@@ -456,14 +459,14 @@ class GenealogyMCPServer(KhonliangMCPServer):
             limit: int = 30,
         ) -> str:
             """List research tasks by status, person, kind, or origin."""
-            return json_result(workflow.task_list(
+            return json_result(self.workflow.task_list(
                 status=status, person=person, kind=kind, origin=origin, limit=limit,
             ))
 
         @workflow_tool
         def task_update(task_id: int, status: str, note: str = "", evidence_ids: str = "") -> str:
             """Update a research task with a status, note, or comma-separated evidence IDs."""
-            return json_result(workflow.task_update(task_id, status, note, ids(evidence_ids)))
+            return json_result(self.workflow.task_update(task_id, status, note, ids(evidence_ids)))
 
         @workflow_tool
         def evidence_add(
@@ -472,7 +475,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             snippet: str = "",
         ) -> str:
             """Save evidence in the overlay; persons is a comma-separated list of GEDCOM xrefs."""
-            return json_result(workflow.evidence_add(
+            return json_result(self.workflow.evidence_add(
                 kind, title, persons=csv(persons), url=url, system=system,
                 external_id=external_id, date=date, place=place, text=text, snippet=snippet,
             ))
@@ -482,7 +485,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             query: str = "", person: str = "", system: str = "", kind: str = "", limit: int = 30,
         ) -> str:
             """Search saved evidence by text, person, system, or kind."""
-            return json_result(workflow.evidence_search(
+            return json_result(self.workflow.evidence_search(
                 query=query, person=person, system=system, kind=kind, limit=limit,
             ))
 
@@ -492,7 +495,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
             attach: bool = False,
         ) -> str:
             """Find leads in links, wikitree, loc, or nara; NARA results are never auto-saved."""
-            return json_result(workflow.external_lookup(
+            return json_result(self.workflow.external_lookup(
                 system, name=name, xref=xref, query=query, limit=limit, attach=attach,
             ))
 
@@ -502,14 +505,14 @@ class GenealogyMCPServer(KhonliangMCPServer):
             evidence_ids: str = "", note: str = "",
         ) -> str:
             """Record a claim and any supporting evidence (comma-separated IDs)."""
-            return json_result(workflow.assertion_add(
+            return json_result(self.workflow.assertion_add(
                 subject, predicate, obj, confidence, ids(evidence_ids), note,
             ))
 
         @workflow_tool
         def assertion_update(assertion_id: int, status: str, note: str = "") -> str:
             """Set the review status of an existing claim."""
-            return json_result(workflow.assertion_update(assertion_id, status, note))
+            return json_result(self.workflow.assertion_update(assertion_id, status, note))
 
         @workflow_tool
         def correction_add(
@@ -517,29 +520,29 @@ class GenealogyMCPServer(KhonliangMCPServer):
             evidence_ids: str = "",
         ) -> str:
             """Propose a manual Ancestry correction with optional comma-separated evidence IDs."""
-            return json_result(workflow.correction_add(
+            return json_result(self.workflow.correction_add(
                 person_xref, field, current, proposed, rationale, ids(evidence_ids),
             ))
 
         @workflow_tool
         def corrections_list(status: str = "open") -> str:
             """List proposed corrections by status."""
-            return json_result(workflow.corrections_list(status=status))
+            return json_result(self.workflow.corrections_list(status=status))
 
         @workflow_tool
         def correction_update(correction_id: int, status: str, note: str = "") -> str:
             """Mark a proposed correction reviewed or manually applied in Ancestry."""
-            return json_result(workflow.correction_update(correction_id, status, note))
+            return json_result(self.workflow.correction_update(correction_id, status, note))
 
         @workflow_tool
         def research_brief(name: str = "", xref: str = "") -> str:
             """Start a research session with a person's summary, leads, and suggested next steps."""
-            return workflow.research_brief(name=name, xref=xref)
+            return self.workflow.research_brief(name=name, xref=xref)
 
         @workflow_tool
         def snapshot_register() -> str:
             """Register the current GEDCOM snapshot; repeat calls reuse the same snapshot."""
-            return json_result(workflow.register_snapshot())
+            return json_result(self.workflow.register_snapshot())
 
     def _register_forest_tools(self, app) -> None:
         forest = self.forest
@@ -599,11 +602,12 @@ class GenealogyMCPServer(KhonliangMCPServer):
                 """Import a GEDCOM file with sanity checking. Returns import status and any issues found."""
                 result = importer.import_file(path, name=name or None)
                 if self.workflow is not None and result.status != "rejected":
-                    imported = forest.get_tree(result.tree_name)
-                    imported_workflow = ResearchWorkflow(
-                        imported, self.workflow.store, tree_name=result.tree_name,
+                    imported = self.workflow.for_tree(
+                        forest.get_tree(result.tree_name), result.tree_name,
                     )
-                    imported_workflow.register_snapshot()
+                    imported.register_snapshot()
+                    if result.tree_name == self.workflow.tree_name:
+                        self.workflow = imported
                 return result.display
 
             @app.tool()

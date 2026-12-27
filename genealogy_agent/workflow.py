@@ -2,7 +2,6 @@
 
 from collections import Counter
 from dataclasses import asdict
-from hashlib import sha256
 from itertools import chain, islice
 from pathlib import Path
 
@@ -58,6 +57,13 @@ class ResearchWorkflow:
         path.parent.mkdir(parents=True, exist_ok=True)
         return cls(tree, EvidenceStore(str(path)), tree_name, external=config.get("external"))
 
+    def for_tree(self, tree: GedcomTree, tree_name: str) -> "ResearchWorkflow":
+        """Same store and external settings, bound to another parsed tree."""
+        return ResearchWorkflow(
+            tree, self.store, tree_name, external=self._external,
+            current_year=self.verifier.current_year, clients=self._clients,
+        )
+
     def _optional_person(self, name, xref):
         return resolve_person(self.tree, name, xref) if name.strip() or xref.strip() else None
 
@@ -68,16 +74,12 @@ class ResearchWorkflow:
         return resolve_person(self.tree, name=value)
 
     def register_snapshot(self) -> dict:
-        if not self.tree.source_file:
+        # Identity captured at parse time, so a re-pointed current.ged can't mislabel this tree.
+        if not self.tree.source_sha256:
             raise ValueError("Load a GEDCOM export from a file before registering a snapshot.")
-        path = Path(self.tree.source_file)
-        digest = sha256()
-        with path.open("rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
         return self.store.register_snapshot(
-            path, self.tree_name, len(self.tree.persons), len(self.tree.families),
-            digest.hexdigest(),
+            self.tree.source_path, self.tree_name, len(self.tree.persons),
+            len(self.tree.families), self.tree.source_sha256,
         )
 
     def verify_tree(

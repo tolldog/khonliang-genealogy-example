@@ -41,6 +41,7 @@ from math import exp, log
 from typing import Iterable, Optional
 
 from .gedcom_parser import Citation, Family, GedcomTree, Person, parse_year
+from .external.links import parse_apid
 from .source_quality import SourceClass, classify_source
 
 
@@ -417,9 +418,9 @@ class TreeVerifier:
                 continue
             if citation.source_xref:
                 yield "source", citation.source_xref, page
-            dbid, delimiter, _ = citation.apid.partition("::")
-            if delimiter and dbid.strip():
-                yield "database", dbid.strip(), page
+            ids = parse_apid(citation.apid)
+            if ids:
+                yield "database", ids[0], page
 
     def _shared_records(self, a: Person, b: Person, evidence: _Evidence) -> None:
         residences = {(r.year, _place_parts(r.place)) for r in a.residences if r.year and r.place}

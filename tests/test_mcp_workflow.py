@@ -115,3 +115,27 @@ def test_import_registers_the_imported_tree_in_the_shared_store(
     assert imported["sha256"] == original["sha256"]
     assert "rejected" in tools["import_gedcom"](str(tmp_path / "missing.ged"), name="missing")
     assert not workflow.store.list_snapshots("missing")
+
+
+def test_import_of_active_tree_refreshes_workflow_tools(
+    create_tools, workflow, sample_gedcom_path, tmp_path,
+):
+    from tests.conftest import SAMPLE_GEDCOM
+
+    forest = TreeForest()
+    forest.load("ancestry", sample_gedcom_path)
+    tools = create_tools(workflow=workflow, forest=forest, importer=GedcomImporter(forest))
+    newer = tmp_path / "newer.ged"
+    newer.write_text(SAMPLE_GEDCOM.replace(
+        "0 TRLR", "0 @I99@ INDI\n1 NAME Zed /Newcomer/\n1 BIRT\n2 DATE 1901\n0 TRLR",
+    ))
+
+    assert "rejected" not in tools["import_gedcom"](str(newer), name=workflow.tree_name)
+    assert json.loads(tools["snapshot_register"]())["persons"] == 9
+    assert "Zed Newcomer" in tools["person_support"](xref="@I99@")
+
+
+def test_verify_tree_preview_does_not_record(create_tools, workflow):
+    verify = create_tools(workflow=workflow)["verify_tree"]
+    assert json.loads(verify(format="json", record=False))["run_id"] is None
+    assert json.loads(verify(format="json"))["run_id"] is not None

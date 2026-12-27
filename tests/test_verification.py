@@ -138,6 +138,7 @@ def test_census_residence_normalization_and_inconsistent_year(verifier):
     [
         ("S1", "", "S1", "", "Town, Ward 2, Page 5", 1),
         ("S1", "42::123", "S2", "42::987", "Town, Ward 2, Page 5", 1),
+        ("S1", "1,42::123", "S2", "2,42::987", "Town, Ward 2, Page 5", 1),
         ("S1", "42::123", "S2", "43::123", "Town, Ward 2, Page 5", 0),
         ("S1", "42::123", "S2", "42::123", "Town, Ward 2, Page 8", 0),
         ("T", "", "T", "", "Town, Ward 2, Page 5", 0),

@@ -5,6 +5,7 @@ Handles GEDCOM 5.5/5.5.1 format (the most common export format from
 Ancestry, FamilySearch, MyHeritage, etc.)
 """
 
+import hashlib
 import logging
 import re
 from collections import deque
@@ -214,14 +215,22 @@ class GedcomTree:
         self.families: Dict[str, Family] = {}
         self.sources: Dict[str, Source] = {}
         self.source_file: str = ""
+        # Resolved path and SHA-256 of the exact bytes parsed (symlinks resolved).
+        self.source_path: str = ""
+        self.source_sha256: str = ""
 
     @classmethod
     def from_file(cls, path: str) -> "GedcomTree":
         """Parse a GEDCOM file into a GedcomTree."""
         tree = cls()
         tree.source_file = path
-        content = Path(path).read_text(encoding="utf-8", errors="replace")
-        tree._parse(content)
+        resolved = Path(path).resolve()
+        data = resolved.read_bytes()
+        tree.source_path = str(resolved)
+        tree.source_sha256 = hashlib.sha256(data).hexdigest()
+        # Same decoding and newline handling as Path.read_text.
+        content = data.decode("utf-8", errors="replace")
+        tree._parse(content.replace("\r\n", "\n").replace("\r", "\n"))
         logger.info(
             f"Parsed {path}: {len(tree.persons)} persons, "
             f"{len(tree.families)} families"

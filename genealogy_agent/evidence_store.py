@@ -150,6 +150,13 @@ def _decode(row, *fields) -> dict:
     return result
 
 
+def _require_evidence(db, evidence_ids) -> list:
+    ids = list(dict.fromkeys(evidence_ids))
+    for evidence_id in ids:
+        _require_row(db, "SELECT id FROM evidence WHERE id = ?", (evidence_id,), "evidence")
+    return ids
+
+
 def _require_row(db, sql, params, label):
     row = db.execute(sql, params).fetchone()
     if row is None:
@@ -415,7 +422,7 @@ class EvidenceStore:
                                "task")
             task = _decode(row, "details", "notes", "evidence_ids")
             now = _now()
-            linked = list(dict.fromkeys(evidence_ids))
+            linked = _require_evidence(db, evidence_ids)
             if note or linked:
                 task["notes"].append({"note": note, "status": status, "evidence_ids": linked,
                                       "created_at": now})
@@ -446,12 +453,13 @@ class EvidenceStore:
                        tree_name="") -> int:
         now = _now()
         with self._transaction(write=True) as db:
+            linked = _require_evidence(db, evidence_ids)
             return db.execute("""
                 INSERT INTO corrections (person_xref, field, current, proposed, rationale,
                                          evidence_ids, tree_name, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (person_xref, field, current, proposed, rationale,
-                  json.dumps(list(dict.fromkeys(evidence_ids))), tree_name, now, now)).lastrowid
+                  json.dumps(linked), tree_name, now, now)).lastrowid
 
     def list_corrections(self, status="open") -> list[dict]:
         if status:

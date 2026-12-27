@@ -261,3 +261,20 @@ def test_negative_limit_returns_empty_list(workflow):
     workflow.sync_tasks(xref="@I3@")
     assert workflow.task_list(limit=-1) == []
     assert workflow.evidence_search(person="@I1@", limit=-1) == []
+
+
+def test_unknown_evidence_ids_are_rejected(workflow):
+    workflow.sync_tasks(xref="@I3@")
+    task_id = workflow.task_list()[0]["id"]
+    with pytest.raises(ValueError, match="Unknown evidence ID: 9999"):
+        workflow.task_update(task_id, "done", evidence_ids=[9999])
+    assert workflow.task_list()[0]["status"] == "open"
+    with pytest.raises(ValueError, match="Unknown evidence ID: 9999"):
+        workflow.correction_add("@I1@", "birth_date", "1850", "1851", "typo", evidence_ids=[9999])
+    assert workflow.corrections_list() == []
+
+
+def test_snapshot_identity_is_the_parsed_export(workflow, tmp_path):
+    parsed = workflow.register_snapshot()
+    Path(workflow.tree.source_file).write_text("0 HEAD\n0 TRLR\n")
+    assert workflow.register_snapshot() == parsed
