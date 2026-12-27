@@ -22,6 +22,7 @@ from . import place_queries, place_spatial
 from .places import graph_location
 from .presence import Presence, PresenceIndex, PresenceSettings
 from .queries import person_card, resolve_person
+from .record_clusters import RecordClustering
 from .research_avenues import ResearchPlanner
 from .surname_lines import lines_for, surname_lines
 from .verification import EdgeScore, TreeVerifier
@@ -724,6 +725,45 @@ class ResearchWorkflow:
         return self.store.upsert_tasks(
             queued, tree_name=self.tree_name, confirmed=confirmed, superseded=superseded,
         )
+
+    def cluster_records(
+        self, mode, scope="all", xref=None, surname=None, place=None, start=None, end=None,
+        threshold=None, *, radius_km=25,
+    ) -> dict:
+        if not 0 < radius_km:
+            raise ValueError("radius_km must be positive")
+        if scope == "person" and xref:
+            xref = self._person_ref(xref).xref
+        return RecordClustering(self).cluster_records(
+            mode, scope, xref=xref, surname=surname, place=place, start=start, end=end,
+            threshold=threshold, radius_km=radius_km,
+        )
+
+    def observation_matches(self, xref, limit=25) -> dict:
+        return RecordClustering(self).observation_matches(self._person_ref(xref).xref, limit)
+
+    def cluster_tasks(self, sync=True) -> dict:
+        return RecordClustering(self).cluster_tasks(sync)
+
+    def family_groups(
+        self, xref=None, surname=None, affinal_hops=2, start=None, end=None, *, radius_km=25,
+    ) -> dict:
+        if bool(xref) == bool(surname):
+            raise ValueError("Provide exactly one of xref or surname.")
+        if (not 0 < radius_km or affinal_hops < 0
+                or (start is not None and end is not None and start > end)):
+            raise ValueError("Use a positive radius, nonnegative hops, and an ordered period.")
+        if xref:
+            xref = self._person_ref(xref).xref
+        return {"xref": xref, "surname": surname, "groups": RecordClustering(self).communities(
+            xref=xref, surname=surname, affinal_hops=affinal_hops, start=start, end=end,
+            radius_km=radius_km,
+        )}
+
+    def ancestral_groups(self, xref, max_generations=12) -> dict:
+        if max_generations < 0:
+            raise ValueError("max_generations must be nonnegative")
+        return RecordClustering(self).ancestral_groups(self._person_ref(xref).xref, max_generations)
 
     def task_list(self, status="open", person="", kind="", origin="", limit=50) -> list[dict]:
         xref = self._person_ref(person).xref if person.strip() else ""

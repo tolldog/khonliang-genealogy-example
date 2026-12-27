@@ -149,6 +149,21 @@ CREATE TABLE IF NOT EXISTS corrections (
 );
 """
 
+_CLUSTER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS record_clusters (
+    id INTEGER PRIMARY KEY,
+    tree TEXT NOT NULL,
+    snapshot_hash TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    members TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    components TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+"""
+
+
 _UPSERT_TASK = """
 INSERT INTO tasks (key, kind, person_xref, title, priority, details, origin,
                    tree_name, created_at, updated_at)
@@ -218,6 +233,7 @@ class EvidenceStore(SourceStorage):
                 "SELECT 1 FROM schema_version WHERE version=4"
             ).fetchone():
                 db.executescript(f"BEGIN IMMEDIATE;\n{MIGRATION}\nCOMMIT;")
+            self._migrate_record_clusters(db)
             try:
                 db.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(title, snippet, text)
@@ -249,6 +265,56 @@ class EvidenceStore(SourceStorage):
         """Resolve and cache a place using the same rules as GEDCOM ingestion."""
         with self.place_session() as normalize:
             return normalize(raw, hint_country=hint_country, hint_state=hint_state, year=year)
+
+    @staticmethod
+    def _migrate_record_clusters(db):
+        db.execute(_CLUSTER_SCHEMA)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS record_clusters_scope
+            ON record_clusters (tree, snapshot_hash, mode, scope_key)
+        """)
+        db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (3)")
+
+    def record_cluster_inputs(self, tree_name):
+        """Read the active tree's evidence, hits and exclusions in one transaction."""
+        with self._transaction() as db:
+            evidence = [dict(row) for row in db.execute("""
+                SELECT e.id, e.system, e.kind, e.title, e.url, e.date, e.place, e.metadata,
+                       json_group_array(ep.person_xref)
+                           FILTER (WHERE ep.person_xref IS NOT NULL) AS linked_xrefs
+                FROM evidence AS e JOIN evidence_persons AS ep ON ep.evidence_id = e.id
+                WHERE ep.tree_name = ? GROUP BY e.id ORDER BY e.id
+            """, (tree_name,))]
+            hits = [dict(row) for row in db.execute("""
+                SELECT h.* FROM source_hits h JOIN source_searches s ON s.id = h.search_id
+                WHERE s.tree = ? ORDER BY h.id
+            """, (tree_name,))]
+            excluded = {(row["subject"], row["obj"]) for row in db.execute("""
+                SELECT subject, obj FROM assertions
+                WHERE tree_name = ? AND predicate = 'same_as' AND status = 'refuted'
+            """, (tree_name,))}
+        for row in evidence:
+            row["xrefs"] = json.loads(row.pop("linked_xrefs"))
+        return evidence, hits, excluded
+
+    def replace_record_clusters(self, tree, snapshot_hash, mode, scope_key, clusters):
+        now = _now()
+        with self._transaction(write=True) as db:
+            db.execute("""
+                DELETE FROM record_clusters
+                WHERE tree = ? AND (snapshot_hash <> ? OR (mode = ? AND scope_key = ?))
+            """, (tree, snapshot_hash, mode, scope_key))
+            for cluster in clusters:
+                cluster["id"] = db.execute("""
+                    INSERT INTO record_clusters
+                    (tree, snapshot_hash, mode, scope_key, members, confidence, components,
+                     created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (tree, snapshot_hash, mode, scope_key, json.dumps(cluster["members"]),
+                      cluster["confidence"], json.dumps(cluster["components"] | {
+                          key: value for key, value in cluster.items()
+                          if key not in {"members", "confidence", "components"}
+                      }), now)).lastrowid
+        return clusters
 
     def _connect(self):
         db = sqlite3.connect(self._db_path, timeout=30)

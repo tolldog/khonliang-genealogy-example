@@ -337,6 +337,34 @@ class GenealogyAgent(BaseAgent):
             )),
             ("person_support", "Show evidence, relationship scores, and tasks for a person.",
              _PERSON),
+            ("cluster_records", "Rebuild identity or community research clusters.", dict(
+                **_TREE, mode=_text("Identity or community.", required=True,
+                                   enum=["identity", "community"]),
+                scope=_text("Cluster scope.", default="all",
+                            enum=["all", "person", "surname_line", "place"]),
+                xref=_text("GEDCOM person ID."), surname=_text("Surname line."),
+                place=_text("Place to scope to."), start=_integer(0, "First year."),
+                end=_integer(0, "Last year."),
+                threshold={"type": "number", "minimum": 0, "maximum": 1},
+                radius_km=_integer(25, "Maximum distance in km for a community link."),
+            )),
+            ("observation_matches", "Pre-rank candidate records against a person.", dict(
+                **_TREE, xref=_text("GEDCOM person ID.", required=True),
+                limit=_integer(25, "Maximum ranked candidates."),
+            )),
+            ("cluster_tasks", "Find or queue duplicate profile and merged identity tasks.", dict(
+                **_TREE, sync=_boolean(True, "Queue tasks instead of a read-only preview."),
+            )),
+            ("family_groups", "Find local and marriage-linked family groups.", dict(
+                **_TREE, xref=_text("GEDCOM person ID."), surname=_text("Surname line."),
+                affinal_hops=_integer(2, "Maximum number of steps into spouses' birth lines."),
+                radius_km=_integer(25, "Maximum distance in km for a community link."),
+                start=_integer(0, "First year."), end=_integer(0, "Last year."),
+            )),
+            ("ancestral_groups", "Find ancestral surname groups and candidate extensions.", dict(
+                **_TREE, xref=_text("GEDCOM person ID.", required=True),
+                max_generations=_integer(12, "Maximum generations back."),
+            )),
             ("tasks_sync", "Generate or refresh research tasks without resetting status.", dict(
                 **_PERSON,
                 generations=_GENERATIONS,
@@ -440,6 +468,7 @@ class GenealogyAgent(BaseAgent):
             "reload", "verify_tree", "tasks_sync", "task_update", "evidence_add", "external_lookup",
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register", "source_enqueue", "source_hit_promote",
+            "cluster_records", "cluster_tasks",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -447,6 +476,8 @@ class GenealogyAgent(BaseAgent):
             "people_by_place", "events_by_place", "probable_locations", "nearest_presence",
             "home_ranges", "migrations", "neighbourhoods", "place_summary", "rank_sources",
             "coverage_report",
+            "cluster_records", "cluster_tasks", "observation_matches", "family_groups",
+            "ancestral_groups",
         }
         skills = []
         for name, description, parameters in specs:
@@ -454,6 +485,8 @@ class GenealogyAgent(BaseAgent):
             if name == "verify_tree":
                 # The bus metadata is static; with default arguments this skill writes.
                 metadata["read_only_when"] = {"record": False}
+            elif name == "cluster_tasks":
+                metadata["read_only_when"] = {"sync": False}
             skills.append(Skill(
                 name, description, parameters, metadata=metadata, strict_args=True,
                 default_timeout_s=120 if name in long_running else None,
@@ -800,6 +833,60 @@ class GenealogyAgent(BaseAgent):
         workflow = await self._workflow(args)
         return await asyncio.to_thread(
             workflow.person_support, name=_get_text(args, "name"), xref=_get_text(args, "xref"),
+        )
+
+    @_threaded
+    def _run_cluster_skill(self, request: dict) -> dict:
+        method = getattr(request["workflow"], request["method"])
+        return method(**request["options"])
+
+    async def _cluster_skill(self, method, args, **options):
+        workflow = await self._workflow(args)
+        return await self._run_cluster_skill(
+            {"workflow": workflow, "method": method, "options": options},
+        )
+
+    @handler("cluster_records")
+    async def cluster_records(self, args: dict) -> dict:
+        threshold = args.get("threshold")
+        if threshold is not None and (type(threshold) not in {int, float}
+                                      or not 0 <= threshold <= 1):
+            raise ValueError("threshold must be a number between zero and one.")
+        return await self._cluster_skill(
+            "cluster_records", args, mode=_get_text(args, "mode"),
+            scope=_get_text(args, "scope", "all"), xref=_get_text(args, "xref"),
+            surname=_get_text(args, "surname"), place=_get_text(args, "place"),
+            start=_get_integer(args, "start", 0) or None, end=_get_integer(args, "end", 0) or None,
+            threshold=threshold, radius_km=_get_integer(args, "radius_km", 25),
+        )
+
+    @handler("observation_matches")
+    async def observation_matches(self, args: dict) -> dict:
+        return await self._cluster_skill(
+            "observation_matches", args, xref=_get_text(args, "xref"),
+            limit=_get_integer(args, "limit", 25),
+        )
+
+    @handler("cluster_tasks")
+    async def cluster_tasks(self, args: dict) -> dict:
+        return await self._cluster_skill(
+            "cluster_tasks", args, sync=_get_boolean(args, "sync", True),
+        )
+
+    @handler("family_groups")
+    async def family_groups(self, args: dict) -> dict:
+        return await self._cluster_skill(
+            "family_groups", args, xref=_get_text(args, "xref"), surname=_get_text(args, "surname"),
+            affinal_hops=_get_integer(args, "affinal_hops", 2),
+            radius_km=_get_integer(args, "radius_km", 25),
+            start=_get_integer(args, "start", 0) or None, end=_get_integer(args, "end", 0) or None,
+        )
+
+    @handler("ancestral_groups")
+    async def ancestral_groups(self, args: dict) -> dict:
+        return await self._cluster_skill(
+            "ancestral_groups", args, xref=_get_text(args, "xref"),
+            max_generations=_get_integer(args, "max_generations", 12),
         )
 
     @handler("tasks_sync")
