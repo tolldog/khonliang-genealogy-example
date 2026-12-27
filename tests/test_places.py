@@ -293,6 +293,25 @@ def test_migration_ignores_travel_and_neighbours_allow_different_years(tmp_path,
     assert group['members'] == ['earlier', 'neighbour', 'traveller']
 
 
+def test_neighbourhoods_do_not_chain_through_neighbours(tmp_path, gazetteer):
+    tree = GedcomTree()
+    with closing(sqlite3.connect(gazetteer)) as db, db:
+        for i in range(5):
+            name = f'Synthetic Town {i}'
+            db.execute('INSERT INTO geonames VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (i + 200, name, name, '', 'US', 'MD', '001', 'P', 'PPL',
+                        39 + i * .18, -77, 1000))
+            xref = f'@I{i}@'
+            tree.persons[xref] = Person(xref, birth_date='1850',
+                                        birth_place=f'{name}, Test County, Maryland')
+        db.execute("INSERT INTO names(names) VALUES ('rebuild')")
+    work = ResearchWorkflow(tree, EvidenceStore(tmp_path / 'evidence.db', gazetteer=gazetteer))
+    groups = work.neighbourhoods(1850, 1850, radius_km=25, min_people=2)
+    assert [group['members'] for group in groups] == [
+        ['@I0@', '@I1@', '@I2@'], ['@I3@', '@I4@'],
+    ]
+
+
 def test_higher_schema_version_still_installs_presence_tables(tmp_path):
     path = tmp_path / 'newer.db'
     with closing(sqlite3.connect(path)) as db, db:

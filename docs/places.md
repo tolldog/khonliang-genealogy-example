@@ -53,8 +53,9 @@ place data, assertions, or settings.
 and radii. Travel, military, probate, and burial events do not define a home
 range when residential evidence is available. `migrations` reports dated jumps
 whose centers are more than 150 km apart after accounting for uncertainty.
-`neighbourhoods` allows nearby observations from different years to overlap;
-it groups geographically connected sets within the requested period and gives
+`neighbourhoods` allows nearby observations from different years to overlap.
+Each member must be near a common seed and overlap it in time; chains of
+nearby towns cannot link distant ranges into one group. Results include
 surnames, kin components, and search keys for friends,
 associates, and neighbours (FAN). You can also request it as the opt-in
 `geo_neighbourhood` kind in `graph_clusters`.

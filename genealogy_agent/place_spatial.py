@@ -121,8 +121,7 @@ def migrations(index, ancestors):
 
 class _Components:
     def __init__(self, values):
-        self.parents = dict(zip(values, values)) if isinstance(values, range) else {
-            value: value for value in values}
+        self.parents = {value: value for value in values}
 
     def root(self, value):
         while value != self.parents[value]:
@@ -164,27 +163,44 @@ def _region_points(db, points, radius):
         ))
 
 
+def _seeded_groups(points, start, end, radius, minimum):
+    neighbours = [[i] for i in range(len(points))]
+    with closing(sqlite3.connect(':memory:')) as db:
+        for i, nearby in _region_points(db, points, radius):
+            a = points[i][1]
+            for j in nearby:
+                b = points[j][1]
+                if max(a['start_year'], b['start_year'], start) <= min(
+                    a['end_year'], b['end_year'], end
+                ) and _distance(a, b) <= radius + a['radius_km'] + b['radius_km']:
+                    neighbours[i].append(j)
+                    neighbours[j].append(i)
+
+    def priority(i):
+        xref, point = points[i]
+        return (-len({points[j][0] for j in neighbours[i]}), -point['confidence'],
+                point['radius_km'], point['start_year'], xref, i)
+
+    # Prefer the best-supported local seed; never expand through a neighbour's neighbours.
+    remaining = set(range(len(points)))
+    for seed in sorted(remaining, key=priority):
+        if seed not in remaining:
+            continue
+        group = [i for i in neighbours[seed] if i in remaining]
+        members = {points[i][0] for i in group}
+        if len(members) >= minimum:
+            remaining.difference_update(group)
+            yield seed, group, sorted(members)
+
+
 def neighbourhoods(index, start, end, radius=25, minimum=3):
     if start > end or not math.isfinite(radius) or radius < 0 or minimum < 2:
         raise ValueError('Use ordered years, nonnegative radius, and at least two people.')
     points = [(xref, r) for xref, ranges in _ranges(index, None, neighbours=True) for r in ranges
               if r['start_year'] <= end and r['end_year'] >= start]
-    components = _Components(range(len(points)))
-    with closing(sqlite3.connect(':memory:')) as db:
-        for i, neighbours in _region_points(db, points, radius):
-            xref, a = points[i]
-            for j in neighbours:
-                other, b = points[j]
-                if xref != other and max(a['start_year'], b['start_year'], start) <= min(
-                    a['end_year'], b['end_year'], end
-                ) and _distance(a, b) <= radius + a['radius_km'] + b['radius_km']:
-                    components.join(i, j)
 
     results = []
-    for group in components.groups():
-        members = sorted({points[i][0] for i in group})
-        if len(members) < minimum:
-            continue
+    for seed, group, members in _seeded_groups(points, start, end, radius, minimum):
         kin = _Components(members)
         for xref in members:
             for relative in (*index.tree.get_parents(xref), *index.tree.get_spouses(xref),
@@ -196,11 +212,14 @@ def neighbourhoods(index, start, end, radius=25, minimum=3):
         surnames = sorted({p.surname for xref in members
                            if (p := index.tree.persons[xref]).surname})
         places = sorted({p['place'] for p in ranges})
+        anchor = points[seed][1]
+        matched = (points[i][1] for i in group if points[i][0] != points[seed][0])
+        bounds = [(p['start_year'], p['end_year']) for p in matched]
         results.append({
             'members': members, 'families': sorted(sorted(group) for group in kin.groups()),
             'surnames': surnames, 'lat': lat, 'lon': lon,
-            'start_year': max(start, min(p['start_year'] for p in ranges)),
-            'end_year': min(end, max(p['end_year'] for p in ranges)), 'places': places,
+            'start_year': max(start, anchor['start_year'], min(lo for lo, _ in bounds)),
+            'end_year': min(end, anchor['end_year'], max(hi for _, hi in bounds)), 'places': places,
             'search_keys': [f'{surname} {place}' for surname in surnames for place in places],
         })
     return sorted(results, key=lambda row: (-len(row['members']), row['members']))
