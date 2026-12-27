@@ -10,6 +10,7 @@ from genealogy_agent.source_quality import classify_source
         ("U.S. World War II Draft Registration Cards, 1942", "military_draft", "original", 1.0),
         ("Web: Ohio, Find A Grave Index, 1803-2011", "cemetery_index", "derivative", 0.6),
         ("Ancestry Family Trees", "user_tree", "authored", 0.15),
+        ("Family Data Collection - Individual Records", "compiled_index", "derivative", 0.6),
         ("Web: Netherlands, GenealogieOnline Trees Index", "user_tree", "authored", 0.15),
         ("U.S., Social Security Applications and Claims Index, 1936-2007",
          "ssdi_ss", "derivative", 0.6),

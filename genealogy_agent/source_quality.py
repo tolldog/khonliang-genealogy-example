@@ -25,6 +25,9 @@ _RULES = tuple(
          r"new england historical and genealogical register|the genealogist|"
          r"royal ancestry|plantagenet ancestry|magna carta ancestry|"
          r"foundations? for medieval genealogy|medieval lands)\b"),
+        ("compiled_index", "Compiled family data index", "derivative",
+         r"\b(?:family data collection|family group (?:records?|sheets?|index)|"
+         r"international genealogical index)\b"),
         ("cemetery_index", "Cemetery or memorial collection", "derivative",
          r"\b(?:find[ -]a[ -]grave|billion\s*graves|cemeter(?:y|ies)|funeral home|"
          r"grave(?:stone|yard)s?|burial index)\b"),
