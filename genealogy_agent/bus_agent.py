@@ -4,6 +4,7 @@ import asyncio
 import functools
 import logging
 import os
+import sqlite3
 from pathlib import Path
 from threading import Lock
 
@@ -15,10 +16,11 @@ from genealogy_agent.fit_judge import FitJudge
 from genealogy_agent.forest import TreeForest, load_forest_from_config
 from genealogy_agent.gedcom_parser import GedcomTree, Person
 from genealogy_agent.queries import migration_timeline, person_card, resolve_person
+from genealogy_agent.review import OWNER, verdict_tree
+from genealogy_agent.review import error as review_error
 from genealogy_agent.source_queue import SourceQueue, SourceWorker
 from genealogy_agent.tree_analysis import TreeAnalyzer
 from genealogy_agent.workflow import ResearchWorkflow
-
 
 log = logging.getLogger(__name__)
 
@@ -170,7 +172,7 @@ _EVIDENCE_IDS = _list("IDs of supporting evidence.", "integer")
 _NOTE = _text("Research note.")
 _TASK_STATUSES = ["open", "in_progress", "blocked", "done", "wontfix"]
 _ASSERTION_STATUSES = ["proposed", "supported", "refuted", "confirmed", "needs_review"]
-_CORRECTION_STATUSES = ["open", "applied_in_ancestry", "rejected"]
+_CORRECTION_STATUSES = ["open", "approved", "applied_in_ancestry", "rejected"]
 _EVIDENCE_TEXT = {
     "url": _text("URL for the source."),
     "system": _text("System or site providing the source."),
@@ -210,6 +212,7 @@ class GenealogyAgent(BaseAgent):
         self._forest_lock = Lock()
         self._workflows: dict[str, ResearchWorkflow] = {}
         self._workflow_lock = asyncio.Lock()
+        self._review_publish_lock = asyncio.Lock()
 
     async def start(self) -> None:
         config = self._config.get("source_queue", {})
@@ -280,6 +283,19 @@ class GenealogyAgent(BaseAgent):
              dict(**_TREE, task_id=_required_id("Task to review."),
                   max_candidates=_integer(25, "Maximum candidates to judge."),
                   votes=_integer(1, "Judgments per candidate."))),
+            ("review_publish_pending", "Publish open proposals to the Store review queue.", dict(
+                **_TREE, kinds=_list("Review kinds to publish."),
+                limit=_integer(100, "Maximum proposals to publish."),
+            )),
+            ("review_apply", "Apply a verdict delivered by the Store review queue.", {
+                "verdict": {"type": "object", "required": True},
+            }),
+            ("review_reverse", "Restore a proposal's state before an applied verdict.", {
+                "item_id": _text("Review item ID.", required=True),
+                "verdict_id": _text("Original review verdict ID.", required=True),
+                "reviewer": _text("Reviewer recording the reversal.", required=True),
+                "note": _NOTE,
+            }),
             ("tree_ancestors", "List ancestors with their distance from the root.", dict(
                 **_PERSON, generations=_integer(4, "Maximum generations back."),
             )),
@@ -469,7 +485,7 @@ class GenealogyAgent(BaseAgent):
                 status=_text("Correction status; use an empty string for all.",
                              default="open", enum=["", *_CORRECTION_STATUSES]),
             )),
-            ("correction_update", "Mark a correction applied in Ancestry or rejected.", dict(
+            ("correction_update", "Update approval or manual application status.", dict(
                 **_TREE,
                 correction_id=_required_id("Correction ID."),
                 status=_text("New correction status.", required=True, enum=_CORRECTION_STATUSES),
@@ -526,8 +542,9 @@ class GenealogyAgent(BaseAgent):
             "reload", "verify_tree", "tasks_sync", "task_update", "evidence_add", "external_lookup",
             "assertion_add", "assertion_update", "correction_add", "correction_update",
             "snapshot_register", "source_enqueue", "source_hit_promote",
-            "cluster_records", "cluster_tasks",
+            "cluster_records", "cluster_tasks", "fit_review",
             "library_plan", "library_enqueue", "library_rematch", "library_promote", "library_dedupe",
+            "review_publish_pending", "review_apply", "review_reverse",
         }
         long_running = {
             "verify_tree", "tasks_sync", "external_lookup", "confidence_report", "research_avenues",
@@ -536,7 +553,7 @@ class GenealogyAgent(BaseAgent):
             "home_ranges", "migrations", "neighbourhoods", "place_summary", "rank_sources",
             "coverage_report",
             "cluster_records", "cluster_tasks", "observation_matches", "family_groups",
-            "ancestral_groups", "library_plan", "library_dedupe",
+            "ancestral_groups", "library_plan", "library_dedupe", "review_publish_pending",
         }
         skills = []
         for name, description, parameters in specs:
@@ -792,6 +809,58 @@ class GenealogyAgent(BaseAgent):
             max_candidates=_get_integer(args, "max_candidates", 25),
             votes=_get_integer(args, "votes", 1),
         )
+
+    @handler("review_publish_pending")
+    async def review_publish_pending(self, args: dict) -> dict:
+        if self.agent_id != OWNER:
+            raise ValueError(f"Review publishing requires Bus agent ID {OWNER}.")
+        workflow = await self._workflow(args)
+
+        async def publish(items):
+            reply = await self.request(agent_type="store", operation="review_publish",
+                                       args={"items": items})
+            return reply.get("result", reply)
+
+        async with self._review_publish_lock:
+            return await workflow.review_publish_pending(
+                publish, _get_list(args, "kinds"), _get_integer(args, "limit", 100),
+            )
+
+    async def _review_workflow(self, item_id):
+        names = await asyncio.to_thread(lambda: self._trees.tree_names)
+        tree = verdict_tree(item_id, names)
+        if tree is None:
+            raise ValueError("Review item addresses an unknown tree.")
+        return await self._workflow({"tree": tree})
+
+    @handler("review_apply")
+    async def review_apply(self, args: dict) -> dict:
+        verdict = args.get("verdict")
+        if not isinstance(verdict, dict):
+            return review_error("permanent", "A verdict object is required.")
+        try:
+            workflow = await self._review_workflow(verdict.get("item_id"))
+            return await asyncio.to_thread(workflow.review_apply, verdict)
+        except ValueError as exc:
+            return review_error("permanent", str(exc))
+        except (sqlite3.Error, OSError):
+            log.exception("Cannot open review workflow")
+            return review_error("unavailable", "Review storage is unavailable.")
+
+    @handler("review_reverse")
+    async def review_reverse(self, args: dict) -> dict:
+        try:
+            item_id = _get_text(args, "item_id")
+            workflow = await self._review_workflow(item_id)
+            return await asyncio.to_thread(
+                workflow.review_reverse, item_id, _get_text(args, "verdict_id"),
+                _get_text(args, "reviewer"), _get_text(args, "note"),
+            )
+        except ValueError as exc:
+            return review_error("permanent", str(exc))
+        except (sqlite3.Error, OSError):
+            log.exception("Cannot open review workflow")
+            return review_error("unavailable", "Review storage is unavailable.")
 
     @handler("verify_tree")
     async def verify_tree(self, args: dict) -> dict:

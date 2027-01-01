@@ -3,7 +3,7 @@
 import json
 import re
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -16,7 +16,7 @@ from .library_dedupe import (
 )
 from .names import fold
 from .places import place_name
-
+from .review_storage import REVIEW_SCHEMA
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS volumes (
@@ -161,6 +161,8 @@ class LibraryStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            for statement in REVIEW_SCHEMA:
+                db.execute(statement)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(volumes)")}
             for name, definition in _VOLUME_MIGRATIONS.items():
                 if name not in columns:
@@ -218,10 +220,12 @@ class LibraryStore:
             return True
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, write=False):
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
             yield db
 
     def upsert_volume(
@@ -741,12 +745,14 @@ class LibraryStore:
             )
             return [dict(row) | {"reasons": json.loads(row["reasons"])} for row in rows]
 
-    def set_match_status(self, mention_id, tree, xref, status):
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE mention_matches SET status=? WHERE mention_id=? AND tree=? AND xref=?",
-                (status, mention_id, tree, xref),
-            )
+    def set_match_status(self, mention_id, tree, xref, status, *, expected_status=None,
+                         connection=None):
+        with (self._transaction(write=True) if connection is None else nullcontext(connection)) as db:
+            return bool(db.execute(
+                """UPDATE mention_matches SET status=? WHERE mention_id=? AND tree=? AND xref=?
+                   AND (? IS NULL OR status=?)""",
+                (status, mention_id, tree, xref, expected_status, expected_status),
+            ).rowcount)
 
     def stats(self):
         with self._transaction() as db:

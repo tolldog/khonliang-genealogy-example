@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from functools import cache, cached_property
@@ -224,18 +225,26 @@ class SourceQueue:
         return self.store.source_results(self.tree, person=person, task_id=task_id,
                                          search_id=search_id, limit=limit)
 
-    def promote(self, hit_id, note=''):
-        hit = self.store.source_hit(self.tree, hit_id)
-        citation = dict(source_hit_id=hit['id'], search_id=hit['search_id'], note=note)
-        citation.update({key: hit[key] for key in ('place_note', 'precision') if hit[key]})
-        system = 'loc' if hit['source'] == 'loc_newspapers' else hit['source']
-        if hit['source'] == 'nara':
-            citation['attribution'] = ATTRIBUTION
-        return self.store.add_evidence(
-            hit['kind'], hit['title'], url=hit['url'], system=system,
-            external_id=hit['external_id'], date=hit['date'], place=hit['place'],
-            snippet=hit['snippet'], persons=[hit['person_xref']], tree_name=self.tree,
-            metadata=citation)
+    def promote(self, hit_id, note='', *, connection=None):
+        transaction = self.store._transaction(write=True) if connection is None else (
+            nullcontext(connection)
+        )
+        with transaction as db:
+            hit = self.store.source_hit(self.tree, hit_id, connection=db)
+            if hit['review_status'] == 'rejected':
+                raise ValueError('A rejected source hit cannot be promoted.')
+            citation = {'source_hit_id': hit['id'], 'search_id': hit['search_id'], 'note': note}
+            citation.update({key: hit[key] for key in ('place_note', 'precision') if hit[key]})
+            system = 'loc' if hit['source'] == 'loc_newspapers' else hit['source']
+            if hit['source'] == 'nara':
+                citation['attribution'] = ATTRIBUTION
+            evidence_id = self.store.add_evidence(
+                hit['kind'], hit['title'], url=hit['url'], system=system,
+                external_id=hit['external_id'], date=hit['date'], place=hit['place'],
+                snippet=hit['snippet'], persons=[hit['person_xref']], tree_name=self.tree,
+                metadata=citation, connection=db)
+            db.execute("UPDATE source_hits SET review_status='promoted' WHERE id=?", (hit_id,))
+            return evidence_id
 
 
 class SourceWorker:

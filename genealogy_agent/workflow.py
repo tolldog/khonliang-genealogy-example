@@ -700,7 +700,25 @@ class ResearchWorkflow:
             task_id, None, "Fit review (leads only):\n" + (summary or "No candidates."),
             tree_name=self.tree_name,
         )
+        from .review import capture_fit_review
+
+        capture_fit_review(self, task, ranked)
         return {"task": task, "candidates": ranked}
+
+    async def review_publish_pending(self, publish, kinds=None, limit=100):
+        from .review import publish_pending
+
+        return await publish_pending(self, publish, kinds, limit)
+
+    def review_apply(self, verdict):
+        from .review import apply_verdict
+
+        return apply_verdict(self, verdict)
+
+    def review_reverse(self, item_id, verdict_id, reviewer, note=""):
+        from .review import reverse_verdict
+
+        return reverse_verdict(self, item_id, verdict_id, reviewer, note)
 
     def person_support(self, name="", xref="") -> dict:
         person = resolve_person(self.tree, name, xref)

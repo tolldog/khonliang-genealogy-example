@@ -220,13 +220,13 @@ def test_record_cluster_migration_repairs_a_higher_version_database(tmp_path):
     workflow = _workflow(tmp_path, _gedcom_person("I1", "William", "Toll", "M", 1810))
     with workflow.store._transaction(write=True) as db:
         db.execute("DROP TABLE record_clusters")
-        db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (5)")
+        db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (99)")
     workflow.store = EvidenceStore(str(tmp_path / "overlay.db"))
     assert workflow.cluster_records("identity")["clusters"] == []
     populated = workflow.cluster_records("identity", "person", xref="@I1@")["clusters"]
     assert populated[0]["members"][0]["ref"] == "@I1@"
     with workflow.store._transaction() as db:
-        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 5
+        assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 99
         assert db.execute("SELECT COUNT(*) FROM record_clusters").fetchone()[0] == 1
 
 

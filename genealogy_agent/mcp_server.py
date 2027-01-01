@@ -14,6 +14,7 @@ import json
 import logging
 from functools import wraps
 
+import requests
 from khonliang.gateway.blackboard import Blackboard
 from khonliang.knowledge.store import KnowledgeStore
 from khonliang.knowledge.triples import TripleStore
@@ -21,6 +22,7 @@ from khonliang.mcp import KhonliangMCPServer
 
 from genealogy_agent.config import load_config
 from genealogy_agent.gedcom_parser import GedcomTree
+from genealogy_agent.review import OWNER
 from genealogy_agent.workflow import ResearchWorkflow
 
 logger = logging.getLogger(__name__)
@@ -38,7 +40,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         self, tree: GedcomTree, feedback_store=None,
         heuristic_pool=None, personality_registry=None,
         forest=None, cross_matcher=None, match_agent=None,
-        importer=None, *, workflow: ResearchWorkflow | None = None, **kwargs
+        importer=None, *, workflow: ResearchWorkflow | None = None, bus_url: str = "", **kwargs
     ):
         super().__init__(**kwargs)
         self.add_guide(
@@ -53,6 +55,7 @@ class GenealogyMCPServer(KhonliangMCPServer):
         self.match_agent = match_agent
         self.importer = importer
         self.workflow = workflow
+        self.bus_url = bus_url.rstrip("/")
 
     def create_app(self):
         app = super().create_app()
@@ -60,8 +63,42 @@ class GenealogyMCPServer(KhonliangMCPServer):
         self._register_training_tools(app)
         self._register_forest_tools(app)
         self._register_workflow_tools(app)
+        if self.bus_url:
+            self._register_review_tools(app)
         self._register_genealogy_guide(app)
         return app
+
+    def _register_review_tools(self, app) -> None:
+        def request(operation, args):
+            response = requests.post(
+                f"{self.bus_url}/v1/request",
+                json={"agent_id": OWNER, "operation": operation, "args": args, "timeout": 120,
+                      "response_mode": "raw"},
+                timeout=125,
+            )
+            response.raise_for_status()
+            result = response.json()
+            return result.get("result", result)
+
+        @app.tool()
+        def review_publish_pending(tree: str = "", kinds: list[str] | None = None,
+                                   limit: int = 100) -> dict:
+            """Ask the genealogy review owner to publish open proposals."""
+            args = {"tree": tree, "limit": limit}
+            if kinds is not None:
+                args["kinds"] = kinds
+            return request("review_publish_pending", args)
+
+        @app.tool()
+        def review_apply(verdict: dict) -> dict:
+            """Deliver a Store verdict to the genealogy review owner."""
+            return request("review_apply", {"verdict": verdict})
+
+        @app.tool()
+        def review_reverse(item_id: str, verdict_id: str, reviewer: str, note: str = "") -> dict:
+            """Restore the proposal's state before a verdict."""
+            return request("review_reverse", {"item_id": item_id, "verdict_id": verdict_id,
+                                              "reviewer": reviewer, "note": note})
 
     def _register_genealogy_guide(self, app) -> None:
         """Register the genealogy_guide tool advertised via add_guide().
@@ -941,6 +978,7 @@ def main():
         "--transport", choices=["stdio", "http"], default="stdio"
     )
     parser.add_argument("--config", default=None, help="Config file path")
+    parser.add_argument("--bus", default="", help="Bus HTTP URL for Store review tools")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -999,6 +1037,7 @@ def main():
         cross_matcher=cross_matcher,
         importer=importer,
         workflow=workflow,
+        bus_url=args.bus,
     )
 
     app = server.create_app()

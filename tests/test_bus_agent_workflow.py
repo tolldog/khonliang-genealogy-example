@@ -49,6 +49,7 @@ def test_workflow_skill_schemas(harness):
         "research_brief": person,
         "snapshot_register": set(),
         "library_dedupe": {"dry_run"},
+        "review_publish_pending": {"kinds", "limit"},
     }
     read_only = {"person_support", "task_list", "evidence_search", "corrections_list",
                  "research_brief", "confidence_report", "graph_clusters", "graph_anomalies"}
@@ -60,6 +61,7 @@ def test_workflow_skill_schemas(harness):
         "graph_clusters",
         "graph_anomalies",
         "library_dedupe",
+        "review_publish_pending",
     }
     for name, fields in expected.items():
         skill = harness.assert_skill_exists(name)
@@ -68,6 +70,13 @@ def test_workflow_skill_schemas(harness):
         assert not skill.input_schema["tree"].get("required")
         assert skill.metadata["read_only"] is (name in read_only)
         assert skill.default_timeout_s == (120 if name in long_running else None)
+    for name, fields in {
+        "review_apply": {"verdict"},
+        "review_reverse": {"item_id", "verdict_id", "reviewer", "note"},
+    }.items():
+        skill = harness.assert_skill_exists(name)
+        assert set(skill.input_schema) == fields
+        assert not skill.metadata["read_only"]
     verify = harness.assert_skill_exists("verify_tree")
     assert verify.metadata["read_only_when"] == {"record": False}
     dedupe = harness.assert_skill_exists("library_dedupe")
