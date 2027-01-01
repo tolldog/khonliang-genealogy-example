@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from hashlib import sha256
 from itertools import combinations
+from math import isfinite
 
 from .evidence_store import _now
 from .privacy import classify
@@ -120,8 +121,8 @@ def _source_hit(db, row):
     raw = json.loads(row["raw"] or "null")
     raw = raw if isinstance(raw, dict) else {}
     sources = _sources(row["url"], raw.get("blob_id"), raw.get("artifact_id"))
-    refs = [row["person_xref"], *(person["xref"] for person in json.loads(row["persons"])
-                                 if isinstance(person, dict) and person.get("xref"))]
+    refs = [row["person_xref"], *(person.get("xref") if isinstance(person, dict) else None
+                                 for person in json.loads(row["persons"]))]
     return fields, refs, sources, (
         row["match_confidence"], row["fetched_at"], row["title"],
         (f'Is this {row["kind"]} from {row["date"] or "an unknown date"} '
@@ -146,7 +147,7 @@ def _record_cluster(db, row):
     fields.update(members=members, status="candidate")
     refs = list(dict.fromkeys(xref for member in members for xref in (
         [member["ref"]] if member["kind"] == "tree_person" else
-        [*member.get("linked_xrefs", []), *member.get("xrefs", [])]
+        [*member.get("linked_xrefs", []), *(member.get("xrefs") or [None])]
     )))
     sources = _sources(*(member.get("url") for member in members), *_evidence(db, [
         int(member["ref"].removeprefix("evidence:")) for member in members
@@ -186,10 +187,12 @@ def _fit_judgment(db, row):
     candidate = json.loads(row["candidate"])
     record = candidate["record"]
     refs = [row["person_xref"]]
+    target_privacy = candidate.pop("target_privacy", None)
     if candidate["source"] == "tree":
         refs.append((record.get("tree"), record.get("xref")))
-        if record.get("privacy") != "public":
-            refs.append(None)
+    if (candidate["source"] != "tree" or record.get("privacy") != "public"
+            or target_privacy != "public"):
+        refs.append(None)
     if candidate["source"] == "evidence":
         refs.extend((link["tree_name"], link["person_xref"])
                     for link in record.get("person_links", []))
@@ -453,7 +456,9 @@ def _checked_verdict(verdict):
     token, kind = _address(verdict.get("item_id"))
     if not all(isinstance(verdict.get(key), str) for key in ("verdict_id", "note", "reviewer")):
         raise ValueError("Invalid verdict ID, note or reviewer.")
-    if not verdict["verdict_id"] or type(verdict.get("decided_at")) is not int:
+    decided_at = verdict.get("decided_at")
+    if (not verdict["verdict_id"] or type(decided_at) not in (int, float)
+            or (type(decided_at) is float and not isfinite(decided_at)) or decided_at < 0):
         raise ValueError("Invalid verdict ID or decision time.")
     action, edited = verdict.get("action"), verdict.get("edited_fields")
     if action not in _ACTIONS and not (kind == "correction" and action == "edit"):

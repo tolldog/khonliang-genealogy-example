@@ -9,7 +9,8 @@ from khonliang_bus.testing import AgentTestHarness
 
 from genealogy_agent.bus_agent import GenealogyAgent
 from genealogy_agent.evidence_store import EvidenceStore
-from genealogy_agent.gedcom_parser import GedcomTree
+from genealogy_agent.fit_judge import FitJudge
+from genealogy_agent.gedcom_parser import Family, GedcomTree, Person
 from genealogy_agent.workflow import ResearchWorkflow
 
 
@@ -117,11 +118,13 @@ def overlay(tmp_path, monkeypatch):
                          tree_name=tree_name)
     store.upsert_tasks([{'key': 'fit', 'person_xref': '@I1@', 'kind': 'identity', 'title': 'Find match',
                              'priority': 1, 'details': {}, 'origin': 'test'}], tree_name=tree_name)
-    monkeypatch.setattr(workflow, 'judge_person_fit', lambda **_: [{
-        'key': 'fit-candidate', 'record': {'name': 'Synthetic candidate', 'date': '1840'}, 'score': .75,
-        'fit': 'possibly', 'source': 'records', 'model': 'test', 'route': 'local',
-    }])
-    workflow.fit_review(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, 'judge_person_fit', lambda **_: [{
+            'key': 'fit-candidate', 'record': {'name': 'Synthetic candidate', 'date': '1840'},
+            'score': .75, 'fit': 'possibly', 'source': 'records', 'model': 'test',
+            'route': 'local', 'target_privacy': 'public',
+        }])
+        workflow.fit_review(1)
     return workflow, path
 
 
@@ -257,7 +260,93 @@ def test_sensitive_items_and_atomic_batch_limits(overlay):
                if state['proposal']['fields'].get('subject') == '@I2@'
                or state['proposal']['kind'] == 'record_cluster')
     assert all(state['proposal']['sensitivity'] == 'public' for state in fake.items.values()
-               if state['proposal']['kind'] not in ('record_cluster', 'assertion'))
+               if state['proposal']['kind'] not in ('record_cluster', 'assertion', 'fit_judgment'))
+    fit_item, = (state['proposal'] for state in fake.items.values()
+                 if state['proposal']['kind'] == 'fit_judgment')
+    assert fit_item['sensitivity'] == 'private'
+
+
+def test_source_hit_with_unresolved_person_is_private(overlay):
+    workflow, _ = overlay
+    with workflow.store._transaction(write=True) as db:
+        db.execute('UPDATE source_hits SET persons=?', (json.dumps([
+            {'name': 'Historical Placeholder', 'xref': '@I1@'},
+            {'name': 'Unresolved Placeholder', 'role': 'witness'},
+        ]),))
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    assert fake.items[entry['item_id']]['proposal']['sensitivity'] == 'private'
+
+
+@pytest.mark.parametrize('participants,expected', [([], 'private'), (['@I1@'], 'public')])
+def test_cluster_privacy_requires_participant_refs(overlay, participants, expected):
+    workflow, _ = overlay
+    workflow.store.replace_record_clusters(workflow.tree_name, 'snap', 'identity', 'all', [{
+        'members': [
+            {'id': '@I1@', 'kind': 'tree_person', 'ref': '@I1@'},
+            {'id': 'evidence:1', 'kind': 'evidence', 'ref': 'evidence:1',
+             'title': 'Synthetic participant record', 'linked_xrefs': ['@I1@'],
+             'xrefs': participants},
+        ],
+        'confidence': .81, 'components': {},
+    }])
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['record_cluster'])
+    assert fake.items[entry['item_id']]['proposal']['sensitivity'] == expected
+
+
+@pytest.mark.parametrize('child_birth,legacy,expected', [
+    ('1990', False, 'private'), ('1840', False, 'public'), ('1840', True, 'private'),
+])
+def test_fit_reasoning_inherits_target_family_privacy(overlay, child_birth, legacy, expected):
+    workflow, _ = overlay
+    tree = workflow.tree
+    target = tree.persons['@I1@']
+    child = tree.persons['@I2@']
+    child.birth_date = child_birth
+    tree.persons['@I3@'] = Person('@I3@', 'Historical', 'Placeholder', birth_date='1800')
+    family = Family('@F1@', husband=target.xref, children=[child.xref])
+    tree.families[family.xref] = family
+    target.family_spouse.append(family.xref)
+    child.family_child.append(family.xref)
+
+    def judge(prompt, _temperature):
+        child_name = json.loads(prompt)['TARGET']['children'][0]['name']
+        return json.dumps({'fit': 'possibly', 'confidence': .8, 'agreements': [child_name],
+                           'record_role': 'unknown', 'conflicts': [], 'decisive_facts': [],
+                           'questions': []})
+
+    workflow.fit_judge = FitJudge(client=judge)
+    workflow.fit_review(1, sources=('tree',), max_candidates=1)
+    if legacy:
+        with workflow.store._transaction(write=True) as db:
+            db.execute("UPDATE review_fit_proposals SET candidate=json_remove(candidate, "
+                       "'$.target_privacy') WHERE json_extract(candidate, '$.source')='tree'")
+    fake = FakeStore()
+    publish(workflow, fake, ['fit_judgment'])
+    proposal, = (item['proposal'] for item in fake.items.values()
+                 if item['proposal']['fields']['judgment']['source'] == 'tree')
+    assert proposal['fields']['judgment']['agreements'] == [child.full_name]
+    assert proposal['sensitivity'] == expected
+
+
+@pytest.mark.parametrize('timestamp', [1800000000.125, True, float('nan'), float('inf'), -1, -.125])
+def test_store_decision_time(overlay, timestamp):
+    workflow, _ = overlay
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    verdict = fake.decide(entry['item_id'], 'confirm') | {'decided_at': timestamp}
+    result = workflow.review_apply(verdict)
+    with workflow.store._transaction() as db:
+        row = db.execute('SELECT decided_at FROM review_verdicts').fetchone()
+    if timestamp == 1800000000.125:
+        assert result == {'applied': True}
+        assert read_state(workflow, 'source_hit') == 'promoted'
+        assert row['decided_at'] == timestamp
+    else:
+        assert result['error']['code'] == 'permanent'
+        assert read_state(workflow, 'source_hit') == 'candidate'
+        assert row is None
 
 
 @pytest.mark.asyncio
