@@ -114,19 +114,66 @@ def _pick(row, *keys):
     return {key: row[key] for key in keys}
 
 
+def _source_people(row):
+    return [person for person in json.loads(row["persons"]) if isinstance(person, dict)]
+
+
+def _matched_person(person):
+    # Catalog authors and creators aren't evidence that the target occurs in the record.
+    return person.get("xref") or (
+        person.get("role") not in ("author", "creator") and person.get("name")
+    )
+
+
+def _usable_source_hit(row, minimum):
+    return (row["match_confidence"] or 0) >= minimum and (
+        row["date"].strip() or row["year"] or row["place"].strip() or row["place_id"]
+        or row["city"] or row["county"] or row["state"]
+        or any(_matched_person(person) for person in _source_people(row))
+    )
+
+
 def _source_hit(db, row):
     fields = _pick(row, "person_xref", "source", "external_id", "title", "kind", "date", "place",
-                   "snippet", "url", "search_id", "match_confidence", "place_note", "precision")
+                   "snippet", "url", "search_id", "match_confidence", "place_note", "precision",
+                   "year", "place_id", "country", "state", "county", "city")
     fields["status"] = row["review_status"]
     raw = json.loads(row["raw"] or "null")
     raw = raw if isinstance(raw, dict) else {}
     sources = _sources(row["url"], raw.get("blob_id"), raw.get("artifact_id"))
-    refs = [row["person_xref"], *(person.get("xref") if isinstance(person, dict) else None
-                                 for person in json.loads(row["persons"]))]
+    people = _source_people(row)
+    fields["persons"] = people
+    refs = [row["person_xref"], *(person.get("xref") for person in people)]
+    source_name = raw.get("source_name")
+    source = source_name.strip() if isinstance(source_name, str) else ""
+    source = source or row["source"]
+    identifier = row["external_id"] or row["url"]
+    title = next((value.strip() for value in (row["title"], raw.get("title"))
+                  if isinstance(value, str) and value.strip()
+                  and value.strip() != identifier), f"{source}: {identifier}")
+    date = row["date"].strip() or row["year"]
+    place = row["place"].strip() or ", ".join(filter(None, (
+        row["city"], row["county"], row["state"], row["country"],
+    )))
+    names = ", ".join(dict.fromkeys(
+        person.get("name") or person["xref"] for person in people if _matched_person(person)
+    ))
+    snippet = raw.get("snippet")
+    snippet = " ".join((row["snippet"] or (snippet if isinstance(snippet, str) else "")).split())
+    if len(snippet) > 240:
+        snippet = snippet[:239].rstrip() + "…"
+    details = [f"Source: {source}."]
+    if date:
+        details.append(f"Date: {date}.")
+    if place:
+        details.append(f"Place: {place}.")
+    if names:
+        details.append(f"People in record: {names}.")
+    if snippet:
+        details.append(f"Excerpt: {snippet}")
     return fields, refs, sources, (
-        row["match_confidence"], row["fetched_at"], row["title"],
-        (f'Is this {row["kind"]} from {row["date"] or "an unknown date"} '
-         f'in {row["place"] or "an unknown place"} about the target? {row["snippet"]}'),
+        row["match_confidence"], row["fetched_at"], title,
+        f'Is this {row["kind"]} about the target? ' + " ".join(details),
     )
 
 
@@ -226,13 +273,17 @@ def _locator(kind, row):
     return [row["id"]]
 
 
+def _item_id(workflow, kind, identity):
+    return f"{OWNER}:{tree_token(workflow.tree_name)}:{kind}:{identity}"
+
+
 def _item(workflow, db, kind, row):
     fields, refs, sources, (confidence, created, title, summary) = _BUILDERS[kind](db, row)
     locator = _locator(kind, row)
     identity = locator[0] if len(locator) == 1 else _key(locator)
     if kind == "record_cluster":
         identity = _key([row["scope_key"], sorted(member["id"] for member in fields["members"])])
-    item_id = f"{OWNER}:{tree_token(workflow.tree_name)}:{kind}:{identity}"
+    item_id = _item_id(workflow, kind, identity)
     people = []
     public = bool(refs)
     for ref in dict.fromkeys(refs):
@@ -283,21 +334,45 @@ def _publication(db, item_id):
     return db.execute("SELECT * FROM review_publications WHERE item_id=?", (item_id,)).fetchone()
 
 
+def _source_transition_version(db, published):
+    # A human defer can advance the Store version without changing the overlay hit.
+    verdict = db.execute("""SELECT previous FROM review_verdicts
+                            WHERE item_id=? AND reverses IS NULL ORDER BY rowid DESC LIMIT 1""",
+                         (published["item_id"],)).fetchone()
+    decided = json.loads(verdict["previous"])["version"] + 1 if verdict else 0
+    return max(published["version"], published["reopen_version"] or 0, decided)
+
+
 def _pending(workflow, kinds, limit):
     changed, unchanged = [], []
     for kind in kinds:
         query, _, pending = _QUERIES[kind]
         with _store(workflow, kind)._transaction() as db:
             for row in db.execute(f"{query} AND ({pending})", (workflow.tree_name,)):
+                withdraw = kind == "source_hit" and not _usable_source_hit(
+                    row, workflow._source_hit_min_confidence,
+                )
+                if withdraw:
+                    published = _publication(db, _item_id(workflow, kind, row["id"]))
+                    if not published or published["owner_status"] == "withdrawn":
+                        continue
                 item = _item(workflow, db, kind, row)
-                published = _publication(db, item["item_id"])
+                if not withdraw:
+                    published = _publication(db, item["item_id"])
                 if published:
                     if kind == "record_cluster" and published["owner_status"] != "candidate":
                         continue
                     item["created_at"] = published["created_at"]
+                if withdraw:
+                    item["status"] = "rejected"
+                    item["summary"] += " — withdrawn by owner: below publish threshold"
                 fingerprint = _key(item)
+                if withdraw or (kind == "source_hit" and published
+                                and published["owner_status"] == "withdrawn"):
+                    item["expected_version"] = _source_transition_version(db, published)
                 entry = (item, _locator(kind, row), published, fingerprint)
-                if (published is None or published["reopen_version"] is not None
+                if ("expected_version" in item or published is None
+                        or published["reopen_version"] is not None
                         or published["fingerprint"] != fingerprint):
                     changed.append(entry)
                     if len(changed) == limit:
@@ -316,21 +391,60 @@ def _save_publications(workflow, entries, result, *, reopened=False):
                     continue
                 state = by_id[item["item_id"]]
                 db.execute("""INSERT INTO review_publications
-                              (item_id, locator, version, created_at, fingerprint, proposal_version)
-                              VALUES (?,?,?,?,?,?) ON CONFLICT (item_id) DO UPDATE SET
+                              (item_id, locator, version, created_at, fingerprint, proposal_version,
+                               owner_status)
+                              VALUES (?,?,?,?,?,?,?) ON CONFLICT (item_id) DO UPDATE SET
                               locator=excluded.locator, version=excluded.version,
+                              owner_status=CASE WHEN ? THEN excluded.owner_status
+                                                ELSE review_publications.owner_status END,
                               fingerprint=excluded.fingerprint, proposal_version=CASE
                                 WHEN excluded.fingerprint<>review_publications.fingerprint OR ?
                                 THEN excluded.proposal_version
                                 ELSE review_publications.proposal_version END
                               WHERE excluded.version>=review_publications.version""",
                            (state["item_id"], _dump(locator), state["version"], item["created_at"],
-                            fingerprint, state["version"], reopened))
+                            fingerprint, state["version"],
+                            "withdrawn" if item["status"] == "rejected" else "candidate",
+                            kind == "source_hit", reopened))
                 if (published and published["reopen_version"] is not None
-                        and (reopened or state["status"] == "pending")):
+                        and (reopened or state["status"] == "pending"
+                             or item["status"] == "rejected")):
                     db.execute("""UPDATE review_publications SET reopen_version=NULL
                                   WHERE item_id=? AND reopen_version=?""",
                                (state["item_id"], published["reopen_version"]))
+
+
+def _record_store_version(workflow, kind, item_id, version):
+    # The failed batch did not publish a proposal. Preserve its fingerprint and proposal version.
+    with _store(workflow, kind)._transaction(write=True) as db:
+        db.execute("UPDATE review_publications SET version=? WHERE item_id=? AND version<?",
+                   (version, item_id, version))
+
+
+async def _publish_batch(workflow, publish, items):
+    retried = set()
+    while True:
+        result = await publish(items)
+        if result.get("items") is not None or result.get("error", {}).get("code") != "stale":
+            return result
+        current = result.get("current") or {}
+        item_id, version = current.get("item_id"), current.get("version")
+        if type(version) is not int or version < 1:
+            return result
+        for index, item in enumerate(items):
+            if (item["item_id"] == item_id and item["kind"] == current.get("kind")
+                    and item["owner_agent"] == current.get("owner_agent")):
+                break
+        else:
+            return result
+        await asyncio.to_thread(_record_store_version, workflow, item["kind"], item_id, version)
+        if (item["kind"] != "source_hit" or item_id in retried
+                or version <= item.get("expected_version", version)):
+            return result
+        # A Store conflict rolls back the entire batch. Update only the conflicting CAS,
+        # at most once per item; unrelated versioned entries keep their original guard.
+        retried.add(item_id)
+        items[index] = item | {"expected_version": version}
 
 
 async def publish_pending(workflow, publish, kinds=None, limit=100):
@@ -344,7 +458,7 @@ async def publish_pending(workflow, publish, kinds=None, limit=100):
     published = []
     for index in range(0, len(entries), 100):
         batch = entries[index:index + 100]
-        result = await publish([item for item, *_ in batch])
+        result = await _publish_batch(workflow, publish, [item for item, *_ in batch])
         states = result.get("items")
         if states is None:
             return result
@@ -353,10 +467,14 @@ async def publish_pending(workflow, publish, kinds=None, limit=100):
         for entry in batch:
             item, _, saved, _ = entry
             state = by_id[item["item_id"]]
-            if (state["status"] == "needs_review" or
-                    (saved and saved["reopen_version"] == state["version"]
-                     and state["status"] != "pending")):
-                result = await publish([item | {"expected_version": state["version"]}])
+            if "expected_version" not in item and (
+                state["status"] == "needs_review"
+                or (saved and saved["reopen_version"] == state["version"]
+                    and state["status"] != "pending")
+            ):
+                result = await _publish_batch(workflow, publish, [
+                    item | {"expected_version": state["version"]},
+                ])
                 if "items" not in result:
                     return result
                 await asyncio.to_thread(_save_publications, workflow, [entry], result["items"],
@@ -495,6 +613,8 @@ def apply_verdict(workflow, verdict):
             saved = _publication(db, item_id)
             if saved is None:
                 return error("unavailable", "Waiting for the publication to be recorded.")
+            if kind == "source_hit" and saved["owner_status"] == "withdrawn":
+                raise _Stale("The owner withdrew this proposal.")
             item, row = _current(workflow, db, kind, item_id, saved)
             previous = verdict["previous"]
             if (item["fields"] != previous["fields"] or item["confidence"] != previous["confidence"]

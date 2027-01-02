@@ -23,6 +23,15 @@ class FakeStore:
         assert 1 <= len(items) <= 100
         assert len({item['item_id'] for item in items}) == len(items)
         self.batches.append(len(items))
+        for proposal in items:
+            expected = proposal.get('expected_version')
+            if expected is None:
+                continue
+            prior = self.items[proposal['item_id']]
+            if expected != prior['version']:
+                return {'error': {'code': 'stale'}, 'current': prior['proposal'] | {
+                    'version': prior['version'], 'status': prior['status'],
+                }}
         results = []
         for proposal in json.loads(json.dumps(items, allow_nan=False)):
             assert proposal.keys() <= {
@@ -36,7 +45,7 @@ class FakeStore:
             assert proposal['owner_agent'] == 'genealogy-primary'
             assert proposal['title'].strip() and isinstance(proposal['summary'], str)
             assert 0 <= proposal['confidence'] <= 1
-            assert proposal['status'] == 'pending' and proposal['created_at'] >= 0
+            assert proposal['status'] in ('pending', 'rejected') and proposal['created_at'] >= 0
             assert isinstance(proposal['fields'], dict)
             assert proposal['sensitivity'] in ('public', 'private')
             assert all(re.match(r'(https?://|blob_|artifact_)', source)
@@ -55,10 +64,11 @@ class FakeStore:
                 })
             expected = proposal.pop('expected_version', None)
             prior = self.items.get(item_id)
-            if expected is not None:
-                assert prior['version'] == expected
+            if (proposal['status'] == 'rejected'
+                    or (prior and prior['proposal']['status'] == 'rejected')):
+                assert expected is not None
             if prior is None or prior['proposal'] != proposal or expected is not None:
-                self.items[item_id] = {'proposal': proposal, 'status': 'pending',
+                self.items[item_id] = {'proposal': proposal, 'status': proposal['status'],
                                            'version': prior['version'] + 1 if prior else 1}
             current = self.items[item_id]
             results.append({'item_id': item_id, 'status': current['status'],
@@ -188,6 +198,143 @@ def test_apply_and_redeliver(overlay, kind, before, confirmed, rejected, action)
     assert publish(workflow, fake, [kind]) == (
         [{'item_id': item_id, 'status': 'deferred', 'version': 2}] if action == 'defer' else []
     )
+
+
+@pytest.mark.parametrize('confidence,date,persons', [
+    (0, '1841', '[]'),
+    (.79, '', '[]'),
+    (.79, '', '[{"name":"Synthetic Author","role":"author"}]'),
+])
+def test_source_hits_without_usable_signal_are_not_published(overlay, confidence, date, persons):
+    workflow, _ = overlay
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=?, date=?, persons=?",
+                   (confidence, date, persons))
+    fake = FakeStore()
+    assert publish(workflow, fake, ['source_hit']) == []
+    assert not fake.batches
+
+
+@pytest.mark.parametrize('defer', [False, True])
+def test_source_hit_withdraws_once_and_reopens(overlay, defer):
+    workflow, _ = overlay
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    item_id, version = entry['item_id'], entry['version']
+    if defer:
+        verdict = fake.decide(item_id, 'defer')
+        assert workflow.review_apply(verdict) == {'applied': True}
+        version += 1
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=0")
+    assert publish(workflow, fake, ['source_hit']) == [
+        {'item_id': item_id, 'status': 'rejected', 'version': version + 1},
+    ]
+    assert 'withdrawn by owner: below publish threshold' in fake.items[item_id]['proposal']['summary']
+    assert read_state(workflow, 'source_hit') == 'candidate'
+    assert publish(workflow, fake, ['source_hit']) == []
+    assert fake.batches == [1, 1]
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=.79")
+    assert publish(workflow, fake, ['source_hit']) == [
+        {'item_id': item_id, 'status': 'pending', 'version': version + 2},
+    ]
+    assert 'withdrawn by owner' not in fake.items[item_id]['proposal']['summary']
+    assert read_state(workflow, 'source_hit') == 'candidate'
+
+
+def test_source_hit_withdraws_after_store_defers_before_delivery(overlay):
+    workflow, _ = overlay
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    item_id = entry['item_id']
+    fake.decide(item_id, 'defer')
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=0")
+    withdrawn, correction = publish(workflow, fake, ['source_hit', 'correction'])
+    assert withdrawn == {'item_id': item_id, 'status': 'rejected', 'version': 3}
+    assert correction['status'] == 'pending' and correction['version'] == 1
+    assert read_state(workflow, 'source_hit') == 'candidate'
+    assert fake.batches == [1, 2, 2]
+
+
+def test_source_hit_reconciles_needs_review_after_stale_delivery(overlay):
+    workflow, _ = overlay
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    item_id = entry['item_id']
+    verdict = fake.decide(item_id, 'confirm')
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=0")
+    assert workflow.review_apply(verdict)['error']['code'] == 'stale'
+    fake.items[item_id].update(version=3, status='needs_review')
+
+    async def advance_during_retry(items):
+        if items[0]['expected_version'] == 3:
+            other = items[0] | {'status': 'pending', 'summary': 'Another owner update.'}
+            await fake.publish([other])
+        return await fake.publish(items)
+
+    result = asyncio.run(workflow.review_publish_pending(advance_during_retry, ['source_hit']))
+    assert result['error']['code'] == 'stale' and result['current']['version'] == 4
+    # The failed retry recorded the Store's current version without marking this hit withdrawn.
+    withdrawn, = publish(workflow, fake, ['source_hit'])
+    assert withdrawn == {'item_id': item_id, 'status': 'rejected', 'version': 5}
+    assert fake.batches == [1, 1, 1, 1, 1]
+    assert read_state(workflow, 'source_hit') == 'candidate'
+
+
+@pytest.mark.parametrize('changed,params', [
+    ('persons=?', ('[{"name":"Updated Synthetic Witness","role":"witness"}]',)),
+    ('year=?', (1842,)),
+    ('city=?', ('Synthetic Harbor',)),
+])
+def test_source_hit_verdict_is_stale_when_normalized_evidence_changes(overlay, changed, params):
+    workflow, _ = overlay
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET date='', year=1841, city='Synthetic City', persons=?",
+                   ('[{"name":"Synthetic Witness","role":"witness"}]',))
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    verdict = fake.decide(entry['item_id'], 'reject')
+    with workflow.store._transaction(write=True) as db:
+        db.execute(f"UPDATE source_hits SET {changed}", params)
+    assert workflow.review_apply(verdict)['error']['code'] == 'stale'
+    assert read_state(workflow, 'source_hit') == 'candidate'
+
+
+def test_source_hit_minimum_from_config_is_preserved_when_rebinding_tree(overlay):
+    workflow, gedcom = overlay
+    with workflow.store._transaction(write=True) as db:
+        db.execute("UPDATE source_hits SET match_confidence=.1")
+    assert publish(workflow, FakeStore(), ['source_hit']) == []
+    configured = ResearchWorkflow.from_config({
+        'app': {'evidence_db': gedcom.with_name('overlay.db'),
+                'review': {'source_hit_min_confidence': .1}},
+    }, workflow.tree, workflow.tree_name, fit_judge=workflow.fit_judge)
+    rebound = configured.for_tree(workflow.tree, workflow.tree_name)
+    entry, = publish(rebound, FakeStore(), ['source_hit'])
+    assert entry['status'] == 'pending'
+
+
+def test_source_hit_title_and_summary_show_known_evidence(overlay):
+    workflow, _ = overlay
+    fake = FakeStore()
+    entry, = publish(workflow, fake, ['source_hit'])
+    item_id = entry['item_id']
+    assert fake.items[item_id]['proposal']['title'] == 'Synthetic newspaper clipping'
+    with workflow.store._transaction(write=True) as db:
+        db.execute("""UPDATE source_hits SET title=external_id, date='', place='', persons=?""",
+                   ('[{"name":"Synthetic Witness","role":"witness"}]',))
+    updated, = publish(workflow, fake, ['source_hit'])
+    assert updated['item_id'] == item_id
+    assert updated['version'] == entry['version'] + 1
+    proposal = fake.items[item_id]['proposal']
+    assert proposal['title'] == 'loc_newspapers: synthetic-record'
+    assert 'Source: loc_newspapers.' in proposal['summary']
+    assert 'Synthetic Witness' in proposal['summary']
+    assert 'Excerpt: A census mention' in proposal['summary']
+    assert 'unknown date in an unknown place' not in proposal['summary']
 
 
 def test_edit_validate_reverse_and_reopen(overlay):

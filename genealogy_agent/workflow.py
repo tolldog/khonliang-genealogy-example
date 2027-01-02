@@ -12,6 +12,7 @@ from requests.exceptions import RequestException
 from .confidence import (
     GRADE_ORDER, ConfidenceMap, confidence_order, location_order, verification_priority,
 )
+from .config import DEFAULT_SOURCE_HIT_MIN_CONFIDENCE
 from .evidence_store import EvidenceStore, _EVIDENCE_KINDS
 from .external import ExternalHit, links, loc_newspapers, nara, wikitree
 from .external.http import PoliteClient, RateLimited
@@ -87,7 +88,12 @@ class ResearchWorkflow:
         external: dict | None = None, current_year: int | None = None,
         clients: dict | None = None, forest=None, fit_judge=None,
         presence_settings: PresenceSettings | None = None, library_db: str | Path | None = None,
+        source_hit_min_confidence: float = DEFAULT_SOURCE_HIT_MIN_CONFIDENCE,
     ):
+        if (type(source_hit_min_confidence) not in (int, float)
+                or not 0 <= source_hit_min_confidence <= 1):
+            raise ValueError("app.review.source_hit_min_confidence must be between 0 and 1.")
+        self._source_hit_min_confidence = source_hit_min_confidence
         self.tree = tree
         self.store = store
         self.tree_name = tree_name
@@ -113,6 +119,9 @@ class ResearchWorkflow:
             fit_judge=fit_judge or FitJudge.from_config(config, store),
             presence_settings=PresenceSettings(**config["app"].get("presence", {})),
             library_db=config["app"].get("library_db"),
+            source_hit_min_confidence=config["app"].get("review", {}).get(
+                "source_hit_min_confidence", DEFAULT_SOURCE_HIT_MIN_CONFIDENCE,
+            ),
         )
 
     def for_tree(self, tree: GedcomTree, tree_name: str) -> "ResearchWorkflow":
@@ -122,6 +131,7 @@ class ResearchWorkflow:
             current_year=self.planner.current_year, clients=self._clients,
             forest=self.forest, fit_judge=self.fit_judge,
             presence_settings=self._presence.settings, library_db=self._library_db_path,
+            source_hit_min_confidence=self._source_hit_min_confidence,
         )
 
     def _optional_person(self, name, xref):
