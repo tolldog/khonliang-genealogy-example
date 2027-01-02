@@ -79,6 +79,12 @@ Store in batches of up to 100. The default tree is the configured primary
 tree; omit `kinds` for all kinds. Rerunning this skill does not duplicate
 unchanged items. Open the queue with `store.review_open()`.
 
+Source hits need a date, place, or person evidence in the record and a match
+confidence of at least `app.review.source_hit_min_confidence` (default `0.2`,
+range `0`–`1`). A previously published hit that no longer qualifies is
+withdrawn from the queue without rejecting it in the genealogy overlay. It
+returns to the queue if it qualifies again.
+
 `review_apply(verdict)` is the Store's delivery skill, not a second way to
 submit a decision from the UI. Repeated delivery has no additional effect. If
 the overlay changed after publication, publish again before deciding on the

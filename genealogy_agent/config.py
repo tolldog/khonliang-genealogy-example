@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+DEFAULT_SOURCE_HIT_MIN_CONFIDENCE = 0.2
+
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     """
@@ -71,6 +73,7 @@ def _defaults() -> Dict[str, Any]:
             "gedcoms": {},
             "knowledge_db": "data/knowledge.db",
             "evidence_db": "data/evidence.db",
+            "review": {"source_hit_min_confidence": DEFAULT_SOURCE_HIT_MIN_CONFIDENCE},
             "max_context_persons": 100,
             "max_context_persons_fact_checker": 150,
         },
