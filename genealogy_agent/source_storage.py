@@ -3,6 +3,7 @@
 import json
 import time
 import unicodedata
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -273,8 +274,8 @@ class SourceStorage:
                 'SELECT * FROM source_hits WHERE search_id=? ORDER BY id', (row['id'],))]}
                     for row in rows]
 
-    def source_hit(self, tree, hit_id):
-        with self._transaction() as db:
+    def source_hit(self, tree, hit_id, *, connection=None):
+        with (self._transaction() if connection is None else nullcontext(connection)) as db:
             row = db.execute('''SELECT h.*, s.person_xref FROM source_hits h
                 JOIN source_searches s ON s.id=h.search_id WHERE s.tree=? AND h.id=?''',
                              (tree, hit_id)).fetchone()

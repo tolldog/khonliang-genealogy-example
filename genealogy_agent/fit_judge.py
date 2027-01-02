@@ -615,6 +615,7 @@ class FitJudge:
             return verdict | {"score": score, "pre_rank": pre_rank, "reasons": reasons,
                               "key": candidate.key, "source": candidate.source,
                               "record": candidate.data, "model": model,
+                              "target_privacy": target.get("privacy", "private"),
                               "vote_agreement": agreement, "geography": location,
                               "route": "deterministic" if impossible else route}
 

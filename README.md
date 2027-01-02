@@ -71,6 +71,40 @@ This is a **showcase application** that exercises most of khonliang's feature se
 - **MCP server** — tree queries, knowledge tools, feedback stats, heuristics, and personalities exposed to external LLMs
 - **CLI tool** — `genealogy` command for scripted access
 
+## Human review queue
+
+Run the genealogy Bus agent with `--id genealogy-primary`.
+`review_publish_pending(tree?, kinds?, limit?)` sends open proposals to the
+Store in batches of up to 100. The default tree is the configured primary
+tree; omit `kinds` for all kinds. Rerunning this skill does not duplicate
+unchanged items. Open the queue with `store.review_open()`.
+
+`review_apply(verdict)` is the Store's delivery skill, not a second way to
+submit a decision from the UI. Repeated delivery has no additional effect. If
+the overlay changed after publication, publish again before deciding on the
+new proposal. Each item carries the most restrictive privacy classification of
+the people it concerns. Use a Store release that supports item sensitivity.
+
+| Kind | Confirm | Reject | Edit |
+| --- | --- | --- | --- |
+| `source_hit` | Promote to overlay evidence | Mark rejected; do not offer again | — |
+| `mention_match` | Mark the library match promoted | Mark the library match rejected | — |
+| `record_cluster` | Record confirmed same-person links | Record refuted links to exclude the pair from clustering | — |
+| `assertion` | Mark confirmed | Mark refuted | — |
+| `correction` | Approve for manual application in Ancestry | Mark rejected | Replace the proposed value; approval remains open |
+| `fit_judgment` | Confirm the judged match | Reject the judged match | — |
+
+Defer records the decision without changing the proposal. Approving or editing
+a correction never edits the GEDCOM or Ancestry. Corrections without a score
+are published at medium confidence.
+
+`review_reverse(item_id, verdict_id, reviewer, note?)` restores the proposal's
+prior status (and prior proposed value for a correction edit) and logs the
+reversal. It will not overwrite a later decision or proposal edit. Reversing a
+source promotion leaves existing evidence in the overlay. Republish to reopen
+a reversed proposal. The optional MCP `--bus` argument exposes these same
+skills through the configured Bus.
+
 ## Quick Start
 
 ```bash

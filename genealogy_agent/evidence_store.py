@@ -2,12 +2,14 @@
 
 import json
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 
 from .gedcom_parser import parse_year
 from .overlay import VerificationOverlay
-from .place_store import PlaceCache, PlaceIngestion, gazetteer_path, initialize as initialize_places
+from .place_store import PlaceCache, PlaceIngestion, gazetteer_path
+from .place_store import initialize as initialize_places
+from .review_storage import FIT_SCHEMA, REVIEW_SCHEMA
 from .source_storage import MIGRATION, SourceStorage
 
 _EVIDENCE_KINDS = frozenset({
@@ -19,7 +21,7 @@ _PREDICATES = frozenset({
 })
 _ASSERTION_STATUSES = frozenset({"proposed", "supported", "refuted", "confirmed", "needs_review"})
 _TASK_STATUSES = frozenset({"open", "in_progress", "blocked", "done", "wontfix"})
-_CORRECTION_STATUSES = frozenset({"open", "applied_in_ancestry", "rejected"})
+_CORRECTION_STATUSES = frozenset({"open", "approved", "applied_in_ancestry", "rejected"})
 _EDGE_KINDS = frozenset({"parent_child", "spouse"})
 PLACE_PREDICATES = frozenset({"birth_place", "death_place", "residence"})
 # Row by id, restricted to a tree unless the tree name is empty.
@@ -234,6 +236,17 @@ class EvidenceStore(SourceStorage):
             ).fetchone():
                 db.executescript(f"BEGIN IMMEDIATE;\n{MIGRATION}\nCOMMIT;")
             self._migrate_record_clusters(db)
+            for statement in (*REVIEW_SCHEMA, FIT_SCHEMA):
+                db.execute(statement)
+            if not any(row["name"] == "review_status" for row in
+                       db.execute("PRAGMA table_info(source_hits)")):
+                db.execute("ALTER TABLE source_hits ADD COLUMN review_status TEXT NOT NULL "
+                           "DEFAULT 'candidate'")
+                db.execute("""UPDATE source_hits SET review_status='promoted' WHERE id IN (
+                              SELECT json_extract(metadata, '$.source_hit_id') FROM evidence
+                              WHERE json_valid(metadata)
+                           )""")
+            db.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (6)")
             try:
                 db.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(title, snippet, text)
@@ -346,9 +359,10 @@ class EvidenceStore(SourceStorage):
             """, {"tree_name": tree_name})]
 
     def add_evidence(self, kind, title, *, url="", system="", external_id="", date="", place="",
-                     text="", snippet="", persons=(), tree_name="", metadata=None) -> int:
+                     text="", snippet="", persons=(), tree_name="", metadata=None,
+                     connection=None) -> int:
         _validate(kind, _EVIDENCE_KINDS, "evidence kind")
-        with self._transaction(write=True) as db:
+        with (self._transaction(write=True) if connection is None else nullcontext(connection)) as db:
             existing = None
             if external_id:
                 existing = db.execute("""
@@ -453,7 +467,7 @@ class EvidenceStore(SourceStorage):
             """, (evidence_id, person_xref, tree_name, role))
 
     def add_assertion(self, subject, predicate, obj, *, confidence, status="proposed",
-                      evidence_ids=(), source="", note="", tree_name="") -> int:
+                      evidence_ids=(), source="", note="", tree_name="", connection=None) -> int:
         _validate(predicate, _PREDICATES, "assertion predicate")
         _validate(status, _ASSERTION_STATUSES, "assertion status")
         if predicate == "name_variant":
@@ -462,7 +476,7 @@ class EvidenceStore(SourceStorage):
             if not obj or not evidence_ids:
                 raise ValueError("name_variant requires a recorded surname and source evidence.")
         now = _now()
-        with self._transaction(write=True) as db:
+        with (self._transaction(write=True) if connection is None else nullcontext(connection)) as db:
             assertion_id = db.execute("""
                 INSERT INTO assertions (subject, predicate, obj, confidence, status, source,
                                         note, tree_name, created_at, updated_at)
@@ -486,9 +500,10 @@ class EvidenceStore(SourceStorage):
         """, (row["id"],))]
         return result
 
-    def set_assertion_status(self, assertion_id, status, note="", tree_name="") -> dict:
+    def set_assertion_status(self, assertion_id, status, note="", tree_name="", *,
+                             connection=None) -> dict:
         _validate(status, _ASSERTION_STATUSES, "assertion status")
-        with self._transaction(write=True) as db:
+        with (self._transaction(write=True) if connection is None else nullcontext(connection)) as db:
             _require_row(db, _SCOPED.format("assertions"), (assertion_id, tree_name, tree_name),
                          "assertion")
             db.execute("""
@@ -750,9 +765,10 @@ class EvidenceStore(SourceStorage):
                 SELECT * FROM corrections WHERE :status = '' OR status = :status ORDER BY id DESC
             """, {"status": status})]
 
-    def set_correction_status(self, correction_id, status, note="", tree_name="") -> dict:
+    def set_correction_status(self, correction_id, status, note="", tree_name="", *,
+                              connection=None) -> dict:
         _validate(status, _CORRECTION_STATUSES, "correction status")
-        with self._transaction(write=True) as db:
+        with (self._transaction(write=True) if connection is None else nullcontext(connection)) as db:
             _require_row(db, _SCOPED.format("corrections"),
                          (correction_id, tree_name, tree_name), "correction")
             db.execute("""
