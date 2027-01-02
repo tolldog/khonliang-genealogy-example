@@ -135,12 +135,14 @@ def _usable_source_hit(row, minimum):
 
 def _source_hit(db, row):
     fields = _pick(row, "person_xref", "source", "external_id", "title", "kind", "date", "place",
-                   "snippet", "url", "search_id", "match_confidence", "place_note", "precision")
+                   "snippet", "url", "search_id", "match_confidence", "place_note", "precision",
+                   "year", "place_id", "country", "state", "county", "city")
     fields["status"] = row["review_status"]
     raw = json.loads(row["raw"] or "null")
     raw = raw if isinstance(raw, dict) else {}
     sources = _sources(row["url"], raw.get("blob_id"), raw.get("artifact_id"))
     people = _source_people(row)
+    fields["persons"] = people
     refs = [row["person_xref"], *(person.get("xref") for person in people)]
     source_name = raw.get("source_name")
     source = source_name.strip() if isinstance(source_name, str) else ""
@@ -412,6 +414,39 @@ def _save_publications(workflow, entries, result, *, reopened=False):
                                (state["item_id"], published["reopen_version"]))
 
 
+def _record_store_version(workflow, kind, item_id, version):
+    # The failed batch did not publish a proposal. Preserve its fingerprint and proposal version.
+    with _store(workflow, kind)._transaction(write=True) as db:
+        db.execute("UPDATE review_publications SET version=? WHERE item_id=? AND version<?",
+                   (version, item_id, version))
+
+
+async def _publish_batch(workflow, publish, items):
+    retried = set()
+    while True:
+        result = await publish(items)
+        if result.get("items") is not None or result.get("error", {}).get("code") != "stale":
+            return result
+        current = result.get("current") or {}
+        item_id, version = current.get("item_id"), current.get("version")
+        if type(version) is not int or version < 1:
+            return result
+        for index, item in enumerate(items):
+            if (item["item_id"] == item_id and item["kind"] == current.get("kind")
+                    and item["owner_agent"] == current.get("owner_agent")):
+                break
+        else:
+            return result
+        await asyncio.to_thread(_record_store_version, workflow, item["kind"], item_id, version)
+        if (item["kind"] != "source_hit" or item_id in retried
+                or version <= item.get("expected_version", version)):
+            return result
+        # A Store conflict rolls back the entire batch. Update only the conflicting CAS,
+        # at most once per item; unrelated versioned entries keep their original guard.
+        retried.add(item_id)
+        items[index] = item | {"expected_version": version}
+
+
 async def publish_pending(workflow, publish, kinds=None, limit=100):
     """Push pending owner proposals through the injected Store skill call."""
     kinds = tuple(dict.fromkeys(_QUERIES if kinds is None else kinds))
@@ -423,7 +458,7 @@ async def publish_pending(workflow, publish, kinds=None, limit=100):
     published = []
     for index in range(0, len(entries), 100):
         batch = entries[index:index + 100]
-        result = await publish([item for item, *_ in batch])
+        result = await _publish_batch(workflow, publish, [item for item, *_ in batch])
         states = result.get("items")
         if states is None:
             return result
@@ -437,7 +472,9 @@ async def publish_pending(workflow, publish, kinds=None, limit=100):
                 or (saved and saved["reopen_version"] == state["version"]
                     and state["status"] != "pending")
             ):
-                result = await publish([item | {"expected_version": state["version"]}])
+                result = await _publish_batch(workflow, publish, [
+                    item | {"expected_version": state["version"]},
+                ])
                 if "items" not in result:
                     return result
                 await asyncio.to_thread(_save_publications, workflow, [entry], result["items"],
